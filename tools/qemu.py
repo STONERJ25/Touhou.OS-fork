@@ -111,7 +111,14 @@ def keep_full_speed(pid):
     main loop. Windows 11 ignores that request for a process it judges invisible or unimportant (a headless QEMU), and decides so again from time to time. On
     2026-11-29 it did: the waits were 10 ms, the guest lost about nine ticks in ten, a guest's `sleep 5` took 50 s of host time and update_unconfirmed_falls_back
     (whose trial watchdog counts 20 guest seconds) timed out twice in a row, though nothing in the guest had changed. With EXECUTION_SPEED and
-    IGNORE_TIMER_RESOLUTION under the process's own control and off, the 1 ms came back at once (`sleep 5` took 7 s). Returns True when Windows took it."""
+    IGNORE_TIMER_RESOLUTION under the process's own control and off, the 1 ms came back at once (`sleep 5` took 7 s). Returns True when Windows took it.
+    (Since the same evening the kernel's uptime counts the TSC, so a guest keeps time even when ticks are lost; this still keeps the ticks and the guest fast.)"""
+    return power_throttling(pid, False)
+
+
+def power_throttling(pid, on):
+    """Windows only: puts execution-speed and timer-resolution throttling of a process under its own control, on or off. True when Windows took it.
+    on=True is what tests/case_clock.py uses to make a guest lose most of its ticks on purpose."""
     if os.name != "nt":
         return False
     try:
@@ -131,7 +138,7 @@ def keep_full_speed(pid):
         if not h:
             return False
         try:
-            state = PowerThrottlingState(1, 0x1 | 0x4, 0)                       # version 1; EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION controlled, both off
+            state = PowerThrottlingState(1, 0x1 | 0x4, (0x1 | 0x4) if on else 0)    # version 1; EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION controlled, on or off
             return bool(k32.SetProcessInformation(h, 4, ctypes.byref(state), ctypes.sizeof(state)))   # 4 = ProcessPowerThrottling
         finally:
             k32.CloseHandle(h)

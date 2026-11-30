@@ -33,10 +33,11 @@ since 2026-11-03; see the project notes.)
 - [x] real-hardware preparation: boot-from-stick image, read-only-disks switch, USB boot path tested in QEMU
 - [x] USB mass storage, so `/HumanVillage` lives on the stick the OS booted from, plus `TOUHOU.LOG` on it for debugging a PC without serial (docs/USB.md, docs/REAL_HARDWARE.md)
 - [x] real-hardware audit, rounds 1 and 2 (framebuffer write-combining and the MTRR fallback, xHCI/AHCI/NVMe/PCI/ACPI against the specs, the loader's memory types); the OS booted to the desktop on the target Dell on 2026-10-23 (docs/HARDWARE_AUDIT.md)
-- [ ] real hardware, rest: a network link and the internal disks on the Dell (SATA is in RAID mode there), USB stick quirks (the soft fallbacks are written and tested in QEMU, merged on 2026-11-09, [USB](USB.md) "Sticks that misbehave"; no misbehaving real stick has been tried)
+- [ ] real hardware, rest (the network link and the NVMe disk work on the Dell since 2026-10-25): its SATA disks (the controller is in RAID mode there), USB stick quirks (the soft fallbacks are written and tested in QEMU, merged on 2026-11-09, [USB](USB.md) "Sticks that misbehave"; no misbehaving real stick has been tried)
 - [x] networking: NICs (virtio, e1000/e1000e, rtl8139 tested in QEMU; I217-I219 and rtl8168 written but never run on hardware), ARP/IP/UDP/TCP, DHCP/DNS, tools (docs/NETWORK.md)
 - [x] IPv6 beside IPv4 (2026-11-17, checked in QEMU only: link-local and SLAAC addresses with duplicate address detection, router advertisements with RDNSS, neighbour discovery, fragments and path MTU, ICMPv6, dual-stack AF_INET6 sockets, `getaddrinfo` with AAAA, `ping6`, `static6`; docs/NETWORK.md "IPv6")
-- [ ] networking, next: a link on the real PC (the I219 was found on the Dell, no cable was plugged in; RTL8168 never run; IPv6 never run on a real card or LAN: the e1000 now sets multicast promiscuous); MLD and DHCPv6, IPv6 for libhttp (https), ssh and the update tools, SACK, a Kappa network panel
+- [x] networking on the real PC: the Dell's I219 carries every update, ssh session and on-device check since 2026-10-25; IPv6 on the home LAN (2026-11-29: `fetch https://ipv6.google.com/`, `ping6`); IPv6 in libhttp (https to names and literals), ssh and the update tools ([NETWORK](NETWORK.md))
+- [ ] networking, next: MLD and DHCPv6 (an agent is on it since 2026-11-29), RTL8168 never run on hardware, SACK, a Kappa network panel
 - [x] audio core: Intel HDA / AC97, mixer, `play`, `beep`, `volume`
 - [x] audio rest: generic HDA codec path walk, Jukebox, songs, `.mod` player, system sounds, panel volume (docs/AUDIO.md; the codec walk is verified in QEMU only)
 - [x] sound file formats: a FLAC decoder (RFC 9639), WAV in all its kinds, RF64, AIFF, AIFF-C, Sun .au; tags, seeking, gapless albums in the Jukebox (docs/AUDIO.md "Sound file formats"; FLAC verified against Microsoft's decoder and reference libFLAC)
@@ -55,7 +56,7 @@ since 2026-11-03; see the project notes.)
 - [x] kernel hardening: syscall fuzzer fixes and larger `exec` limits (docs/HARDENING.md)
 - [x] kernel hardening, second round: SMAP, resource limits (`ulimit`), a reserve of pages and an OOM killer, a soft-lockup detector (docs/HARDENING.md; QEMU only, not yet on the Dell)
 - [ ] kernel hardening, next: a hard-lockup detector (an NMI from a performance counter), failure injection for allocations (the `ENOMEM` paths), limits on threads per user and on the memory pipes and sockets pin, the panic-screen cases that are left
-- [ ] install to an internal disk, so no stick is needed; updates over the network with a fallback kernel
+- [x] install to an internal disk, so no stick is needed (the Dell's NVMe beside Windows, 2026-10-25, [INSTALL](INSTALL.md)); updates over the network with a fallback kernel: pushed ([UPDATE](UPDATE.md)), from far away through a jump host ([REMOTE_UPDATE](REMOTE_UPDATE.md)), and pulled by the machine itself from a signed folder (2026-11-29)
 - [ ] package format and `gapget`, text editor syntax colours for more languages
 
 ## Long term

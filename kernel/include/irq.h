@@ -28,7 +28,9 @@ void     timer_verify(void);             /* with interrupts on: no tick from the
 bool     timer_is_lapic(void);
 u64      timer_tsc_mhz(void);            /* TSC ticks per microsecond */
 u64      timer_ticks(void);
-u64      uptime_ms(void);
+u64      uptime_ms(void);                /* since the timer was set up; from the TSC when it can be trusted (kernel/drivers/timer.c), else from the ticks */
+u64      uptime_ns(void);
+bool     timer_clock_is_tsc(void);       /* the uptime counts the TSC ("clock=ticks" on the command line: never) */
 void     udelay(u32 us);                 /* busy wait, calibrated against the TSC after timer_init */
 
 #endif

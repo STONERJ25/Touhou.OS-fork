@@ -61,6 +61,11 @@ void cpu_init(void) {
     } else {
         strlcpy(g_cpu.brand, "unknown x86-64 CPU", sizeof g_cpu.brand);
     }
+    cpuid(0x80000000, 0, &a, &b, &c, &d);
+    if (a >= 0x80000007) {
+        cpuid(0x80000007, 0, &a, &b, &c, &d);
+        g_cpu.tsc_invariant = (d >> 8) & 1;                 /* the uptime clock trusts such a TSC even without a PM timer to watch it (kernel/drivers/timer.c) */
+    }
 
     cpuid(1, 0, &a, &b, &c, &d);
     u32 fam = (a >> 8) & 0xF, mod = (a >> 4) & 0xF;

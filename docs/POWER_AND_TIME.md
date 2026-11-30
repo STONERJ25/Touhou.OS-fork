@@ -105,17 +105,43 @@ because there is no way to see where a PC stopped. If no tick arrives within 200
 routing the 8259 does not expect), the local APIC timer takes over as the 1 kHz tick (`timer_verify`; reproduce with QEMU
 `-machine q35,pit=off`). The boot log says which references were used (`TSC references: ...`).
 
-The uptime (`uptime_ms`, which every sleep and timeout counts in) is the number of ticks, so a tick that never arrives is time the guest
-never sees. On real hardware none goes missing. Under QEMU without acceleration they do when QEMU's main loop wakes less often than once
-a millisecond: on 2026-11-29 Windows 11 ignored QEMU's request for a 1 ms timer (it does that for a process it judges invisible, a
-headless QEMU, and changes its mind now and then), QEMU woke every 10 ms, the guest kept about one tick in ten, a guest `sleep 5` took
-50 s of host time, NTP stepped the clock by +3 to +7 s at every boot, and `update_unconfirmed_falls_back` (its trial watchdog counts 20
-guest seconds) timed out twice in a row although nothing in the guest had changed. Earlier notes that blamed "a busy host" for a guest
-`sleep 3` taking tens of seconds were probably this too. `tools/qemu.py` now opts every QEMU it starts out of Windows power throttling
-(`keep_full_speed`: execution speed and the timer-resolution rule under the process's own control, both off); the 1 ms came back at once
-and the same `sleep 5` took 7 s. The rest (QEMU's 1 ms waits still miss about a third of the 1 kHz ticks, so the boot-time NTP step is
-+1 to +2.5 s) would go with an uptime taken from the TSC instead of the tick count, an idea that is not built yet. A quick check of a host:
-the `[Sakuya] clock set from ...` line of a test guest's serial log; more than a second or two at every boot means lost ticks.
+#### The uptime clock: the TSC, watched by the PM timer (2026-11-29)
+
+The uptime (`uptime_ns`, `uptime_ms`: what every sleep, timeout, time stamp and the wall clock count in) used to be the number of ticks, so a
+tick that never arrived was time the machine never saw. On real hardware none goes missing. Under QEMU without acceleration they do when
+QEMU's main loop wakes less often than once a millisecond: on 2026-11-29 Windows 11 ignored QEMU's request for a 1 ms timer (it does that
+for a process it judges invisible, a headless QEMU, and changes its mind now and then), QEMU woke every 10 ms, the guest kept about one tick
+in ten, a guest `sleep 5` took 50 s of host time, NTP stepped the clock by +3 to +7 s at every boot, and `update_unconfirmed_falls_back`
+(its trial watchdog counts 20 guest seconds) timed out twice in a row although nothing in the guest had changed. Earlier notes that blamed
+"a busy host" for a guest `sleep 3` taking tens of seconds were probably this too. Two changes that evening:
+
+* `tools/qemu.py` opts every QEMU it starts out of Windows power throttling (`keep_full_speed`: execution speed and the timer-resolution
+  rule under the process's own control, both off). The 1 ms came back at once; QEMU still delivered only about two ticks in three.
+* **The uptime counts the TSC** (`kernel/drivers/timer.c`). The tick only decides when sleepers are looked at: a late tick finds the right
+  time and wakes everybody whose deadline has passed. The rate is the boot measurement (in Hz now, not whole MHz), refined by the ACPI PM
+  timer, a free-running 3.579545 MHz counter that cannot lose counts: the tick reads it at most every quarter second and measures the TSC
+  against it in segments of 1, 2, 4 ... 256 s, every finished segment refines the rate (all segments together, so it gets better with the
+  minutes), and a segment more than 2 % away from the rate in use hands the uptime back to the tick count for good, with one log line (a TSC
+  that changes its rate with the CPU's clock). A gap the 24-bit counter cannot span (it wraps every 4.7 s: a host that stopped the machine,
+  interrupts off for seconds) drops that segment. Without a PM timer the TSC is used only when CPUID says it is invariant; without a measured
+  rate (only the brand string) never. **`clock=ticks`** on the kernel command line keeps the old tick count. The boot log says which:
+  `the uptime counts the TSC: 3689.292 MHz (PIT), watched by the ACPI PM timer`. One CPU is assumed (the fields change with interrupts off
+  and readers turn them off for a moment); a second CPU will need a sequence count.
+
+  `/proc/clock` shows the source, the rate in use and the boot measurement, whether the TSC is invariant, the watch (segments, how much time
+  was measured, the last segment's difference in ppm, dropped segments), the tick source and **ticks counted against ticks due** (a host
+  that loses ticks shows it here at once). In QEMU on this PC: the boot measurement 3689.29 MHz, refined to 3686.41 MHz (780 ppm) after the
+  first second, later segments within 2 to 4 ppm; with throttling forced back on, 9 ticks in 100 arrived and a `sleep 5` still took 5.1 s
+  (it took 50 s with the tick count). Tests: `clock_` (`tests/case_clock.py`, which forces the throttling on purpose through
+  `qemu.power_throttling`).
+
+On real hardware the change matters less but helps too: the PIT runs at 1193182 / 1193 = 1000.15 Hz, so the tick count gained 13 s a day,
+and interrupts that are off for a while no longer cost time. **On the Dell (2026-11-29, build `4e3a294`, pulled by the machine itself):** the
+TSC is invariant, measured 3408.0095 MHz at boot (the brand string says 3.40 GHz: the real rate is 3408 MHz) and refined to 3407.9996 MHz;
+segments of 64 s agree to 0 ppm. In steady state the PIT loses nothing there (90 014 ticks counted of 90 015 due over 90 s), but about
+1 900 ticks went missing during the start, so the old tick clock sat about two seconds behind from the boot on. The whole on-device check
+(`tools/dell-check.py`) passed, 82 of 82. A quick check of a host: the `[Sakuya] clock set from ...` line of a guest's
+serial log (more than a second or two at every boot means the clock is off) or the `ticks:` line of `/proc/clock`.
 
 ### DMA below 4 GiB
 
