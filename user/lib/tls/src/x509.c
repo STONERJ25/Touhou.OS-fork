@@ -533,6 +533,82 @@ int x509_host_is_ipv4(const char *s, u8 ip[4]) {
     return part == 4;
 }
 
+/* An IPv6 address in its text form (RFC 4291 2.2): up to eight groups of one to four hex digits, one "::" for a run of zero groups,
+ * the last 32 bits optionally as a dotted quad ("::ffff:192.0.2.1"). No brackets (those belong to URLs). A zone ("fe80::1%eth0",
+ * RFC 4007) is accepted and ignored: it says which interface of this machine the address is reached through and is no part of the
+ * address a certificate could name. 1 and the 16 bytes, or 0. */
+int x509_host_is_ipv6(const char *s, u8 ip[16]) {
+    u8 head[16], tail[16];
+    int nh = 0, nt = 0, gap = 0;
+    const char *p = s;
+    if (!strchr(s, ':')) return 0;
+    if (p[0] == ':') {                                               /* only "::" may start with a colon */
+        if (p[1] != ':') return 0;
+        gap = 1;
+        p += 2;
+    }
+    while (*p && *p != '%') {
+        const char *g = p;
+        unsigned val = 0;
+        int digits = 0;
+        while (digits < 5) {
+            char ch = *p;
+            int d = ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : -1;
+            if (d < 0) break;
+            val = val << 4 | (unsigned)d;
+            digits++;
+            p++;
+        }
+        if (*p == '.') {                                             /* the dotted quad: the last four bytes, and nothing after it */
+            char quad[16];
+            size_t k = 0;
+            while (g[k] && g[k] != '%' && k < sizeof quad - 1) { quad[k] = g[k]; k++; }
+            quad[k] = 0;
+            if (g[k] && g[k] != '%') return 0;
+            u8 v4[4];
+            if (!x509_host_is_ipv4(quad, v4)) return 0;
+            u8 *dst = gap ? tail : head;
+            int *cnt = gap ? &nt : &nh;
+            if (nh + nt + 4 > 16) return 0;
+            memcpy(dst + *cnt, v4, 4);
+            *cnt += 4;
+            p = g + k;
+            break;
+        }
+        if (digits == 0 || digits > 4) return 0;
+        if (nh + nt + 2 > 16) return 0;
+        u8 *dst = gap ? tail : head;
+        int *cnt = gap ? &nt : &nh;
+        dst[(*cnt)++] = (u8)(val >> 8);
+        dst[(*cnt)++] = (u8)val;
+        if (*p == ':') {
+            p++;
+            if (*p == ':') {
+                if (gap) return 0;                                   /* a second "::" */
+                gap = 1;
+                p++;
+            } else if (*p == 0 || *p == '%') {
+                return 0;                                            /* a single colon at the end */
+            }
+        } else if (*p && *p != '%') {
+            return 0;
+        }
+    }
+    if (*p == '%' && p[1] == 0) return 0;                            /* an empty zone */
+    if (gap ? nh + nt > 14 : nh != 16) return 0;                     /* "::" stands for at least one group */
+    memset(ip, 0, 16);
+    memcpy(ip, head, (size_t)nh);
+    memcpy(ip + 16 - nt, tail, (size_t)nt);
+    return 1;
+}
+
+/* 4 or 16 when s is an address literal (the bytes in ip), 0 when it is a name */
+int x509_host_is_ip(const char *s, u8 ip[16]) {
+    if (x509_host_is_ipv4(s, ip)) return 4;
+    if (x509_host_is_ipv6(s, ip)) return 16;
+    return 0;
+}
+
 static int ieq(const u8 *a, const u8 *b, size_t n) {
     for (size_t i = 0; i < n; i++)
         if (lower(a[i]) != lower(b[i])) return 0;
@@ -577,8 +653,12 @@ int x509_name_matches(const x509_cert *c, const char *host) {
     size_t hlen = strlen(host);
     if (hlen > 0 && host[hlen - 1] == '.') hlen--;
     if (hlen == 0 || hlen > 253) return TLS_E_CERT_NAME;
-    u8 ip[4];
-    int is_ip = x509_host_is_ipv4(host, ip);
+    /* RFC 5280 4.2.1.6 and RFC 6125 (RFC 9110 4.3.5 for https): a host given as an address is compared, byte for byte, with the
+     * iPAddress entries only (4 octets for IPv4, 16 for IPv6: "::ffff:192.0.2.1" is a 16-byte address and does not match the 4-byte
+     * 192.0.2.1); a host given as a name with the dNSName entries only. A certificate for the DNS name "2001:db8::1" or "127.0.0.1"
+     * therefore names nothing an address can match. */
+    u8 ip[16];
+    int is_ip = x509_host_is_ip(host, ip);
     const u8 *p = c->san.p, *e = c->san.p + c->san.n;
     while (p < e) {
         unsigned tag;
@@ -587,7 +667,7 @@ int x509_name_matches(const x509_cert *c, const char *host) {
         if (tag == 0x82 && !is_ip) {                                 /* dNSName (an address never matches a DNS name) */
             if (dns_pattern_matches(v.p, v.n, host, hlen)) return 0;
         } else if (tag == 0x87 && is_ip) {                           /* iPAddress */
-            if (v.n == 4 && memcmp(v.p, ip, 4) == 0) return 0;
+            if (v.n == (size_t)is_ip && memcmp(v.p, ip, v.n) == 0) return 0;
         }
     }
     return TLS_E_CERT_NAME;
@@ -651,10 +731,10 @@ static int in_subtrees(span list, int form, const u8 *name, size_t nlen, span dn
             if (form == NF_DNS && dns_name_in(name, nlen, v.p, v.n, excluded)) hit = 1;
         } else if (tag == 0x87) {
             *forms |= NF_IP;
-            if (form == NF_IP && v.n == 8 && nlen == 4) {
+            if (form == NF_IP && (v.n == 8 || v.n == 32) && nlen == v.n / 2) {   /* address and mask, IPv4 or IPv6 (RFC 5280 4.2.1.10) */
                 int in = 1;
-                for (int i = 0; i < 4; i++)
-                    if ((name[i] & v.p[4 + i]) != (v.p[i] & v.p[4 + i])) in = 0;
+                for (size_t i = 0; i < nlen; i++)
+                    if ((name[i] & v.p[nlen + i]) != (v.p[i] & v.p[nlen + i])) in = 0;
                 if (in) hit = 1;
             }
         } else if (tag == 0xa4) {                                    /* directoryName [4] EXPLICIT Name */
@@ -692,7 +772,7 @@ static int check_name_constraints(const x509_cert *ca, const x509_cert *leaf) {
         span v;
         if (asn1_read(&p, e, &tag, &v, NULL)) return TLS_E_CERT_CONSTRAINTS;
         if (tag == 0x82 && !name_allowed(ca, NF_DNS, v.p, v.n, none)) return TLS_E_CERT_CONSTRAINTS;
-        if (tag == 0x87 && v.n == 4 && !name_allowed(ca, NF_IP, v.p, v.n, none)) return TLS_E_CERT_CONSTRAINTS;
+        if (tag == 0x87 && !name_allowed(ca, NF_IP, v.p, v.n, none)) return TLS_E_CERT_CONSTRAINTS;
     }
     return 0;
 }
@@ -815,11 +895,33 @@ void x509_san_string(const x509_cert *c, char *out, size_t cap) {
         unsigned tag;
         span v;
         if (asn1_read(&p, e, &tag, &v, NULL)) break;
-        if (tag != 0x82 && !(tag == 0x87 && v.n == 4)) continue;
+        if (tag != 0x82 && !(tag == 0x87 && (v.n == 4 || v.n == 16))) continue;
         if (!first) put_str(out, cap, &n, ", ");
         first = 0;
         if (tag == 0x82) {
             for (size_t k = 0; k < v.n; k++) put(out, cap, &n, v.p[k] >= 0x20 && v.p[k] < 0x7f ? (char)v.p[k] : '?');
+        } else if (v.n == 16) {                                      /* eight groups, the longest run of zero groups as "::" (RFC 5952 4.2) */
+            static const char hexd[] = "0123456789abcdef";
+            int best = -1, best_len = 1;
+            for (int g = 0; g < 8; g++) {
+                int len = 0;
+                while (g + len < 8 && !v.p[2 * (g + len)] && !v.p[2 * (g + len) + 1]) len++;
+                if (len > best_len) { best = g; best_len = len; }
+            }
+            for (int g = 0; g < 8; g++) {
+                if (g == best) {
+                    put_str(out, cap, &n, g == 0 ? "::" : ":");
+                    g += best_len - 1;
+                    continue;
+                }
+                unsigned w = (unsigned)v.p[2 * g] << 8 | v.p[2 * g + 1];
+                int started = 0;
+                for (int sh = 12; sh >= 0; sh -= 4) {
+                    unsigned d = w >> sh & 15;
+                    if (d || started || sh == 0) { put(out, cap, &n, hexd[d]); started = 1; }
+                }
+                if (g < 7) put(out, cap, &n, ':');
+            }
         } else {
             for (int k = 0; k < 4; k++) {
                 char tmp[4];

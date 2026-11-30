@@ -99,6 +99,7 @@ typedef struct HttpParser {
     size_t line_len;
     char held[8192];            /* the last field line (as long as a line may be: real servers send 4.5 KiB Content-Security-Policy fields), held back until the next line shows it is not folded */
     size_t header_bytes;
+    size_t max_header_bytes;    /* 0: 64 KiB; set it after http_parser_init */
     int header_count;
     uint64_t body_wire, body_out;   /* bytes as received / as delivered */
     char err[160];
@@ -137,6 +138,12 @@ typedef struct HttpOptions {
     void (*on_event)(void *ctx, const char *line);                      /* progress for -v: connecting, TLS, redirects */
     void (*on_tls)(void *ctx, const TlsInfo *info);                      /* each TLS connection, after its handshake */
     void *ctx;
+    /* The whole-request limits (a server that trickles its header one byte at a time resets the silence timeout with every byte: these
+     * do not reset). 0 takes the default. */
+    int connect_timeout_ms;     /* name lookup and TCP connection: 0: 20 s, or timeout_ms when that is shorter */
+    int header_timeout_ms;      /* from the connection to the end of the response header, the TLS handshake and the request included,
+                                   in total: 0: 30 s. The body is then limited by timeout_ms of silence and by the caller. */
+    size_t max_header_bytes;    /* status line and header fields together: 0: 64 KiB (HTTP_E_TOO_BIG beyond it) */
 } HttpOptions;
 
 struct HttpResult {

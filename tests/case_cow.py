@@ -96,3 +96,70 @@ def cow_forkbench_is_cheaper():
     assert on["fork_exec_bad"] == 0 and on["failed_64mib"] == 0, on
     assert on["child_cost_64mib_kb"] < 1024 <= off["child_cost_64mib_kb"], (on, off)
     assert on["fork_wait_64mib_us"] * 2 < off["fork_wait_64mib_us"], (on, off)
+
+
+def run_linux_program(name, limit=300, cmdline="text", after_run=None):
+    """A static glibc program (tests/linux/src/NAME.c) prints in the guest what it printed on a real Linux (tests/linux/golden/NAME.txt), and leaves nothing behind."""
+    from case_linux import Inputs, build_inputs, compare_with_linux, fetch, run
+    build_inputs()
+    with Inputs() as srv, Qemu(cmdline=cmdline, mem="256M", name="t-" + name.replace("_", "-"), net="virtio-net-pci") as vm:
+        vm.expect(PROMPT, timeout=300)
+        fetch(vm, srv.port, name)
+        run(vm, f"linux /tmp/{name}", timeout=limit)                                # once to warm up (slabs), then counted
+        before = kstats(vm)
+        out, rc = run(vm, f"linux /tmp/{name}", timeout=limit)
+        after = kstats(vm)
+        compare_with_linux(name, out, rc, ("[Eiki]",))                              # the kernel announces every SIGSEGV and every kill on the console, caught or not
+        assert after["warnings"] == 0, after
+        assert after["processes"] == before["processes"], (before, after)
+        assert abs(after["free_pages"] - before["free_pages"]) < 300, (before["free_pages"], after["free_pages"])
+        return after_run(vm, run) if after_run else None
+
+
+@test
+def cow_linux_mappings_after_fork():
+    """cow_mem (Linux, glibc): MAP_SHARED|MAP_ANONYMOUS across fork in both directions and to a grandchild, mremap (move, shrink), mprotect (read-only, writable,
+    PROT_NONE) and munmap of the middle on pages a fork shares, a raw futex wake across the fork (shared word: woken; private word: not): as on a real Linux"""
+    run_linux_program("cow_mem")
+
+
+@test
+def cow_linux_fork_from_threads():
+    """cow_threads (Linux, glibc): fork from a second thread while three others write beside 8 MiB of shared pages: one thread in the child, the held mutex stays
+    locked, the child's copies and the parent's pages stay apart, the parent's threads keep running: as on a real Linux"""
+    run_linux_program("cow_threads")
+
+
+def vfork_bench(vm, run):
+    out, rc = run(vm, "linux /tmp/cow_vfork bench", timeout=300)
+    assert rc == 0, out
+    return int(re.search(r"^fork_exec_wait_us=(\d+)", out, re.M).group(1)), int(re.search(r"^vfork_exec_wait_us=(\d+)", out, re.M).group(1))
+
+
+@test
+def cow_linux_vfork():
+    """cow_vfork (Linux, glibc): vfork and clone(CLONE_VM|CLONE_VFORK) children run on the parent's memory (the parent sees their stores) and the parent sleeps
+    until they exec, exit or are killed; a failed exec, a handler in the child, posix_spawn, vfork after fork, 200 in a row: as on a real Linux. Then the price:
+    vfork+exec+wait in a process with 64 MiB of touched memory against fork+exec+wait."""
+    fork_us, vfork_us = run_linux_program("cow_vfork", after_run=vfork_bench)
+    print(f"  64 MiB process: fork+exec+wait {fork_us} us, vfork+exec+wait {vfork_us} us")
+    assert vfork_us < fork_us, (fork_us, vfork_us)                                  # the exec of a 800 KiB static program is most of both; the clone of 64 MiB of page tables is the difference
+
+
+@test
+def cow_linux_vfork_off():
+    """vfork=off: every vfork is a copy-on-write fork again; the program's lines about shared memory then differ from a real Linux, and nothing else does."""
+    import difflib
+    from case_linux import GOLDEN, Inputs, build_inputs, fetch, run
+    build_inputs()
+    with Inputs() as srv, Qemu(cmdline="text vfork=off", mem="256M", name="t-cow-vfork-off", net="virtio-net-pci") as vm:
+        vm.expect(PROMPT, timeout=300)
+        fetch(vm, srv.port, "cow_vfork")
+        out, rc = run(vm, "linux /tmp/cow_vfork", timeout=300)
+        got = [l for l in out.splitlines() if not l.startswith("[Eiki]")]
+        want = (GOLDEN / "cow_vfork.txt").read_text(encoding="utf-8").splitlines()[:-1]
+        changed = [l for l in difflib.unified_diff(want, got, lineterm="", n=0) if l.startswith("-") and not l.startswith("---")]
+        assert rc == 0 and "done" in got, out[-2000:]
+        assert "-exit: parent sees the child's store: 1" in changed and "-heap: parent sees the child's stores: 1" in changed, changed
+        assert not [l for l in changed if ": status" in l and "vfork after fork" not in l], changed     # every child still ends the way it should
+        assert kstats(vm)["warnings"] == 0

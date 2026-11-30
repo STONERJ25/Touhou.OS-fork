@@ -5,7 +5,7 @@
  * /etc/resolv.conf understands "nameserver ADDR[#PORT]" (the address may be IPv6; the port is an extension, handy for tests), "search" and "domain", and
  * "options ndots:N timeout:SECONDS attempts:N".
  *
- * getaddrinfo asks for A and AAAA records (one query after the other), honours AI_ADDRCONFIG, AI_V4MAPPED and AI_ALL, understands a scope ("fe80::1%eth0"), and orders what it found by
+ * getaddrinfo asks for A and AAAA records (both questions at once when the family is open: dnspair.c, RFC 8305 section 3), honours AI_ADDRCONFIG, AI_V4MAPPED and AI_ALL, understands a scope ("fe80::1%eth0"), and orders what it found by
  * a simple form of RFC 6724 section 6: the source address that a connected datagram socket would use tells whether a destination is reachable and which scope and label it
  * shares, then rules 1, 2, 5, 6, 8 and 9 (reachable first, matching scope, matching label, higher precedence, smaller scope, longer common prefix) and the order the servers gave.
  */
@@ -398,14 +398,68 @@ static int ask_servers(const ResConf *rc, const char *name, int qtype, Answer *o
     return silent ? -1 : 0;
 }
 
+/* One answer message of the parallel lookup, read as ask_servers reads its own: 1 with addresses in *out, 0 no such name or no data,
+ * -1 nothing usable (no answer, a broken one, SERVFAIL: the next server may know). A CNAME without its addresses is followed with
+ * ordinary single queries (rare: recursive servers send the whole chain). */
+static int digest_answer(const ResConf *rc, const unsigned char *buf, int n, int qtype, Answer *out) {
+    if (n < 0) return -1;
+    Answer a;
+    memset(&a, 0, sizeof a);
+    a.ttl = 0xFFFFFFFFu;
+    a.qtype = qtype;
+    int rcode = gap_dns_walk(buf, n, collect_rr, &a);
+    if (rcode == 3) return 0;
+    if (rcode != 0) return -1;
+    if (a.n == 0 && a.cname_followed) return ask_servers(rc, a.cname_target, qtype, out, 1);
+    if (a.n == 0) return 0;
+    *out = a;
+    return 1;
+}
+
+/* A and AAAA asked at the same moment (dnspair.c, RFC 8305 section 3), server after server. A question that got no answer in time
+ * while the other one brought addresses is reported as "no data" (0): the lookup succeeds with one family and nothing waits for a
+ * server that drops one kind of question. */
+#define DNS_RESOLUTION_DELAY_MS 50
+static void ask_both(const ResConf *rc, const char *name, Answer *a4, int *r4, Answer *a6, int *r6) {
+    unsigned char q4[300], q6[300], b4[1200], b6[1200];
+    *r4 = *r6 = -1;
+    for (int s = 0; s < rc->nns; s++) {
+        unsigned short id = 0;
+        gap_getrandom(&id, sizeof id);
+        int l4 = dns_mkquery(q4, sizeof q4, id, name, DNS_A);
+        int l6 = dns_mkquery(q6, sizeof q6, (unsigned short)(id + 1), name, DNS_AAAA);
+        if (l4 < 0 || l6 < 0) return;
+        int n4 = -1, n6 = -1;
+        if (gap_dns_query_pair((const struct sockaddr *)&rc->ns[s], rc->nslen[s], q4, l4, q6, l6, b4, sizeof b4, &n4, b6, sizeof b6, &n6,
+                               rc->timeout_ms, DNS_RESOLUTION_DELAY_MS) < 0) continue;
+        int d4 = digest_answer(rc, b4, n4, DNS_A, a4), d6 = digest_answer(rc, b6, n6, DNS_AAAA, a6);
+        if (d4 > *r4) *r4 = d4;
+        if (d6 > *r6) *r6 = d6;
+        if (d4 == 1 || d6 == 1) {                                    /* addresses: the family that stayed silent has none, as far as this lookup goes */
+            if (*r4 < 0) *r4 = 0;
+            if (*r6 < 0) *r6 = 0;
+            return;
+        }
+        if (d4 == 0 && d6 == 0) return;                              /* both answered: no such name, or no addresses */
+        if ((n4 >= 0 && (b4[3] & 15) == 3) || (n6 >= 0 && (b6[3] & 15) == 3)) {   /* NXDOMAIN from either question ends it */
+            *r4 = *r6 = 0;
+            return;
+        }
+    }
+}
+
 /* The records of the kinds the family asks for (A for AF_INET, AAAA for AF_INET6, both for AF_UNSPEC), merged. 1 with addresses, 0 none, -1 nobody answered. */
 static int ask_name(const ResConf *rc, const char *name, int family, Answer *out) {
     Answer a4, a6;
     int r4 = -2, r6 = -2;
     memset(&a4, 0, sizeof a4);
     memset(&a6, 0, sizeof a6);
-    if (family != AF_INET6) r4 = ask_servers(rc, name, DNS_A, &a4, 0);
-    if (family != AF_INET) r6 = ask_servers(rc, name, DNS_AAAA, &a6, 0);
+    if (family == AF_UNSPEC) {
+        ask_both(rc, name, &a4, &r4, &a6, &r6);
+    } else {
+        if (family != AF_INET6) r4 = ask_servers(rc, name, DNS_A, &a4, 0);
+        if (family != AF_INET) r6 = ask_servers(rc, name, DNS_AAAA, &a6, 0);
+    }
     if (r4 != 1 && r6 != 1) return (r4 < 0 && r6 < 0) ? -1 : 0;
     memset(out, 0, sizeof *out);
     out->ttl = 0xFFFFFFFFu;

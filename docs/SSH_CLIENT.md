@@ -48,7 +48,7 @@ the careful answer. `-o StrictHostKeyChecking=accept-new` remembers new hosts wi
 | Key files | OpenSSH's `openssh-key-v1`, plain or with a passphrase (bcrypt_pbkdf and aes256-ctr / aes192-ctr / aes128-ctr / `chacha20-poly1305@openssh.com`); written files are read by OpenSSH and the other way round |
 | Host keys | `known_hosts` (plain names, `[host]:port`, `*` `?` `!`, hashed `\|1\|` entries, `@revoked`; `@cert-authority` skipped), `/etc/ssh/ssh_known_hosts` too; `StrictHostKeyChecking` `ask` / `accept-new` / `yes` / `no`; `HashKnownHosts`, `UserKnownHostsFile`, `HostKeyAlias` |
 | Session | pty or not (`-t`, `-tt`, `-T`, the default), raw terminal restored on every way out, window size at the start and on every change, `TERM` (nothing else is sent as an environment), stderr kept apart, the remote exit status as ours (255 for `ssh` itself failing, a signal, `~.`), `-N`, `-n`, `-s`, `-e`, escapes `~. ~? ~~ ~R ~V ~v ~#` |
-| Forwarding | `-L`, `-R`, `-D` (SOCKS 4, 4a, 5); listeners on the loopback unless an address is given; windows as the only buffers |
+| Forwarding | `-L`, `-R`, `-D` (SOCKS 4, 4a, 5, IPv6 addresses in SOCKS 5); IPv6 addresses in brackets (`-L [::1]:8080:[2001:db8::1]:80`); listeners on both loopbacks (`127.0.0.1` and `::1`) unless an address is given, `*` or an empty address for every address of both families; windows as the only buffers |
 | Files | `scp` and `sftp` over SFTP version 3: recursive copies, `-p`, remote wildcards, batch files, `ls get put mkdir rm rmdir rename chmod ln -s cd lcd`; 16 reads or writes of 32 KiB in flight |
 | Configuration | `~/.ssh/config`, `/etc/ssh/ssh_config`, `-F`, `-o` with `Host`, `Match`, `Include`, `%` tokens ([ssh_config(5)](../initrd/ScarletDevilMansion/share/patchouli/5/ssh_config.pw)); first value wins |
 | Keepalive and timeouts | `ServerAliveInterval` / `ServerAliveCountMax`, `ConnectTimeout` |
@@ -60,7 +60,7 @@ the careful answer. `-o StrictHostKeyChecking=accept-new` remembers new hosts wi
   server (Forgejo's built-in) or an old router (Dropbear) may not.
 - Agent forwarding and X11 (`-A -X -Y`: refused; `ForwardAgent yes` in a file: said to stay off), certificates, GSSAPI, hostbased login, security keys,
   password change on login, ProxyJump / `-J`, ProxyCommand (an error: it would send the connection somewhere else than the file says), `-W`,
-  multiplexing, `-f`, IPv6 (the client is IPv4 only; the network stack has IPv6 since 2026-11-17), `SSH_ASKPASS`.
+  multiplexing, `-f`, `SSH_ASKPASS`.
 - A key that is not ed25519 in `~/.ssh` is skipped with a note; `ssh-keygen` makes ed25519 keys only (it reads and prints keys of any type).
 
 ## Security decisions

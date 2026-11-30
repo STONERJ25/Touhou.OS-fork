@@ -134,6 +134,41 @@ one. Rule: **a page with a waiter is never shared.**
 * `hardening2_oom_fork_of_a_big_process` tested that the OOM killer strikes **inside** fork's eager copy; its children only
   sleep, so with copy-on-write nothing runs out. That test now boots with `cow=off` (it still covers the eager path).
 
+## vfork (2026-11-29)
+
+`vfork` (Linux call 58) and `clone(CLONE_VM|CLONE_VFORK)` (what glibc's `posix_spawn` and `vfork` use) no longer clone
+anything: `process_vfork` (`kernel/sys/process.c`) makes a child process that **runs on the parent's address space**, on the
+parent's stack unless `clone` names another, and the parent sleeps until the child calls `execve` or ends.
+
+* **A loan, not a shared object.** `AddrSpace` is a member of `Process`, used as `p->as` in eleven files; turning it into a
+  counted pointer was too wide a change for this round. Instead the address space is *lent*: the parent takes `as.lock`,
+  the struct is copied into the child's `as` (same `pml4`, same VMA list, a fresh lock), the parent's VMA list pointer is
+  cleared (the list is the child's to change; `/proc` readers of the sleeping parent see no mappings, RSS 0), and the parent
+  sleeps on its `wait_wq` until `vfork_lent` is false. Nothing is copied or marked copy-on-write and no page table is walked.
+* **Giving back**: `process_vfork_release`, called at `execve`'s point of no return (in place of `uvm_destroy(&old)`) and in
+  `process_finalize` (exit, a fatal signal, the OOM killer: every way out), copies the struct back, with whatever the child
+  changed (a stack that grew, a page it touched), and wakes the parent, which releases `as.lock`. A failed `execve` returns
+  before the swap: the child goes on borrowing and the parent keeps sleeping, as POSIX wants.
+* **The parent's sleep is not interruptible**: a signal for it (also `SIGKILL`) is delivered when the child lets go. Linux
+  lets a fatal signal through; here the parent cannot die while its memory is in use by the child.
+* **The stack**: the child returns from the system call on the same stack, so the C library's `vfork` must not return through
+  a frame the child can overwrite (glibc's is assembly; `posix_spawn` gives the child a stack of its own). A signal handler
+  that runs in the child uses the stack below the common stack pointer; the parent's registers are in its own trap frame on
+  its kernel stack and are untouched.
+* **When it is still a fork**: a parent with more than one thread (its other threads keep running on the address space, so
+  it cannot be lent away), a process that is itself a vfork child, and `vfork=off` on the kernel command line. A vfork child
+  cannot create a Linux thread (`clone(CLONE_THREAD)` is `EAGAIN`).
+* **Inside a copy-on-write process**: the child's stores hit the parent's entries; a marked page is broken once, for the
+  parent (they are one address space), and the grandparent keeps its page (`cow_vfork`, "vfork after fork").
+* **Not done**: a native `vfork` system call and `vfork`/`posix_spawn` in `user/libc` (they need a number in the native
+  call table and an assembly stub; the native `fork` is unchanged); the native thread-creation call does not refuse a vfork
+  child (harmless: the loan ends when the last thread leaves); a threaded parent gets a fork where Linux shares.
+
+Measured (QEMU, 256 MiB guest, a glibc process with 64 MiB of touched heap, `cow_vfork bench`, mean of 50):
+`fork`+`execve`+`wait` **13.2 ms**, `vfork`+`execve`+`wait` **9.8 ms** per round (the program exec'ed is the 800 KiB static
+test binary itself, whose loading is most of both; the 3.4 ms saved are `uvm_clone`'s walk over 64 MiB of page tables and
+the copy-on-write faults the parent takes afterwards). With `vfork=off` both are the fork figure, as before this round.
+
 ## Tests
 
 `python tools/qemu-slot.py -- python tests/run_all.py cow_` (`tests/case_cow.py`; guest programs `user/test/cow_test.c`,
@@ -142,9 +177,17 @@ heap, stack and anonymous memory; kernel writes; fork with a futex waiter; `MAP_
 `munmap` in the middle; 100 fork+exec; 200 forks without a drift of the free memory; the cost of a living child (fails
 without copy-on-write); the same with `cow=off`; fork under memory pressure (impossible without); forkbench both ways.
 
+Against a real Linux (static glibc programs in `tests/linux/src`, golden outputs from `tools/linux-oracle.py`, run by
+`cow_linux_*`): `cow_mem` (`MAP_SHARED|MAP_ANONYMOUS` across fork in both directions and to a grandchild; `mremap` moving
+and shrinking, `mprotect` read-only/writable/`PROT_NONE` and `munmap` of the middle on pages a fork shares, in the child and
+in the parent while a child still holds the old pages; a raw `futex` wake across the fork on a shared and on a private
+word), `cow_threads` (fork from a second thread while three others write beside 8 MiB of shared pages), `cow_vfork` (above;
+`cow_linux_vfork_off` checks that `vfork=off` changes only the lines about shared memory). The first two found no fault in
+the design: every line matched at the first run. Not written: a fork bomb at the process limit.
+
 ## Not done
 
-* A real `vfork` (`LNX_vfork` and `clone(CLONE_VFORK|CLONE_VM)` are still a fork, now a cheap one).
+* A native `vfork` and `posix_spawn` through it (the Linux personality has the real one: "vfork" above).
 * A shared zero page for reads of untouched memory; sharing of page-table pages; `Pss`.
 * Reserving memory at fork (strict accounting), `MADV_DONTFORK`/`MADV_WIPEONFORK` (accepted and ignored, as before).
 * More than one CPU: TLB shootdown, and an atomic test of the reference count in `uvm_cow_break`.

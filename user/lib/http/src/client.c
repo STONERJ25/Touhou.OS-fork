@@ -31,6 +31,7 @@ typedef struct {
     int follow;                                                      /* redirects are followed */
     int redirect;                                                    /* this response is one, and is being followed */
     char location[HTTP_MAX_PATH + 300];
+    int headers_done;                                                /* the final response's header is complete: the header deadline is over */
 } fetch;
 
 static void event(const HttpOptions *o, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -85,6 +86,7 @@ static int is_redirect(int status) { return status == 301 || status == 302 || st
 static int cb_headers_done(void *ctx, int status) {
     fetch *f = ctx;
     f->redirect = f->follow && is_redirect(status) && f->location[0];
+    f->headers_done = 1;
     return f->redirect ? 1 : 0;                                      /* a redirect's body is thrown away */
 }
 
@@ -99,8 +101,25 @@ static int cb_body(void *ctx, const uint8_t *d, size_t n) {
 typedef struct {
     int fd;
     TlsConn *tls;
-    int timeout_ms;
+    int timeout_ms;                                                  /* the longest silence */
+    long long deadline;                                              /* now_ms() at which reading gives up whatever arrives; 0: none */
 } conn;
+
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* How long the next wait may last: the silence timeout, cut to what is left before the deadline. 0: the deadline has passed. The
+ * silence timeout alone is no limit at all against a server that sends one byte every few seconds (docs/UPDATE_PULL_REVIEW.md,
+ * finding 7): every byte starts it again. The deadline is a point in time, so nothing the server does moves it. */
+static int wait_budget(const conn *c) {
+    if (!c->deadline) return c->timeout_ms;
+    long long left = c->deadline - now_ms();
+    if (left <= 0) return 0;
+    return left < c->timeout_ms ? (int)left : c->timeout_ms;
+}
 
 /* Every address of the name, IPv6 and IPv4 (AI_ADDRCONFIG: the families this machine has), in RFC 6724 order interleaved by family,
  * started 250 ms apart and given 2 s each, the last ones the whole timeout (netconn.c, RFC 8305): a family that is broken here costs a
@@ -148,7 +167,10 @@ static int conn_write(conn *c, const char *d, size_t n) {
 
 /* > 0 bytes, 0 the end (for TLS: close_notify), HTTP_E_TRUNCATED (TLS without close_notify), < 0 error */
 static long conn_read(conn *c, uint8_t *buf, size_t n) {
+    int budget = wait_budget(c);
+    if (budget <= 0) return HTTP_E_TIMEOUT;
     if (c->tls) {
+        tls_set_timeout(c->tls, budget);
         long r = tls_read(c->tls, buf, n);
         if (r >= 0) return r;
         if (r == TLS_E_TRUNCATED) return HTTP_E_TRUNCATED;
@@ -156,7 +178,7 @@ static long conn_read(conn *c, uint8_t *buf, size_t n) {
         return HTTP_E_IO;
     }
     for (;;) {
-        if (wait_fd(c->fd, POLLIN, c->timeout_ms)) return HTTP_E_TIMEOUT;
+        if (wait_fd(c->fd, POLLIN, budget)) return HTTP_E_TIMEOUT;
         ssize_t r = recv(c->fd, buf, n, 0);
         if (r < 0 && errno == EINTR) continue;
         return r < 0 ? HTTP_E_IO : (long)r;
@@ -175,16 +197,21 @@ static void conn_close(conn *c) {
 static int exchange(fetch *f, int timeout_ms) {
     const HttpOptions *o = f->o;
     HttpResult *r = f->r;
-    conn c = { -1, NULL, timeout_ms };
+    conn c = { -1, NULL, timeout_ms, 0 };
     int https = strcmp(f->url.scheme, "https") == 0;
-    c.fd = tcp_open(f, timeout_ms);
+    int connect_ms = o->connect_timeout_ms > 0 ? o->connect_timeout_ms : timeout_ms < 20000 ? timeout_ms : 20000;
+    int header_ms = o->header_timeout_ms > 0 ? o->header_timeout_ms : 30000;
+    f->headers_done = 0;
+    c.fd = tcp_open(f, connect_ms);
     if (c.fd < 0) return c.fd;
+    c.deadline = now_ms() + header_ms;                               /* handshake, request and response header together */
     if (https) {
         TlsConfig cfg;
         if (o->tls) cfg = *o->tls;
         else memset(&cfg, 0, sizeof cfg);
         if (!cfg.alpn) cfg.alpn = "http/1.1";
         if (!cfg.timeout_ms) cfg.timeout_ms = timeout_ms;
+        if (cfg.timeout_ms < 0 || cfg.timeout_ms > header_ms) cfg.timeout_ms = header_ms;   /* each wait of the handshake; the reads after it are cut to the deadline exactly */
         cfg.flags &= ~(unsigned)TLS_NONBLOCK;
         c.tls = tls_connect(c.fd, f->url.host, &cfg);
         if (!c.tls) { conn_close(&c); return fail(r, HTTP_E_NOMEM, "out of memory for TLS"); }
@@ -217,6 +244,7 @@ static int exchange(fetch *f, int timeout_ms) {
     HttpCallbacks cb = { cb_status, cb_header, cb_headers_done, cb_body, f };
     HttpParser p;
     http_parser_init(&p, &cb, (o->no_decode ? 0 : HTTP_DECODE) | (o->head ? HTTP_HEAD : 0));
+    p.max_header_bytes = o->max_header_bytes;
     uint8_t buf[16384];
     int rc = 0;
     for (;;) {
@@ -224,6 +252,7 @@ static int exchange(fetch *f, int timeout_ms) {
         if (n > 0) {
             rc = http_parser_feed(&p, buf, (size_t)n, NULL);
             if (rc != 0) break;
+            if (f->headers_done) c.deadline = 0;                     /* the body: the silence timeout and the caller's limits */
             continue;
         }
         if (n == 0 || n == HTTP_E_TRUNCATED) {
@@ -236,7 +265,9 @@ static int exchange(fetch *f, int timeout_ms) {
             }
             break;
         }
-        if (n == HTTP_E_TIMEOUT) rc = fail(r, HTTP_E_TIMEOUT, "%s sent nothing for %d s", f->url.host, timeout_ms / 1000);
+        if (n == HTTP_E_TIMEOUT && c.deadline && now_ms() >= c.deadline)
+            rc = fail(r, HTTP_E_TIMEOUT, "%s did not finish its response header within %d s (%u bytes of it came)", f->url.host, header_ms / 1000, (unsigned)p.header_bytes);
+        else if (n == HTTP_E_TIMEOUT) rc = fail(r, HTTP_E_TIMEOUT, "%s sent nothing for %d s", f->url.host, timeout_ms / 1000);
         else if (c.tls) rc = fail(r, HTTP_E_IO, "%s: %s", f->url.host, tls_error_string(c.tls));
         else rc = fail(r, HTTP_E_IO, "%s: the connection broke", f->url.host);
         break;

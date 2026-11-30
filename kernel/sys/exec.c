@@ -389,7 +389,10 @@ static int exec_file(Process *p, const char *path, char *const argv[], char *con
     p->abi = abi;
     current->pml4 = nas.pml4;
     vmm_switch(nas.pml4);
-    uvm_destroy(&old);
+    if (process_vfork_release(p, &old)) task_yield();                /* a vfork child ran on its parent's address space until here: it goes back and the parent wakes (docs/COW.md); the parent gets the (only) CPU first,
+                                                                      * as it does on a machine with a second one, where it returns from vfork while the child's new program starts: glibc's posix_spawn caller prints
+                                                                      * "posix_spawn returned 0" before the child's first line (dyn_spawn on the Dell, 2026-11-29) */
+    else uvm_destroy(&old);
 
     for (int i = 0; i < fd_slots(p); i++) {
         int dfl = fd_getflags(p, i);                                  /* under the table lock; negative: not open */

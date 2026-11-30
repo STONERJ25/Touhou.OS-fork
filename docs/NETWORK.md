@@ -222,17 +222,26 @@ for `AF_INET` only, libhttp refused `http://[...]/`, `ssh -6` said "IPv6 is not 
 | `netconn` (`user/libc/src/netconn.c`, new) | `getaddrinfo` with `AI_ADDRCONFIG` (again without it when that leaves nothing) | both, interleaved by family (RFC 8305 section 4) | with or without `[...]` | next address after 250 ms, or at once when one fails; 2 s per attempt, the last ones the whole timeout |
 | `fetch`, `wget` (plain http) | `netconn_tcp` | both | `http://[fec0::2]:8080/` | netconn |
 | libhttp: `https_get`, `fetch https://`, `update pull`, Browser | `netconn_tcp` | both | `http://[addr]:port/` parsed (RFC 3986 3.2.2, zones as `%25`), `Host: [addr]:port`, redirects keep the brackets | netconn |
-| libtls | - | - | an IPv6 literal as server name is refused (`host_ok`; the certificate's iPAddress check knows IPv4 only): not this agent's files | - |
+| libtls | - | - | an IPv6 literal (no brackets, as `HttpUrl.host` has it) is a host: no SNI, the certificate's 16-byte iPAddress entries are compared (2026-11-29, docs/TLS.md) | - |
 | `ssh`, `ssh-keyscan`, forwarding targets (`sshc_tcp_connect`) | `getaddrinfo`, family from `AddressFamily` / `-4` / `-6` | both (`any`, the default), or one | `fec0::2`, `user@[fec0::2]`, `ssh://user@[fec0::2]:2222` | netconn |
-| `ssh -L/-D/-R` listeners | `inet_pton(AF_INET)` | IPv4 only (unchanged) | no | - |
+| `ssh -L/-D/-R` listeners (`user/bin/ssh/fwdspec.c`, `forward.c`) | `inet_pton`, either family | both: no address binds `127.0.0.1` and `::1`, `*` binds `0.0.0.0` and `::` (2026-11-29) | `-L [::1]:8080:[2001:db8::1]:80`, `-D [::1]:1080`, `-R 9001:[::1]:80`; SOCKS5 IPv6 addresses | of a pair, the IPv6 listener may be missing on a machine without IPv6; any other bind failure fails the forwarding |
 | `sntp`, `ntpdate` | `getaddrinfo` (UDP) with `AI_ADDRCONFIG` | both | `fec0::2`, `[fec0::2]` | the three tries go to the first three interleaved addresses in turn |
 | `ping`, `ping6`, `nslookup`, `host`, `nc` | as before (already dual-stack, see "Using it") | both | yes | `ping` uses IPv6 when there is no A record |
 
 What "fallback" costs: on the host (`tests/host/test_netaddr.py`, Linux loopback with an IPv6 port whose SYNs are dropped) the IPv4 address won after
 250 ms; in QEMU (`net6apps_names_literals_fallback`: the first address an on-link `2001:db8::99` that nobody answers for) `fetch` and `https_get` must
 finish within 3 s of the guest's clock. A refused IPv6 address (RST) costs nothing: the next attempt starts at once.
-Not done: the asynchronous DNS part of RFC 8305 (A and AAAA are asked one after the other and both awaited, so a server that never answers AAAA still
-costs the resolver's timeout), NAT64, remembering which family worked, IPv6 listeners for `ssh -L/-D`.
+Not done: NAT64, remembering which family worked.
+
+**A and AAAA in parallel (2026-11-29, agent `net-polish`).** `getaddrinfo` with an open family sends both questions at the same moment over one
+socket (`user/libc/src/dnspair.c`, RFC 8305 section 3) and returns as soon as connecting can start: an AAAA answer with addresses ends the wait at
+once; an A answer with addresses is followed by a "resolution delay" of 50 ms for the AAAA answer; NXDOMAIN ends it at once; an answer without
+addresses waits for the other one up to the resolver's timeout. A question that is still open after the timeout is sent once more, as before.
+Measured on the host (`tests/host/test_dnspair.py`, a name server in the test that drops one kind of question): AAAA never answered: the lookup
+returns after 50 to 60 ms (it was the whole timeout twice: 6 s with the default 3 s); A never answered and AAAA at once: a few milliseconds; both
+answered: one round trip and the two questions leave within 50 ms of each other. What it costs: the family that stayed silent is missing from that
+answer (and from the cache entry, for at most the record's TTL and 300 s), so a late AAAA answer is not used for this connection (RFC 8305 would
+add it to the list while connecting: not done). `AF_INET`-only and `AF_INET6`-only lookups ask one question as before.
 
 ## The cards
 

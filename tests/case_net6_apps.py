@@ -163,3 +163,39 @@ def net6apps_no_repeated_acks_after_fin():
     mine = [x for x in lines if x.startswith("TCP   10.0.2.15:") and f"> 10.0.2.2:{port} " in x]
     repeats = sum(1 for a, b in zip(mine, mine[1:]) if a == b and a.endswith("len=0"))
     assert mine and repeats <= 1, f"{repeats} repeated bare ACKs:\n" + "\n".join(mine[-30:])
+
+
+@test
+def net6apps_ssh_forward_ipv6_listeners():
+    """the guest's ssh client with IPv6 forwardings, logged in to the guest's own sshd: -L without an address listens on 127.0.0.1 and ::1, -L [::1]:port on ::1
+    alone, -D [::1]:port likewise, and -R with a bracketed IPv6 target connects to it over IPv6; data crosses each of them"""
+    from case_sshclient import ClientGuest
+    with ClientGuest("t-net6apps-fwd", cmdline_extra="sshd.remoteforward=local") as g:
+        g.setup_keys("k")
+        for i in range(3):
+            g.run(f"echo service-{i} | nc -l 700{i} &")
+        g.run("echo service-6 | nc -l -6 7006 &")                                   # on :: : the target of the remote forward, reached as [::1]
+        g.run("ssh -F /dev/null -o UserKnownHostsFile=/tmp/kh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -i /tmp/k -N "
+              "-L 8100:127.0.0.1:7000 -L [::1]:8101:127.0.0.1:7001 -L 127.0.0.1:8103:127.0.0.1:7002 -D [::1]:8102 -R 9001:[::1]:7006 "
+              "marisa@127.0.0.1 > /tmp/fwd.log 2>&1 &")
+        deadline = time.time() + scaled(90)
+        while True:
+            listening = g.out("netstat -l")
+            if all(f":{p}" in listening for p in (8100, 8101, 8102, 8103, 9001)):
+                break
+            assert time.time() < deadline, (listening, g.out("cat /tmp/fwd.log"))
+            time.sleep(1)
+        v6 = lambda port: re.search(r"::1\]?[:.]%d\b" % port, listening)             # noqa: E731
+        v4 = lambda port: re.search(r"127\.0\.0\.1:%d\b" % port, listening)          # noqa: E731
+        assert v4(8100) and v6(8100), listening                                      # no address: both loopbacks
+        assert v6(8101) and not v4(8101), listening                                  # [::1]: that one alone
+        assert v6(8102) and not v4(8102), listening
+        assert v4(8103) and not v6(8103), listening
+        out, rc = g.run("nc -w 20 ::1 8100", timeout=120)
+        assert "service-0" in out, (out, g.out("cat /tmp/fwd.log"))
+        out, rc = g.run("nc -w 20 ::1 8101", timeout=120)
+        assert "service-1" in out, (out, g.out("cat /tmp/fwd.log"))
+        out, rc = g.run("nc -w 20 127.0.0.1 8103", timeout=120)
+        assert "service-2" in out, (out, g.out("cat /tmp/fwd.log"))
+        out, rc = g.run("nc -w 20 127.0.0.1 9001", timeout=120)                      # sshd's listener -> the client -> [::1]:7006
+        assert "service-6" in out, (out, g.out("cat /tmp/fwd.log"))

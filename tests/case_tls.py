@@ -573,3 +573,63 @@ def tls_guest_internet():
     finally:
         files.stop()
         shutil.rmtree(folder, ignore_errors=True)
+
+
+@test
+def tls_guest_ipv6_literal():
+    """https://[fec0::2]:port/ from the guest: the certificate's 16-byte iPAddress entry is what verifies it, no server_name is sent for an address, the Host header
+    keeps the brackets; a certificate for other names and addresses is refused (exit 3) with the names it has"""
+    if skip_reason():
+        return
+    import ipaddress
+    from case_net6 import wait_ready
+    with Setup("t-tls-v6-literal") as s:
+        now = datetime.datetime.now(datetime.timezone.utc)
+        day = datetime.timedelta(days=1)
+
+        def site(name, sans):
+            key = ec.generate_private_key(ec.SECP256R1())
+            b = x509.CertificateBuilder().subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "v6 literal")])).public_key(key.public_key())
+            b = b.serial_number(x509.random_serial_number()).issuer_name(s.pki.ca_cert.subject).not_valid_before(now - day).not_valid_after(now + 30 * day)
+            b = b.add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            b = b.add_extension(x509.SubjectAlternativeName(sans), critical=False)
+            b = b.add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+            cert = b.sign(s.pki.ca_key, hashes.SHA256())
+            (s.pki.dir / f"{name}.pem").write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+            (s.pki.dir / f"{name}.key").write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(*s.pki.files(name))
+            names = []
+            ctx.sni_callback = lambda sock, server_name, c: names.append(server_name)
+
+            def answer(c):
+                req = read_request(c)
+                host = re.search(rb"\r\nHost: ([^\r]*)", req)
+                body = b"over IPv6, host=" + (host.group(1) if host else b"-") + b"\n"
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(body) + body)
+                c.unwrap()
+            srv = Raw.__new__(Raw)                                                  # Raw, on the IPv6 loopback (QEMU's fec0::2 is the host's ::1)
+            threading.Thread.__init__(srv, daemon=True)
+            srv.fn, srv.ctx, srv.done = answer, ctx, False
+            srv.sock = socket.socket(socket.AF_INET6)
+            srv.sock.bind(("::1", 0))
+            srv.sock.listen(8)
+            srv.sock.settimeout(0.5)
+            srv.port = srv.sock.getsockname()[1]
+            srv.start()
+            return srv, names
+
+        good, good_names = site("v6good", [x509.IPAddress(ipaddress.ip_address("fec0::2")), x509.DNSName("tls.test")])
+        other, _ = site("v6other", [x509.IPAddress(ipaddress.ip_address("fec0::3")), x509.IPAddress(ipaddress.ip_address("10.0.2.2")), x509.DNSName("tls.test")])
+        try:
+            wait_ready(s.g)
+            out, rc = s.get(f"https://[fec0::2]:{good.port}/")
+            assert rc == 0 and f"over IPv6, host=[fec0::2]:{good.port}" in out, (rc, out[-1500:])
+            assert good_names == [None], good_names                                 # RFC 6066: no address in the server_name extension
+            out, rc = s.get(f"https://[fec0:0:0:0:0:0:0:2]:{good.port}/")           # another spelling of the same 16 bytes
+            assert rc == 0 and "over IPv6" in out, (rc, out[-1500:])
+            out, rc = s.get(f"https://[fec0::2]:{other.port}/")
+            assert rc == 3 and "not valid for fec0::2" in out and "fec0::3" in out and "over IPv6" not in out, (rc, out[-1500:])
+        finally:
+            good.stop()
+            other.stop()

@@ -1,0 +1,22 @@
+shared: parent sees the child's write: 1
+shared: parent sees the child's first touch: 1
+shared: child status: 21
+shared: parent sees the grandchild's write: 1
+mremap: child (moved 1, contents 2, zero tail 4, writable 8, neighbour 16, old gone 32, shrink 64): 127
+mremap: parent's pages untouched by the child: 1
+mremap: parent: 63
+mremap: child that kept the old pages: 22
+mprotect: child (ro 1, write faults 2, value kept 4, rw 8, write lands 16): 31
+mprotect: parent still reads its own byte: 1
+mprotect: parent: 31
+mprotect: child that kept the old page: 23
+mprotect: PROT_NONE inherited: 24
+munmap: child (unmapped 1, sides kept 2, middle faults 4, sides writable 8): 15
+munmap: parent keeps all six pages: 1
+futex shared: the child was woken at most once: 1
+futex shared: child status: 25
+futex private: parent's wake finds no waiter: 0
+futex private: child timed out: 26
+futex private: value inherited: 27
+done
+exit status: 0

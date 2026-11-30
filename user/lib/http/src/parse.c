@@ -328,8 +328,11 @@ int http_parser_feed(HttpParser *p, const uint8_t *d, size_t n, size_t *used) {
             break;
         }
         int in_header = p->state == S_STATUS || p->state == S_HEADERS || p->state == S_TRAILERS;
-        if (in_header && (p->header_bytes += take) > MAX_HEADER_BYTES) {
-            fail(p, HTTP_E_TOO_BIG, "the response header is larger than 64 KiB");
+        size_t max_header = p->max_header_bytes ? p->max_header_bytes : MAX_HEADER_BYTES;
+        if (in_header && (p->header_bytes += take) > max_header) {
+            char msg[80];
+            snprintf(msg, sizeof msg, "the response header is larger than %u KiB", (unsigned)(max_header / 1024));
+            fail(p, HTTP_E_TOO_BIG, msg);
             break;
         }
         memcpy(p->line + p->line_len, d + i, take);

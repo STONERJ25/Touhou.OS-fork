@@ -1,0 +1,11 @@
+threads before the fork: 4
+child (first thread 1, one thread 2, mutex stays locked 4, others frozen 8, own copies 16): 31
+child (first thread 1, one thread 2, mutex stays locked 4, others frozen 8, own copies 16): 31
+child (first thread 1, one thread 2, mutex stays locked 4, others frozen 8, own copies 16): 31
+parent's word untouched: 1
+parent's pages untouched by the children: 1
+parent's threads still run: 1
+threads after the forks: 4
+mutex free after the join: 1
+done
+exit status: 0

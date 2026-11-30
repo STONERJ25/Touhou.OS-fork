@@ -563,6 +563,7 @@ static long clone_thread(TrapFrame *tf, u64 flags) {
     if (flags & ~(base | optional)) return -ENOSYS;
     if (!A1(tf)) return -EINVAL;                    /* a thread runs on a stack of its own */
     Process *p = me();
+    if (p->vfork_parent) return -EAGAIN;            /* a vfork child lives on borrowed memory until it execs: no threads there */
     if (p->nthreads >= THREADS_PER_PROC_MAX || thread_count() >= THREADS_TOTAL_MAX) return -EAGAIN;
     int utid = process_alloc_id();
     if ((flags & LNX_CLONE_PARENT_SETTID) && A2(tf) && copy_to_user((void *)A2(tf), &utid, sizeof utid)) return -EFAULT;
@@ -582,7 +583,8 @@ static long lnx_clone(TrapFrame *tf) {
     if (flags & ~(u64)(LNX_CSIGNAL | LNX_CLONE_VM | LNX_CLONE_VFORK | LNX_CLONE_PARENT_SETTID | LNX_CLONE_CHILD_SETTID | LNX_CLONE_CHILD_CLEARTID)) return -ENOSYS;
     TrapFrame child = *tf;
     if (A1(tf)) child.rsp = A1(tf);
-    long pid = process_fork_ex(&child, (flags & LNX_CLONE_CHILD_SETTID) ? A3(tf) : 0, (flags & LNX_CLONE_CHILD_CLEARTID) ? A3(tf) : 0);
+    bool vf = (flags & (LNX_CLONE_VM | LNX_CLONE_VFORK)) == (LNX_CLONE_VM | LNX_CLONE_VFORK);       /* what posix_spawn passes: the child borrows the address space (docs/COW.md, "vfork") */
+    long pid = (vf ? process_vfork : process_fork_ex)(&child, (flags & LNX_CLONE_CHILD_SETTID) ? A3(tf) : 0, (flags & LNX_CLONE_CHILD_CLEARTID) ? A3(tf) : 0);
     if (pid > 0 && (flags & LNX_CLONE_PARENT_SETTID) && A2(tf)) {
         u32 v = (u32)pid;
         copy_to_user((void *)A2(tf), &v, sizeof v);
@@ -591,6 +593,8 @@ static long lnx_clone(TrapFrame *tf) {
 }
 
 /* exit(status) ends the calling thread; the last thread out ends the process with that status. exit_group ends them all. */
+static long lnx_vfork(TrapFrame *tf) { return process_vfork(tf, 0, 0); }
+
 static long lnx_exit(TrapFrame *tf) {
     SyscallFn f = syscall_native(me()->nthreads > 1 ? SYS_thread_exit : SYS_exit);
     return f ? f(tf) : -ENOSYS;
@@ -731,7 +735,7 @@ static const LinuxCall g_calls[LINUX_NSYSCALLS] = {
     [LNX_brk] = NATIVE(SYS_brk), [LNX_ioctl] = OWN(lnx_ioctl), [LNX_readv] = OWN(lnx_readv), [LNX_writev] = OWN(lnx_writev),
     [LNX_access] = NATIVE(SYS_access), [LNX_pipe] = NATIVE(SYS_pipe), [LNX_sched_yield] = NATIVE(SYS_yield),
     [LNX_dup] = NATIVE(SYS_dup), [LNX_dup2] = NATIVE(SYS_dup2), [LNX_nanosleep] = OWN(lnx_nanosleep), [LNX_clock_nanosleep] = OWN(lnx_clock_nanosleep), [LNX_getpid] = NATIVE(SYS_getpid),
-    [LNX_fork] = NATIVE(SYS_fork), [LNX_vfork] = NATIVE(SYS_fork), [LNX_execve] = NATIVE(SYS_execve), [LNX_exit] = OWN(lnx_exit),
+    [LNX_fork] = NATIVE(SYS_fork), [LNX_vfork] = OWN(lnx_vfork), [LNX_execve] = NATIVE(SYS_execve), [LNX_exit] = OWN(lnx_exit),
     [LNX_uname] = OWN(lnx_uname), [LNX_fcntl] = OWN(lnx_fcntl),
     [LNX_truncate] = NATIVE(SYS_truncate), [LNX_ftruncate] = NATIVE(SYS_ftruncate), [LNX_chdir] = NATIVE(SYS_chdir),
     [LNX_rename] = NATIVE(SYS_rename), [LNX_mkdir] = NATIVE(SYS_mkdir), [LNX_rmdir] = NATIVE(SYS_rmdir), [LNX_link] = NATIVE(SYS_link),

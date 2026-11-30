@@ -124,6 +124,11 @@ kept in RAM and says so in the log, because a silently new key would make every 
 
 ## Port forwarding
 
+(The OS's own `ssh` client, since 2026-11-29: IPv6 in forwardings, `-L [::1]:8080:host:80`, `-D [::1]:1080`, `-R 9001:[::1]:80`; without an address a
+local listener binds `127.0.0.1` and `::1`. The text is read by `user/bin/ssh/fwdspec.c`: colons separate the fields, an IPv6 address stands in
+brackets. Tests: `tests/host/test_sshfwdspec.py`, `net6apps_ssh_forward_ipv6_listeners`. The server side below is unchanged: `sshd` listens for `-R`
+on `127.0.0.1` only and takes IPv4 targets.)
+
 An ssh connection can carry other connections inside it. With `ssh -L`, the client listens on a port of its own machine and every connection made
 there travels through the encrypted ssh connection to the server, which connects onward to a target it is told (a `direct-tcpip` channel, RFC 4254
 section 7.2). This is how a service that listens only on this machine is used from another one without being opened to the network: the remote

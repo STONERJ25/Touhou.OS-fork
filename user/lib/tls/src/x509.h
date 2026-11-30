@@ -65,6 +65,8 @@ typedef struct {
 
 int  x509_parse(x509_cert *c, const u8 *der, size_t len);                   /* 0 or TLS_E_CERT_PARSE */
 int  x509_check_signature(const x509_cert *c, const x509_cert *issuer);     /* 0 or TLS_E_CERT_SIGNATURE / _UNSUPPORTED / _WEAK */
+int  x509_host_is_ipv6(const char *s, u8 ip[16]);                          /* 1 if s is an IPv6 literal (no brackets; a zone is ignored) */
+int  x509_host_is_ip(const char *s, u8 ip[16]);                            /* 4, 16 or 0 (a name) */
 int  x509_host_is_ipv4(const char *s, u8 ip[4]);                            /* 1 if s is a dotted-quad literal */
 int  x509_name_matches(const x509_cert *c, const char *host);               /* 0 or TLS_E_CERT_NAME */
 void x509_name_string(span name, char *out, size_t cap);                    /* "C=US, O=Example, CN=host", control characters replaced */

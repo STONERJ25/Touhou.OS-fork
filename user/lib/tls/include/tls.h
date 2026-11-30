@@ -149,6 +149,9 @@ TlsConn *tls_new(int fd, const char *host, const TlsConfig *cfg);      /* no I/O
 int   tls_handshake(TlsConn *c);                /* 0 done, TLS_WANT_*, or < 0 */
 int   tls_status(const TlsConn *c);             /* 0 connected (or closed cleanly), TLS_WANT_* while the handshake runs, else the error */
 long  tls_read(TlsConn *c, void *buf, size_t n);         /* > 0 bytes, 0 after close_notify, TLS_WANT_*, < 0 error */
+/* Changes the longest silence the blocking calls allow from now on (as TlsConfig.timeout_ms: 0 = 30 s, < 0 = forever): libhttp
+ * shortens it as its whole-header deadline comes near. */
+void tls_set_timeout(TlsConn *c, int timeout_ms);
 long  tls_write(TlsConn *c, const void *buf, size_t n);  /* bytes accepted (all of them when blocking), TLS_WANT_*, < 0 */
 int   tls_flush(TlsConn *c);                    /* 0 when nothing is queued any more, TLS_WANT_WRITE, < 0 */
 size_t tls_pending(const TlsConn *c);           /* decrypted bytes ready for tls_read */

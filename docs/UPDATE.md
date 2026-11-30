@@ -390,8 +390,10 @@ up its network, complete an HTTP exchange and verify a P-256 signature correctly
 
 - Not tried on the Dell.
 - The refusal of a dirty ESP that nothing explains has no test of its own.
-- A fetch's deadline is only looked at while body bytes arrive; before the body only libhttp's 20 s of silence applies, so a server that trickles its headers can hold a pull
-  for a long time (nothing is installed). A whole-request deadline belongs in `user/lib/http`. Redirects to another host are followed (the signature decides what is installed).
+- (Closed 2026-11-29.) A fetch's own deadline is only looked at while body bytes arrive, and a server that trickled its headers could hold a pull for a long time. libhttp now
+  gives up a response header that is not complete 30 s after the connection (and one larger than 64 KiB), whatever arrives: docs/TLS.md, "Deadlines and limits of a fetch".
+- Files are still fetched into memory (the kernel and the initrd, about 12 MiB together). Streaming them to `/tmp` was looked at and left: `/tmp` is tmpfs, that is memory
+  too, and the install step (`update.c`, `upd_install`) takes buffers, so the gain needs an install that reads files. Redirects to another host are followed (the signature decides what is installed).
 - The self-confirmation proves the network stack, HTTP, SHA-256 and ECDSA of the new build and nothing else (a broken desktop confirms itself; the `.old` set stays for `update rollback`).
 - The files are held in memory while they are fetched (not in `/tmp`, which is RAM as well): a 24 MB set needs that much free memory.
 - HTTPS uses the image's trust store (`/etc/ssl/cacert.pem`); plain HTTP is as safe for integrity, since the signature covers everything.

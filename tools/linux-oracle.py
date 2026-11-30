@@ -96,6 +96,7 @@ HOSTED_PROGRAMS.update({                            # descriptors beyond 64, FIF
     "fds_more": ([], {}),                           # the review round (docs/FDS_REVIEW.md): zombies, pidfd_getfd, FIFO poll, wake-ups
     "fds_stress": ([], {}),                         # threads growing one descriptor table while they fork
 })
+HOSTED_PROGRAMS.update({"cow_mem": ([], {}), "cow_threads": ([], {}), "cow_vfork": ([], {})})      # what a fork shares (docs/COW.md, tests/case_cow.py)
 HOSTED_PROGRAMS.update({                            # the Linux view of /proc as facts about its formats, static and dynamic (tests/case_linux_proc.py)
     "proc_probe": (["alpha", "beta"], {"FOO": "bar"}),
     "dyn_proc_probe": (["alpha", "beta"], {"FOO": "bar"}),

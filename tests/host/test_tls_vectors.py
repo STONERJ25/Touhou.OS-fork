@@ -69,6 +69,7 @@ def sources():
     srcs = sorted((TLS / "src").glob("*.c")) + sorted(s for s in (REPO / "user" / "lib" / "sshcrypto" / "src").glob("*.c") if s.stem in ("curve25519", "sha512", "chachapoly"))   # libtls needs only Ed25519 and ChaCha20-Poly1305 from it: the ssh client's sshc_*.c want the OS's libc headers
     if (HTTP / "src").is_dir():
         srcs += sorted((HTTP / "src").glob("*.c")) + sorted((REPO / "user" / "lib" / "z" / "src").glob("*.c"))
+        srcs.append(REPO / "user" / "libc" / "src" / "netconn.c")       # libhttp connects through it (POSIX calls only, so the host's C library serves)
     return srcs
 
 
@@ -80,15 +81,21 @@ def build_tool():
     srcs = [REPO / "tests" / "host" / "tlstool.c"] + sources()
     headers = list((TLS / "src").glob("*.h")) + list((TLS / "include").glob("*.h")) + list(HTTP.glob("*/*.h")) + \
         list((REPO / "user" / "lib" / "z").glob("*/*.h")) + list((REPO / "user" / "lib" / "sshcrypto").glob("*/*.h"))
-    newest_header = max(h.stat().st_mtime for h in headers)
     cc = x86ref.find_cc()
     if not cc:
         raise unittest.SkipTest("no C compiler")
     inc = ["-I", str(TLS / "include"), "-I", str(TLS / "src"), "-I", str(REPO / "user" / "lib" / "sshcrypto" / "include")]
     defs = []
     if (HTTP / "src").is_dir():
-        inc += ["-I", str(HTTP / "include"), "-I", str(REPO / "user" / "lib" / "z" / "include")]
-        defs = ["-DWITH_HTTP=1"]
+        hostinc = OUT / "inc"                                            # netconn.h alone out of the OS's libc headers: the host's C library stays the C library
+        hostinc.mkdir(exist_ok=True)
+        nh = REPO / "user" / "libc" / "include" / "netconn.h"
+        if not (hostinc / "netconn.h").exists() or (hostinc / "netconn.h").read_bytes() != nh.read_bytes():
+            (hostinc / "netconn.h").write_bytes(nh.read_bytes())
+        headers.append(hostinc / "netconn.h")
+        inc += ["-I", str(HTTP / "include"), "-I", str(REPO / "user" / "lib" / "z" / "include"), "-I", str(hostinc)]
+        defs = ["-DWITH_HTTP=1", "-D_GNU_SOURCE"]
+    newest_header = max(h.stat().st_mtime for h in headers)
     is_gcc = "gcc" in Path(cc).name
     san = ["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"] if is_gcc else ["-O2", "-g"]
     base = [cc, *san, "-std=gnu17", "-Wall", "-Wextra", *(["-Werror"] if is_gcc else []), "-Wno-unused-parameter", "-Wno-sign-compare", *defs, *inc]
@@ -2125,7 +2132,7 @@ class HttpUrls(unittest.TestCase):
         ]
         for u, want in cases:
             self.assertEqual(self.url(u), want, u)
-        for bad in ("ftp://example.org/", "example.org", "http:/x", "http://", "http://user@host/", "http://[::1]/", "http://h:0/",
+        for bad in ("ftp://example.org/", "example.org", "http:/x", "http://", "http://user@host/", "http://[::1/", "http://[1]/", "http://h:0/",     # (IPv6 literals parse since 2026-11: tests/host/test_netaddr.py)
                     "http://h:65536/", "http://h:12a/", "http://bad host/", "http://h%41/"):
             self.assertTrue(self.url(bad).startswith("error"), bad)
 

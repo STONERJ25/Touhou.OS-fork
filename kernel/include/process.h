@@ -97,6 +97,8 @@ typedef struct Process {
     struct Process *sibling;
     struct Process *all_next;
     WaitQueue wait_wq;              /* the parent blocks here in waitpid */
+    struct Process *vfork_parent;   /* vfork child (docs/COW.md, "vfork"): `as` is the parent's address space, on loan until this process execs or exits; NULL otherwise */
+    bool vfork_lent;                /* vfork parent: its address space is with a child; the calling thread sleeps on wait_wq until it comes back */
     VNode *old_cwd[8];              /* directories left by chdir, released at exit: another thread may still be resolving a path against one */
 
     u64 sig_pending;                /* process-directed signals not yet taken by a thread (a set, see siginfo.h; per-thread masks live in Task) */
@@ -196,8 +198,11 @@ int      uvm_unmap(AddrSpace *as, u64 addr, u64 len);
 int      uvm_protect(AddrSpace *as, u64 addr, u64 len, u32 prot);
 u64      uvm_find_free(AddrSpace *as, u64 len);
 int      uvm_clone(AddrSpace *dst, const AddrSpace *src);
+#define  PROCESS_VFORK_DEFAULT 1                               /* vfork lends the address space unless "vfork=off" (docs/COW.md) */
 #define  UVM_COW_DEFAULT 1                                     /* copy-on-write fork unless "cow=off" (0: only with "cow=on"); docs/COW.md */
 bool     uvm_cow_enabled(void);
+int      process_vfork(TrapFrame *tf, u64 settid_addr, u64 cleartid_addr);     /* fork whose child borrows the parent's address space until execve or exit ("vfork=off": a plain fork) */
+bool     process_vfork_release(struct Process *c, AddrSpace *borrowed);        /* execve and exit: gives `borrowed` back and wakes the parent; false when c is no vfork child */
 u64      uvm_keep_cow(u64 newfl, u64 oldfl);                   /* new entry flags for a page that may still be marked copy-on-write */
 int      uvm_cow_break(AddrSpace *as, u64 va, bool can_sleep); /* as->lock held: the page at va becomes private (0, -ENOMEM) */
 void     uvm_destroy(AddrSpace *as);

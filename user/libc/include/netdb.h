@@ -94,6 +94,11 @@ int gap_dns_servers(struct sockaddr_in *out, int max);
 int gap_dns_servers_sa(struct sockaddr_storage *out, socklen_t *lens, int max);
 /* Sends one query to one server (UDP, retried) and stores the raw answer; returns its length, or -1 with h_errno set. */
 int gap_dns_query(const struct sockaddr_in *server, const char *name, int qtype, unsigned char *answer, int cap, int timeout_ms);
+/* The A and the AAAA question (complete query messages with different ids) sent together to one server; returns as soon as connecting
+ * can start (RFC 8305 section 3; the rule is in dnspair.c). *n4 and *n6: the answers' lengths, -1 for one that did not come. 0, or -1
+ * when neither came. */
+int gap_dns_query_pair(const struct sockaddr *server, socklen_t slen, const unsigned char *q4, int q4len, const unsigned char *q6, int q6len,
+                       unsigned char *ans4, int cap4, int *n4, unsigned char *ans6, int cap6, int *n6, int timeout_ms, int grace_ms);
 int gap_dns_query_sa(const struct sockaddr *server, socklen_t slen, const char *name, int qtype, unsigned char *answer, int cap, int timeout_ms);
 /* Walks a raw answer: calls fn for every resource record with its owner name, type, class, ttl and rdata (rdata is relative
  * to msg, so names inside it can be expanded with gap_dns_name). Returns the response code (0 = no error) or -1 if malformed. */

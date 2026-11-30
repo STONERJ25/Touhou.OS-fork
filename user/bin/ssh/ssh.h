@@ -34,6 +34,9 @@ int session_run(SshcConn *c, const SessionOpts *o);
 
 /* forward.c: the forwardings of the session. forwards_init() sets them up (opening listeners, asking the server for -R ports); forwards_fds() adds the descriptors
  * the poll loop must watch; forwards_service() acts on what poll reported. forwards_list() prints them for the ~# escape. */
+/* fwdspec.c: the text of -L, -R and -D (IPv6 addresses in brackets), and the addresses a local listener binds for it */
+bool ssh_fwd_parse(const char *spec, char kind, char *addr, int *port, char *host, int *hostport);   /* addr 64 bytes, host 256 */
+int  ssh_fwd_bind_addrs(const char *addr, const char *out[2]);
 typedef struct Forwards Forwards;
 Forwards *forwards_new(SshcConn *c, const SessionOpts *o);
 int  forwards_start(Forwards *f, SshcConn *c, const SessionOpts *o);           /* 0, or -1 when ExitOnForwardFailure applies and one failed */

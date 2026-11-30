@@ -6,7 +6,8 @@
  *   -R [bind:]port:host:hostport   asks the server to listen on a port ("tcpip-forward"); every connection it gets comes back as a "forwarded-tcpip" channel and is
  *                                  made to host:hostport from here
  *
- * Listeners are bound to the loopback address unless an address is given: forwarding only adds reach if the person asks for it. Each forwarded connection is a
+ * IPv6 addresses are written in brackets ("-L [::1]:8080:[2001:db8::1]:80"); fwdspec.c reads the text. Listeners are bound to the loopback addresses (127.0.0.1
+ * and ::1) unless an address is given: forwarding only adds reach if the person asks for it. Each forwarded connection is a
  * channel; bytes are moved with the channel's windows as the only buffers: data from the server is acknowledged (the window reopened) only after it has been
  * written to the socket, and the socket is read only while the server's window is open, so a slow side slows the other down instead of filling memory.
  *
@@ -76,50 +77,34 @@ static void note(const char *fmt, ...) {
 
 /* ------------------------------------------------------------------------------------------------ the specifications */
 
-/* "[addr:]port:host:hostport" (kinds L and R) or "[addr:]port" (D). */
-static bool parse_spec(const char *spec, char kind, char *addr, int *port, char *host, int *hostport) {
-    char buf[400];
-    sshc_cpy(buf, sizeof buf, spec);
-    char *f[5];
-    int n = 0;
-    for (char *p = buf; n < 5;) {
-        f[n++] = p;
-        char *colon = strchr(p, ':');
-        if (!colon) break;
-        *colon = 0;
-        p = colon + 1;
+/* The text is taken apart in fwdspec.c (ssh_fwd_parse; brackets around IPv6 addresses). A listener is one socket of one family:
+ * "no address" and "*" mean two of them (127.0.0.1 and ::1, or 0.0.0.0 and ::), and the IPv6 one is IPV6_V6ONLY so that the pair can
+ * hold the same port (without it "::" would claim the IPv4 side as well on systems that map it, and the second bind would fail). */
+static int listen_on(const char *where, int port, char *why, size_t cap, int *err) {
+    struct sockaddr_storage ss;
+    socklen_t sl;
+    memset(&ss, 0, sizeof ss);
+    struct sockaddr_in *s4 = (struct sockaddr_in *)&ss;
+    struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&ss;
+    if (inet_pton(AF_INET, where, &s4->sin_addr) == 1) {
+        s4->sin_family = AF_INET;
+        s4->sin_port = htons((unsigned short)port);
+        sl = sizeof *s4;
+    } else if (inet_pton(AF_INET6, where, &s6->sin6_addr) == 1) {
+        s6->sin6_family = AF_INET6;
+        s6->sin6_port = htons((unsigned short)port);
+        sl = sizeof *s6;
+    } else {
+        snprintf(why, cap, "bad address '%s'", where);
+        *err = EINVAL;
+        return -1;
     }
-    int want = kind == 'D' ? 1 : 3;
-    sshc_cpy(addr, 64, kind == 'R' ? "localhost" : "127.0.0.1");                 /* a remote forward asks the server for "localhost": its own loopback */
-    int i = 0;
-    if (n == want + 1) {
-        if (kind == 'R') sshc_cpy(addr, 64, !strcmp(f[0], "*") ? "" : f[0]);       /* "" : every address, if the server allows it */
-        else sshc_cpy(addr, 64, !f[0][0] || !strcmp(f[0], "*") ? "0.0.0.0" : !strcmp(f[0], "localhost") ? "127.0.0.1" : f[0]);
-        i = 1;
-    } else if (n != want) {
-        return false;
-    }
-    *port = atoi(f[i]);
-    if (*port < 0 || *port > 65535 || (*port == 0 && kind != 'R')) return false;
-    if (kind != 'D') {
-        sshc_cpy(host, 256, f[i + 1]);
-        *hostport = atoi(f[i + 2]);
-        if (!host[0] || *hostport < 1 || *hostport > 65535) return false;
-    }
-    return true;
-}
-
-static int listen_on(const char *where, int port, char *why, size_t cap) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) { snprintf(why, cap, "%s", strerror(errno)); return -1; }
+    int fd = socket(ss.ss_family, SOCK_STREAM, 0);
+    if (fd < 0) { *err = errno; snprintf(why, cap, "%s", strerror(*err)); return -1; }
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    struct sockaddr_in sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons((unsigned short)port);
-    if (inet_pton(AF_INET, where, &sa.sin_addr) != 1) { snprintf(why, cap, "bad address '%s'", where); close(fd); return -1; }
-    if (bind(fd, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(fd, 16) < 0) { snprintf(why, cap, "%s", strerror(errno)); close(fd); return -1; }
+    if (ss.ss_family == AF_INET6) setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
+    if (bind(fd, (struct sockaddr *)&ss, sl) < 0 || listen(fd, 16) < 0) { *err = errno; snprintf(why, cap, "%s", strerror(*err)); close(fd); return -1; }
     set_nonblock(fd);
     return fd;
 }
@@ -299,9 +284,11 @@ static int socks_step(FwdConn *fc, char *host, size_t hcap, int *port) {
         size_t need;
         if (h[3] == 1) need = 4 + 4 + 2;
         else if (h[3] == 3) { if (n < 5) return 0; need = 4 + 1 + h[4] + 2; }
-        else { uint8_t r[10] = { 5, 8, 0, 1, 0, 0, 0, 0, 0, 0 }; ssize_t w = write(fc->fd, r, 10); (void)w; return -1; }   /* IPv6: not available here */
+        else if (h[3] == 4) need = 4 + 16 + 2;                                    /* an IPv6 address (RFC 1928: ATYP 4) */
+        else { uint8_t r[10] = { 5, 8, 0, 1, 0, 0, 0, 0, 0, 0 }; ssize_t w = write(fc->fd, r, 10); (void)w; return -1; }   /* an address type that does not exist */
         if (n < need) return 0;
         if (h[3] == 1) snprintf(host, hcap, "%u.%u.%u.%u", h[4], h[5], h[6], h[7]);
+        else if (h[3] == 4) { if (!inet_ntop(AF_INET6, h + 4, host, (socklen_t)hcap)) return -1; }
         else { size_t l = h[4] < hcap - 1 ? h[4] : hcap - 1; memcpy(host, h + 5, l); host[l] = 0; }
         *port = h[need - 2] << 8 | h[need - 1];
         return 1;
@@ -382,24 +369,42 @@ int forwards_start(Forwards *f, SshcConn *c, const SessionOpts *o) {
     for (int i = 0; i < o->nlocal + o->ndynamic; i++) {
         bool dyn = i >= o->nlocal;
         const char *spec = dyn ? o->dynamic[i - o->nlocal] : o->local[i];
-        Listener *l = &f->lis[f->nlis];
-        if (f->nlis >= MAX_LISTENERS) { fprintf(stderr, "ssh: too many forwardings\n"); rc = -1; break; }
-        memset(l, 0, sizeof *l);
-        l->kind = dyn ? 'D' : 'L';
-        if (!parse_spec(spec, l->kind, l->addr, &l->port, l->host, &l->hostport)) {
+        Listener spec_l;
+        memset(&spec_l, 0, sizeof spec_l);
+        spec_l.kind = dyn ? 'D' : 'L';
+        if (!ssh_fwd_parse(spec, spec_l.kind, spec_l.addr, &spec_l.port, spec_l.host, &spec_l.hostport)) {
             fprintf(stderr, "ssh: bad forwarding specification '%s'\n", spec);
             rc = -1;
             continue;
         }
-        char why[200];
-        l->fd = listen_on(l->addr, l->port, why, sizeof why);
-        if (l->fd < 0) {
-            fprintf(stderr, "ssh: bind [%s]:%d: %s\nssh: Could not request local forwarding.\n", l->addr, l->port, why);
-            rc = -1;
-            continue;
+        /* One listener per address: both loopbacks when no address was given. Of such a pair the IPv6 one may be missing when this
+         * machine has no IPv6 (the family or the address is not there): the forwarding then exists on IPv4 alone. Every other failure
+         * of either one (the port is taken, no permission) fails the whole forwarding and closes its other half: a person who asked for
+         * port 8080 must not get a forward that works for `::1` and silently not for `127.0.0.1`. */
+        const char *where[2];
+        int nwhere = ssh_fwd_bind_addrs(spec_l.addr, where), first = f->nlis, failed = 0;
+        char why[200] = "";
+        for (int k = 0; k < nwhere && !failed; k++) {
+            if (f->nlis >= MAX_LISTENERS) { fprintf(stderr, "ssh: too many forwardings\n"); failed = 1; break; }
+            Listener *l = &f->lis[f->nlis];
+            *l = spec_l;
+            sshc_cpy(l->addr, sizeof l->addr, where[k]);
+            int err = 0;
+            l->fd = listen_on(l->addr, l->port, why, sizeof why, &err);
+            if (l->fd < 0) {
+                bool no_family = err == EAFNOSUPPORT || err == EADDRNOTAVAIL || err == EPROTONOSUPPORT;
+                if (nwhere == 2 && k == 1 && no_family) { sshc_debug(1, "bind [%s]:%d: %s (no IPv6 here: IPv4 alone)", l->addr, l->port, why); continue; }
+                fprintf(stderr, "ssh: bind [%s]:%d: %s\nssh: Could not request local forwarding.\n", l->addr, l->port, why);
+                failed = 1;
+                break;
+            }
+            sshc_debug(1, "Local connections to [%s]:%d forwarded to %s", l->addr, l->port, l->kind == 'D' ? "a SOCKS client's choice" : l->host);
+            f->nlis++;
         }
-        sshc_debug(1, "Local connections to %s:%d forwarded to %s", l->addr, l->port, l->kind == 'D' ? "a SOCKS client's choice" : l->host);
-        f->nlis++;
+        if (failed) {
+            while (f->nlis > first) close(f->lis[--f->nlis].fd);
+            rc = -1;
+        }
     }
     c->open_fn = on_server_open;
     c->open_ctx = f;
@@ -407,7 +412,7 @@ int forwards_start(Forwards *f, SshcConn *c, const SessionOpts *o) {
         if (f->nrem >= MAX_REMOTE) { rc = -1; break; }
         Remote *r = &f->rem[f->nrem];
         memset(r, 0, sizeof *r);
-        if (!parse_spec(o->remote[i], 'R', r->addr, &r->port, r->host, &r->hostport)) {
+        if (!ssh_fwd_parse(o->remote[i], 'R', r->addr, &r->port, r->host, &r->hostport)) {
             fprintf(stderr, "ssh: bad forwarding specification '%s'\n", o->remote[i]);
             rc = -1;
             continue;
@@ -463,20 +468,27 @@ int forwards_fds(Forwards *f, struct pollfd *fds, int max) {
 }
 
 static void accept_one(Forwards *f, SshcConn *c, Listener *l) {
-    struct sockaddr_in sa;
+    struct sockaddr_storage sa;
     socklen_t sl = sizeof sa;
     int fd = accept(l->fd, (struct sockaddr *)&sa, &sl);
     if (fd < 0) return;
     set_nonblock(fd);
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    char orig[48] = "127.0.0.1";
-    inet_ntop(AF_INET, &sa.sin_addr, orig, sizeof orig);
+    char orig[48] = "127.0.0.1";                                               /* the originator the server is told (RFC 4254 7.2) */
+    int orig_port = 0;
+    if (sa.ss_family == AF_INET6) {
+        inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&sa)->sin6_addr, orig, sizeof orig);
+        orig_port = ntohs(((struct sockaddr_in6 *)&sa)->sin6_port);
+    } else {
+        inet_ntop(AF_INET, &((struct sockaddr_in *)&sa)->sin_addr, orig, sizeof orig);
+        orig_port = ntohs(((struct sockaddr_in *)&sa)->sin_port);
+    }
     char desc[96];
     snprintf(desc, sizeof desc, "%s %.40s:%d", l->kind == 'D' ? "dynamic" : "local", l->addr, l->port);
     FwdConn *fc = conn_new(f, fd, desc);
     if (!fc) { close(fd); return; }
-    if (l->kind == 'L') open_direct(f, c, fc, l->host, l->hostport, orig, ntohs(sa.sin_port));
+    if (l->kind == 'L') open_direct(f, c, fc, l->host, l->hostport, orig, orig_port);
     /* kind D: the SOCKS handshake comes first; the channel is opened when the request is in */
 }
 

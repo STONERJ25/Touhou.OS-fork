@@ -1,0 +1,26 @@
+exit: parent sees the child's store: 1
+exit: the child was another process: 1
+exit: status: 11
+wait: the parent ran only after the child had ended: 1
+wait: status: 12
+exec: parent sees the store made before the exec: 1
+exec: status of the new program: 33
+failed exec: the child went on and the parent sees it: 1
+failed exec: status: 13
+killed: parent resumed: 1
+killed: status: 1009
+handler in the child ran once: 1
+handler: status: 15
+handler still the parent's: 1
+heap: parent sees the child's stores: 1
+heap: status: 16
+clone(CLONE_VM|CLONE_VFORK): parent sees the store: 1
+clone: status: 14
+posix_spawn: 0
+posix_spawn: status: 33
+posix_spawn of a missing program is ENOENT: 1
+vfork after fork: status: 18
+vfork after fork: the first process keeps its pages: 1
+200 vforks: 1
+done
+exit status: 0

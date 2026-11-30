@@ -71,7 +71,12 @@ tls_close(c);                                           /* sends close_notify, f
   explained; `tls_status()` is 0 once connected, `TLS_WANT_*` while a non-blocking handshake runs, else the `TLS_E_*` error.
 * **Host names:** a DNS name (lower-cased, a trailing dot removed, letters, digits, `-`, `_`, `.`; internationalized names in their
   `xn--` form) goes into SNI and is matched against the certificate's subjectAltName DNS entries; a dotted IPv4 address is matched
-  against its IP entries and no SNI is sent. The Common Name is never used.
+  against its IP entries and no SNI is sent; an IPv6 address literal without brackets (`2001:db8::1`, what `HttpUrl.host` holds for
+  `https://[2001:db8::1]/`) likewise (2026-11-29). The Common Name is never used. The rules for an address: no `server_name` extension
+  (RFC 6066 section 3); the address is compared byte for byte with the `iPAddress` entries only, 4 octets for IPv4 and 16 for IPv6
+  (RFC 5280 4.2.1.6), so `::ffff:192.0.2.7` does not match an entry `192.0.2.7`, any spelling of the same address matches
+  (`0:0:0:0:0:0:0:1` is `::1`), a zone (`fe80::1%eth0`) is ignored, and a `dNSName` that spells an address matches nothing; a CA's
+  `iPAddress` name constraints (8 or 32 octets) apply to both sizes (16-byte entries went unchecked before).
 * **Flags** (`TlsConfig.flags`): `TLS_NONBLOCK`, `TLS_INSECURE`, `TLS_ONLY_TLS12`, `TLS_ONLY_TLS13`, `TLS_REQUIRE_CLOCK`,
   `TLS_NO_AESNI` (tests). `TlsConfig.suites` restricts the bulk ciphers (`TLS_SUITE_AES128_GCM`, `_AES256_GCM`, `_CHACHA20`).
 * **What happened:** `tls_info(c)` gives the version, suite, group, the server's signature scheme, ALPN, whether a
@@ -174,6 +179,23 @@ closes without `close_notify` (many do) costs nothing. A body that only the end 
 the server sent `close_notify`; otherwise `http_get` fails with `HTTP_E_TRUNCATED` (the bytes went to `on_body` already), because
 whoever can cut the TCP connection could have cut the body. Over plain HTTP there is no way to tell, and the end is accepted.
 
+### Deadlines and limits of a fetch (2026-11-29)
+
+`HttpOptions.timeout_ms` is the longest *silence*, and every byte starts it again: a server that sent its response header one byte every few
+seconds kept `http_get` alive as long as it liked (docs/UPDATE_PULL_REVIEW.md, finding 7). Three more fields, 0 for the default:
+
+| field | default | what it limits |
+|---|---|---|
+| `connect_timeout_ms` | 20 s (or `timeout_ms` when shorter) | the name lookup and the TCP connection |
+| `header_timeout_ms` | 30 s | from the connection to the end of the response header *in total*: TLS handshake, request, status line and fields; each redirect starts a new one |
+| `max_header_bytes` | 64 KiB | status line and fields together (`HTTP_E_TOO_BIG`; 256 fields and 8 KiB a line as before) |
+
+The body stays limited by the silence timeout and by the caller (`on_body` may stop it; `update pull` has a deadline per file). The error is
+`HTTP_E_TIMEOUT` with "did not finish its response header within N s (K bytes of it came)". `tls_set_timeout()` (new in libtls) lets libhttp cut
+each TLS read to what is left. Not covered: each wait *inside* the TLS handshake is cut to the header limit, but a server that trickles handshake
+records can add them up (the handshake has no deadline of its own yet). Tests: `tests/host/test_http_deadline.py` (a byte every 200 ms against a
+1.5 s limit: given up after 1.5 s; a header without end: refused by size or field count within a second; a slow body is not cut).
+
 ## https_get
 
 ```
@@ -231,7 +253,7 @@ stapled responses: a revoked certificate is accepted until it expires); Certific
 read past and never required); fetching a missing intermediate from the Authority Information Access URL (a server that forgets
 its intermediate is refused where a browser would manage); P-521, Ed448, DSA, finite-field Diffie-Hellman, RSA key exchange,
 CBC suites, anything with SHA-1, RC4, 3DES or export strength; compression; post-quantum hybrid groups (servers fall back to
-x25519); Encrypted Client Hello; the record_size_limit extension (records are at most 16 KiB anyway); IPv6 anywhere; a TLS server
+x25519); Encrypted Client Hello; the record_size_limit extension (records are at most 16 KiB anyway); a TLS server
 (the record layer, the key schedule and the certificate code would serve one; the handshake state machine is client-only);
 HTTP/2, keep-alive and pipelining (one request per connection), proxies, `Range`, compression other than gzip/deflate (`br` and
 `zstd` are never asked for and passed through untouched if sent anyway), POST and friends in `http_get` (the parser does not care).

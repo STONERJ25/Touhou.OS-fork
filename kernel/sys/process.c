@@ -6,6 +6,7 @@
 #include "ktime.h"
 #include "arch.h"
 #include "irq.h"
+#include "cmdline.h"
 
 extern bool (*g_user_fault_hook)(TrapFrame *tf, u64 cr2);
 extern bool (*g_pagefault_hook)(TrapFrame *tf, u64 cr2);
@@ -249,7 +250,51 @@ void path_normalize(const char *base, const char *path, char *out, size_t n) {
 
 /* fork with the two extras of Linux's clone(2): settid_addr (CLONE_CHILD_SETTID) is a word in the child's copy of memory that receives its thread id, and cleartid_addr
  * (CLONE_CHILD_CLEARTID) the word that is zeroed and futex-woken when the child exits. Either may be 0. The child is given both before it can run. */
-int process_fork_ex(TrapFrame *tf, u64 settid_addr, u64 cleartid_addr) {
+static int fork_common(TrapFrame *tf, u64 settid_addr, u64 cleartid_addr, bool lend);
+int process_fork_ex(TrapFrame *tf, u64 settid_addr, u64 cleartid_addr) { return fork_common(tf, settid_addr, cleartid_addr, false); }
+
+/* vfork (POSIX: obsolescent but specified; Linux's clone(CLONE_VM|CLONE_VFORK)), docs/COW.md "vfork". The child is a process of its own (pid, descriptors,
+ * signal actions) that RUNS ON THE PARENT'S ADDRESS SPACE: nothing is cloned, no page becomes copy-on-write, and what the child stores the parent finds. The
+ * AddrSpace is a member of the Process, so "sharing" is a loan: the parent's `as` is copied into the child's, the parent keeps as.lock (readers of
+ * /proc/<pid>/maps wait) and sleeps, and execve or exit of the child copies the address space back with whatever the child changed and wakes the parent. The
+ * sleep cannot be interrupted, as on Linux, where only a fatal signal ends it; here not even that: a signal for the parent waits until the child lets go.
+ * A parent with more than one thread cannot lend (its other threads keep running on the address space), nor can a child that is itself on a loan: both get an
+ * ordinary copy-on-write fork, as every vfork did before. "vfork=off" on the kernel command line makes that the rule. */
+static int g_vfork = -1;
+static bool vfork_enabled(void) {
+    if (g_vfork < 0) {
+        char v[8];
+        g_vfork = PROCESS_VFORK_DEFAULT;
+        if (cmdline_value("vfork", v, sizeof v)) g_vfork = strcmp(v, "off") == 0 ? 0 : strcmp(v, "on") == 0 ? 1 : PROCESS_VFORK_DEFAULT;
+    }
+    return g_vfork != 0;
+}
+
+int process_vfork(TrapFrame *tf, u64 settid_addr, u64 cleartid_addr) {
+    Process *par = current->proc;
+    if (!vfork_enabled() || par->nthreads > 1 || par->vfork_parent || par->execing) return fork_common(tf, settid_addr, cleartid_addr, false);
+    int pid = fork_common(tf, settid_addr, cleartid_addr, true);
+    if (pid <= 0) return pid;
+    wait_event(par->wait_wq, !par->vfork_lent);     /* the child's execve or exit; it runs on our stack until then */
+    mutex_unlock(&par->as.lock);
+    return pid;
+}
+
+bool process_vfork_release(Process *c, AddrSpace *borrowed) {
+    Process *par = c->vfork_parent;
+    if (!par) return false;
+    u64 f = irq_save();
+    Mutex keep = par->as.lock;                      /* held by the sleeping parent, perhaps with readers queued: it stays as it is */
+    par->as = *borrowed;                            /* the mappings as the child left them (a stack that grew, a page it touched) */
+    par->as.lock = keep;
+    c->vfork_parent = NULL;
+    par->vfork_lent = false;
+    irq_restore(f);
+    wq_wake_all(&par->wait_wq);
+    return true;
+}
+
+static int fork_common(TrapFrame *tf, u64 settid_addr, u64 cleartid_addr, bool lend) {
     Process *par = current->proc;
     if (rlimit_nproc_exceeded(par)) return -EAGAIN;        /* RLIMIT_NPROC: the real user has as many processes as the limit allows */
     Process *c = process_alloc();
@@ -292,11 +337,21 @@ int process_fork_ex(TrapFrame *tf, u64 settid_addr, u64 cleartid_addr) {
     }
     irq_restore(fl);
 
-    int rc = uvm_new(&c->as);
-    if (!rc) {
-        mutex_lock(&par->as.lock);                  /* a sibling thread must not change the mappings while they are copied */
-        rc = uvm_clone(&c->as, &par->as);
-        mutex_unlock(&par->as.lock);
+    int rc = 0;
+    if (lend) {                                     /* vfork: the child takes the address space itself; the lock stays ours until it comes back */
+        mutex_lock(&par->as.lock);
+        c->as = par->as;
+        mutex_init(&c->as.lock);
+        c->vfork_parent = par;
+        par->vfork_lent = true;
+        par->as.vmas = NULL;                        /* the list is the child's to change now: /proc readers of the sleeping parent (which take no lock) find no mappings rather than stale ones; the page tables stay valid */
+    } else {
+        rc = uvm_new(&c->as);
+        if (!rc) {
+            mutex_lock(&par->as.lock);              /* a sibling thread must not change the mappings while they are copied */
+            rc = uvm_clone(&c->as, &par->as);
+            mutex_unlock(&par->as.lock);
+        }
     }
     if (rc) {
         for (int i = 0; i < fd_slots(c); i++) if (c->fds[i]) file_put(c->fds[i]);
@@ -327,6 +382,13 @@ int process_fork_ex(TrapFrame *tf, u64 settid_addr, u64 cleartid_addr) {
         for (int i = 0; i < fd_slots(c); i++) if (c->fds[i]) file_put(c->fds[i]);
         if (c->cwd) vnode_put(c->cwd);
         if (c->root) vnode_put(c->root);
+        if (lend) {                                 /* nothing was lent after all */
+            c->vfork_parent = NULL;
+            par->vfork_lent = false;
+            par->as.vmas = c->as.vmas;
+            c->as.pml4 = 0, c->as.vmas = NULL;
+            mutex_unlock(&par->as.lock);
+        }
         uvm_destroy(&c->as);
         process_free(c);
         return -ENOMEM;
@@ -354,7 +416,8 @@ static NORETURN void process_finalize(Process *p, int status) {
     /* Leave the dying address space before freeing it. */
     vmm_switch(vmm_kernel_pml4());
     current->pml4 = vmm_kernel_pml4();
-    uvm_destroy(&p->as);
+    if (process_vfork_release(p, &p->as)) p->as.pml4 = 0, p->as.vmas = NULL;      /* a vfork child that ends without an execve: the address space goes back to the parent */
+    else uvm_destroy(&p->as);
 
     u64 f = irq_save();
     bool wake_init = false;

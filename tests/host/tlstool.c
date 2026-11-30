@@ -746,6 +746,9 @@ static void http_commands(void) {
             else if (!strcmp(a, "head=1")) o.head = 1;
             else if (!strncmp(a, "redirs=", 7)) o.max_redirects = atoi(a + 7);
             else if (!strncmp(a, "timeout=", 8)) o.timeout_ms = atoi(a + 8);
+            else if (!strncmp(a, "ctimeout=", 9)) o.connect_timeout_ms = atoi(a + 9);
+            else if (!strncmp(a, "htimeout=", 9)) o.header_timeout_ms = atoi(a + 9);
+            else if (!strncmp(a, "maxheader=", 10)) o.max_header_bytes = (size_t)atoi(a + 10);
             else if (!strcmp(a, "nodecode=1")) o.no_decode = 1;
             else if (!strncmp(a, "time=", 5)) tls_set_time(strtoll(a + 5, NULL, 10));
             else if (!strcmp(a, "jar=1")) { if (!g_jar) g_jar = http_jar_new(); o.jar = g_jar; }

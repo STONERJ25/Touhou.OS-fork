@@ -559,6 +559,10 @@ static int host_ok(const char *h) {
     return h[0] != '.' && strstr(h, "..") == NULL;
 }
 
+void tls_set_timeout(TlsConn *c, int timeout_ms) {
+    if (c) c->timeout_ms = timeout_ms == 0 ? TLS_DEFAULT_TIMEOUT_MS : timeout_ms;
+}
+
 TlsConn *tls_new(int fd, const char *host, const TlsConfig *cfg) {
     static const TlsConfig defaults;
     if (!cfg) cfg = &defaults;
@@ -594,9 +598,11 @@ TlsConn *tls_new(int fd, const char *host, const TlsConfig *cfg) {
         for (size_t i = 0; i < n; i++) c->host[i] = (char)(host[i] >= 'A' && host[i] <= 'Z' ? host[i] + 32 : host[i]);
         if (n && c->host[n - 1] == '.') c->host[n - 1] = 0;
     }
-    u8 ip[4];
-    c->host_is_ip = c->host[0] && x509_host_is_ipv4(c->host, ip);
-    if (c->host[0] && !host_ok(c->host)) {
+    /* An address literal, IPv4 or IPv6 without brackets ("2001:db8::1", as HttpUrl.host has it): no server_name extension is sent for
+     * it (RFC 6066 section 3: "Literal IPv4 and IPv6 addresses are not permitted"), and the certificate must carry it as an iPAddress. */
+    u8 ip[16];
+    c->host_is_ip = c->host[0] && x509_host_is_ip(c->host, ip);
+    if (c->host[0] && !c->host_is_ip && !host_ok(c->host)) {
         tls_fail(c, TLS_E_ARG, -1, "'%s' is not a host name this library can use (internationalized names must be given in their xn-- form)", host);
         return c;
     }

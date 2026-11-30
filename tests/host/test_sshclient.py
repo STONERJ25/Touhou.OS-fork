@@ -35,7 +35,8 @@ def have_gcc():
 
 def lib_sources():
     """Everything the OS links into libsshcrypto.a, plus libgap's crypto.c for SHA-256 and MD5."""
-    return sorted((LIB / "src").glob("*.c")) + [ROOT / "user" / "libc" / "src" / "crypto.c"]
+    return sorted((LIB / "src").glob("*.c")) + [ROOT / "user" / "libc" / "src" / "crypto.c",
+                                                ROOT / "user" / "libc" / "src" / "netconn.c"]      # sshc_tcp_connect connects through it (POSIX calls only)
 
 
 def newest(paths):
