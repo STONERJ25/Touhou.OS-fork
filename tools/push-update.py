@@ -375,7 +375,7 @@ def push(args):
     if args.no_trial or args.no_confirm:
         print("push-update: not confirming." + ("" if args.no_trial else " `sudo update confirm` within five minutes, or the machine restarts."))
         return 0
-    m = re.search(r"installed by the last push: version (\S+?),", status)
+    m = re.search(r"installed by the last (?:push|pull): version (\S+?),", status)
     if "this start: the new files, on trial" not in status or not m or m.group(1) != version:
         print(f"push-update: the machine is up, but it is not on a trial start of version {version} (it reports version {m.group(1) if m else 'none'}); not confirming. "
               "`sudo update status` and `sudo update confirm` on the machine are yours to run.", file=sys.stderr)

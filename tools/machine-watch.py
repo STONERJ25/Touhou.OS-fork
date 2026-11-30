@@ -131,7 +131,7 @@ def confirm_trial(m, version, dry):
     if "this start: the PREVIOUS kernel and initrd" in out:
         log("it came back on the PREVIOUS files: the new ones did not come up in time. Nothing confirmed.")
         return 6
-    found = re.search(r"installed by the last push: version (\S+?),", out)
+    found = re.search(r"installed by the last (?:push|pull): version (\S+?),", out)
     if "this start: the new files, on trial" in out and "update.try: present" in out and found and found.group(1) == version:
         if dry:
             log("dry run: would confirm now")

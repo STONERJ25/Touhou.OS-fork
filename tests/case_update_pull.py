@@ -18,7 +18,7 @@ from pathlib import Path
 from harness import test, BUILD, scaled
 from qemu import free_port
 from case_espgrant import esp_files, esp_check
-from case_update import UpdateGuest, new_system, esp_stamp_in_guest, kernel_bytes_in_log, ROOT_PROMPT
+from case_update import UpdateGuest, new_system, esp_stamp_in_guest, kernel_bytes_in_log, ROOT_PROMPT, push_update
 
 ROOT = Path(__file__).resolve().parent.parent
 _spec = importlib.util.spec_from_file_location("serve_update", ROOT / "tools" / "serve-update.py")
@@ -86,7 +86,8 @@ def update_pull_whole_way():
     src = pull_system("pull1")
     with UpdateGuest("update-pull") as g:
         old_len = kernel_bytes_in_log(g)[-1]
-        out, rc = g.run("update pull http://10.0.2.2:1/ --no-reboot")
+        # (a build in the owner's checkout carries the owner's public key since 2026-11-29: assets/local/update/pubkey.hex; the test makes its own image keyless)
+        out, rc = g.run("rm -f /etc/update/pubkey; update pull http://10.0.2.2:1/ --no-reboot")
         assert rc != 0 and "no signing key in this image" in out, out
         put_key(g)
         issued = int(time.time())
@@ -300,6 +301,32 @@ def update_pull_hung_kernel_falls_back_and_is_not_pulled_again():
         stop(srv)
     f = esp_files(g.img, "kernel.elf", "update.try", "update.iss")
     assert f["kernel.elf"] == files_a["kernel.elf"] and f["update.try"] is None and f["update.iss"] == f"issued {issued + 2}\ndone\n".encode(), f["update.iss"]
+
+
+@test
+def update_pull_after_a_push_takes_only_newer_manifests():
+    """a machine that is pushed to and pulls as well (remote-update.py push while update.pull= is set): a manifest that was published before the last push is older
+    than the pushed files and is refused, so the next start does not replace a newer pushed build with an older publish; one published after the push is installed"""
+    published_before = int(time.time()) - 120
+    old = files_of(pull_system("pp-old"))
+    pushed = pull_system("pp-pushed")
+    later = files_of(pull_system("pp-later"))
+    with UpdateGuest("update-pull-after-push") as g:
+        put_key(g)
+        r = g.ssh("sudo update recv --no-trial", input=push_update.build_stream([("kernel.elf", (pushed / "kernel.elf").read_bytes()),
+                                                                                   ("initrd.img", (pushed / "initrd.img").read_bytes())], "pp-pushed"))
+        assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+        out = g.run("update status")[0]
+        assert "installed by the last push: version pp-pushed" in out, out
+        with Server(su.build_manifest(old, KEY, "pp-old", published_before), old) as s:
+            out, rc = g.run(f"update pull {s.url} --no-reboot", timeout=300)
+        assert rc == 2 and "rollback protection" in out, out
+        assert "installed by the last push: version pp-pushed" in g.run("update status")[0]
+        with Server(su.build_manifest(later, KEY, "pp-later", int(time.time()) + 120), later) as s:
+            out, rc = g.run(f"update pull {s.url} --no-reboot", timeout=400)
+        assert rc == 0 and "result: installed" in out, out
+        out = g.run("update status")[0]
+        assert "installed by the last pull: version pp-later" in out and "(from http://10.0.2.2:" in out, out
 
 
 @test

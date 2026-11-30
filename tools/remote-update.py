@@ -10,6 +10,13 @@
   python tools/remote-update.py check --off-after                 ... and switch the machine off again afterwards
   python tools/remote-update.py off                                sudo poweroff
   python tools/remote-update.py pin                               fetch the machine's ssh host key through the jump host and keep it, if it has the pinned fingerprint
+  python tools/remote-update.py publish [serve-update.py export options]   sign build/esp into the pull folder (pull_dir, default ~/TouhouOS-updates), for the machine's `update pull`
+  python tools/remote-update.py host                              serve the pull folder on this PC (pull_port, default 8090) until Ctrl-C, one line per request
+
+`publish` and `host` are the other way to update (docs/UPDATE.md, "Pulling from a server"): the machine fetches a signed manifest by itself (`update.pull=URL` on its command
+line, or `sudo update pull URL`), so no connection from this PC has to last through the restart. `publish` refuses an image that would lock the machine out: one without
+this PC's ssh key (as `push` does) or without the public half of the signing key (a pulled system that has no key cannot confirm itself). It never ships cmdline.txt (the
+machine keeps its own); give one with `push --cmdline` when it has to change.
 
 Nothing has to be installed anywhere: the jump host only needs sshd (TCP forwarding for the account) and python3, and the wake script is piped to it over ssh. The machine's own ssh host key is
 checked on this PC, end to end (the jump host sees only ciphertext), against the fingerprint in the config. Without --via (on the machine's own network) everything goes directly, and the packet is
@@ -41,7 +48,7 @@ import sshvia  # noqa: E402
 CONFIG = Path.home() / ".touhou-os" / "remote.json"
 DEFAULTS = {"user": "marisa", "port": 22, "key": "~/.ssh/touhou_ed25519", "via": None, "via_key": None, "via_options": [], "ssh_options": [], "host": None, "mac": None,
             "wake_bind": None, "broadcast": None, "wake_seconds": 20, "fingerprint": None, "known_hosts": "~/.touhou-os/known_hosts", "host_key_alias": "touhou-machine",
-            "boot_wait": 300}
+            "boot_wait": 300, "pull_dir": "~/TouhouOS-updates", "pull_port": 8090}
 
 # What runs on the jump host to find the machine by its MAC address when its address has changed (a DHCP lease that was given away while it was off): the ARP table, after a few
 # datagrams to every address of the /24 (each makes the kernel ask who has it; only the machine that is on answers). Nothing is written anywhere.
@@ -385,7 +392,7 @@ class Remote:
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["setup", "status", "wake", "push", "check", "off", "pin"])
+    ap.add_argument("command", choices=["setup", "status", "wake", "push", "check", "off", "pin", "publish", "host"])
     ap.add_argument("--config", default=str(CONFIG), help=f"the config file (default {CONFIG})")
     ap.add_argument("--ssh", default="ssh", help="the ssh client (default: ssh from the PATH)")
     ap.add_argument("--scp", default="scp", help="the scp client, for `check` (default: scp from the PATH)")
@@ -402,9 +409,13 @@ def main(argv=None):
     args, rest = ap.parse_known_args(argv)
     if rest and rest[0] == "--":
         rest = rest[1:]
-    if rest and args.command not in ("push", "check"):
+    if rest and args.command not in ("push", "check", "publish"):
         ap.error("unexpected arguments: " + " ".join(rest))
     cfg = load_config(args.config)
+    if args.command == "publish":
+        return cmd_publish(cfg, rest)
+    if args.command == "host":
+        return cmd_host(cfg)
     for key in ("via", "via_key", "host", "user", "key", "mac", "wake_bind", "broadcast", "fingerprint", "known_hosts", "host_key_alias", "port", "via_options", "ssh_options",
                 "wake_seconds", "boot_wait"):
         v = getattr(args, key)
@@ -446,6 +457,98 @@ def main(argv=None):
         return 130
     finally:
         r.close()
+
+
+def image_pubkey(initrd):
+    """The public key (130 hex digits) the image carries as /etc/update/pubkey, or None."""
+    import io
+    import tarfile
+    push_update = load_tool("push-update.py")
+    try:
+        tar = push_update.initrd_tar(initrd)
+        with tarfile.open(fileobj=io.BytesIO(tar)) as t:
+            m = t.getmember("Hakurei/etc/update/pubkey")
+            return t.extractfile(m).read().decode("ascii", "replace").strip()
+    except (KeyError, ValueError, tarfile.TarError):
+        return None
+
+
+def cmd_publish(cfg, extra, src="build/esp"):
+    """Signs the build into the pull folder after the checks a pulled image needs: the files and the ssh key guard of push-update.py (dry run, no network) and the signing key's
+    public half in the image. The manifest never carries cmdline.txt."""
+    src = Path(src)
+    for i, a in enumerate(extra):
+        if a == "--src" and i + 1 < len(extra):
+            src = Path(extra[i + 1])
+    rc = load_tool("push-update.py").run(["--host", cfg["host"] or "machine", "--key", cfg["key"], "--src", str(src), "--dry-run"])
+    if rc != 0:
+        print("remote-update: publish: the image is refused (see above); nothing was published", file=sys.stderr)
+        return rc
+    serve = TOOLS / "serve-update.py"
+    r = subprocess.run([sys.executable, str(serve), "pubkey", "--format", "hex"], capture_output=True, text=True)
+    want = r.stdout.strip()
+    if r.returncode != 0 or len(want) != 130:
+        print(f"remote-update: publish: no signing key to sign with ({(r.stderr or r.stdout).strip()[-300:]}); `python tools/serve-update.py keygen` makes one", file=sys.stderr)
+        return 2
+    have = image_pubkey((src / "initrd.img").read_bytes())
+    if have != want:
+        print("remote-update: publish: the image does not carry the public half of this PC's signing key as /etc/update/pubkey"
+              + (" (it carries another key)" if have else " (it carries none)") + ": a machine that pulled it could not verify the next update nor confirm itself. "
+              "Build in the main checkout with assets/local/update/pubkey.hex in place (python tools/serve-update.py pubkey --format hex --out assets/local/update/pubkey.hex)",
+              file=sys.stderr)
+        return 2
+    out = Path(cfg["pull_dir"]).expanduser()
+    out.mkdir(parents=True, exist_ok=True)
+    extra = [a for a in extra if a not in ("--no-cmdline",)]
+    r = subprocess.run([sys.executable, str(serve), "export", "--no-cmdline", "--src", str(src), *[a for i, a in enumerate(extra) if not (a == "--src" or (i and extra[i - 1] == "--src"))], str(out)])
+    if r.returncode != 0:
+        return r.returncode
+    print(f"remote-update: published into {out}; `python tools/remote-update.py host` serves it (port {cfg['pull_port']}); the machine takes it with `update pull URL` or by itself with update.pull=URL")
+    return 0
+
+
+def lan_address(peer):
+    """The address of this PC that a datagram to `peer` would leave from (no packet is sent): the one the machine can reach it at."""
+    import socket
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect((peer or "10.255.255.255", 9))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except OSError:
+        return None
+
+
+def cmd_host(cfg, port=None, bind="0.0.0.0", ready=None):
+    """Serves the pull folder (and nothing else) over HTTP until interrupted; one line per request, so a fetch by the machine shows."""
+    import functools
+    import http.server
+    root = Path(cfg["pull_dir"]).expanduser()
+    if not (root / "manifest").is_file():
+        print(f"remote-update: host: {root} has no manifest: `python tools/remote-update.py publish` first", file=sys.stderr)
+        return 2
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def list_directory(self, path):                      # the folder's own listing is nobody's business: only the files the manifest names are fetched
+            self.send_error(404)
+            return None
+
+        def log_message(self, fmt, *a):
+            print(f"remote-update: {time.strftime('%H:%M:%S')} {self.address_string()} {fmt % a}", flush=True)
+
+    srv = http.server.ThreadingHTTPServer((bind, cfg["pull_port"] if port is None else port), functools.partial(Handler, directory=str(root)))
+    ip = lan_address(cfg.get("host"))
+    print(f"remote-update: serving {root} on port {srv.server_address[1]}" + (f": the machine's word is update.pull=http://{ip}:{srv.server_address[1]}/" if ip else ""), flush=True)
+    if ready:
+        ready(srv)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\nremote-update: host: stopped")
+    finally:
+        srv.server_close()
+    return 0
 
 
 def setup(args, cfg):

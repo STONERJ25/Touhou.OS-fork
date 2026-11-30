@@ -207,7 +207,10 @@ static long long installed_issued(RoEsp *e, int *done) {
     char *t = esp_read(&e->s, ISSUED_NAME, &len);
     if (t) { v = issued_line(t); d = v >= 0 && strstr(t, "\ndone\n") != NULL; free(t); }
     if ((t = esp_read(&e->s, "update.mf", &len)) != NULL) {
-        long long w = strstr(t, "\npulled ") ? issued_line(t) : -1;
+        /* a pull's number (the publishing PC's clock), and since 2026-11-29 also the time of a push (this machine's clock when it installed it, set by NTP at every start):
+         * a manifest that was issued before the files installed now is not newer than them, so a build pushed after the last publish is not replaced by that older
+         * publish at the next start. A clock far in the future at a push would hold pulls back until the publishing PC's clock passes it (`update status` shows the time). */
+        long long w = issued_line(t);
         if (w > v) { v = w; d = 1; }
         free(t);
     }

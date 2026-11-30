@@ -531,5 +531,111 @@ class DellCheckViaTests(unittest.TestCase):
         self.assertIn("the machine is off", "\n".join(said))
 
 
+def tar_with(members, gz=True):
+    """An initrd: a ustar archive (gzip'd) with these {name: bytes} members."""
+    import gzip
+    import io
+    import tarfile
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as t:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            t.addfile(info, io.BytesIO(data))
+    raw = buf.getvalue()
+    return gzip.compress(raw, 6, mtime=0) if gz else raw
+
+
+class PublishHostTests(unittest.TestCase):
+    """remote-update.py publish and host (the pull from this PC, docs/REMOTE_UPDATE.md): what publish refuses, what it writes, and that host serves the pull folder and nothing else."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="pubhost-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.key = self.tmp / "signing.pem"
+        r = subprocess.run([sys.executable, str(TOOLS / "serve-update.py"), "keygen", "--out", str(self.key)], capture_output=True, text=True)
+        if r.returncode != 0:
+            self.skipTest("serve-update.py keygen does not run here (the Python package cryptography?): " + (r.stderr or r.stdout)[-200:])
+        old = os.environ.get("TOUHOU_UPDATE_KEY")
+        os.environ["TOUHOU_UPDATE_KEY"] = str(self.key)
+        self.addCleanup(lambda: os.environ.pop("TOUHOU_UPDATE_KEY") if old is None else os.environ.__setitem__("TOUHOU_UPDATE_KEY", old))
+        self.pub = subprocess.run([sys.executable, str(TOOLS / "serve-update.py"), "pubkey", "--format", "hex"], capture_output=True, text=True).stdout.strip()
+        self.assertEqual(len(self.pub), 130)
+        self.mod = load("remote-update.py")
+        self.cfg = dict(self.mod.DEFAULTS, host="10.9.9.9", key=str(self.tmp / "no-such-ssh-key"), pull_dir=str(self.tmp / "pull"))
+
+    def src(self, pubkey):
+        src = self.tmp / "esp"
+        src.mkdir(exist_ok=True)
+        (src / "kernel.elf").write_bytes(b"\x7fELF" + bytes(500))
+        (src / "EFI" / "BOOT").mkdir(parents=True, exist_ok=True)
+        (src / "EFI" / "BOOT" / "BOOTX64.EFI").write_bytes(b"MZ" + bytes(300))
+        members = {"Hakurei/etc/motd": b"hello\n"}
+        if pubkey is not None:
+            members["Hakurei/etc/update/pubkey"] = pubkey.encode() + b"\n"
+        (src / "initrd.img").write_bytes(tar_with(members))
+        (src / "cmdline.txt").write_text("text qemu-only words\n")
+        return src
+
+    def test_image_pubkey_reads_the_key_of_the_image(self):
+        self.assertEqual(self.mod.image_pubkey(tar_with({"Hakurei/etc/update/pubkey": b"04ab\n"})), "04ab")
+        self.assertEqual(self.mod.image_pubkey(tar_with({"Hakurei/etc/update/pubkey": b"04cd\n"}, gz=False)), "04cd")
+        self.assertIsNone(self.mod.image_pubkey(tar_with({"Hakurei/etc/motd": b"x"})))
+
+    def test_publish_refuses_an_image_without_the_signing_key(self):
+        for pub in (None, "04" + "ab" * 64):                  # no key at all, and another key
+            rc = self.mod.cmd_publish(self.cfg, ["--src", str(self.src(pub))])
+            self.assertEqual(rc, 2)
+            self.assertFalse((Path(self.cfg["pull_dir"]) / "manifest").exists(), "nothing is published")
+
+    def test_publish_writes_a_signed_folder_without_cmdline(self):
+        rc = self.mod.cmd_publish(self.cfg, ["--src", str(self.src(self.pub)), "--version", "test-1"])
+        self.assertEqual(rc, 0)
+        manifest = (Path(self.cfg["pull_dir"]) / "manifest").read_text()
+        self.assertIn("version test-1", manifest)
+        self.assertIn("kernel.elf", manifest)
+        self.assertNotIn("cmdline.txt", manifest, "the machine keeps its own command line")
+        r = subprocess.run([sys.executable, str(TOOLS / "serve-update.py"), "verify", str(Path(self.cfg["pull_dir"]) / "manifest"), "--src", str(Path(self.cfg["pull_dir"]) / "files")],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_host_serves_the_pull_folder_and_nothing_else(self):
+        import http.client
+        import threading
+        pull = Path(self.cfg["pull_dir"])
+        (pull / "files").mkdir(parents=True)
+        (pull / "manifest").write_text("touhou-update 1\n")
+        (pull / "files" / "kernel.elf").write_bytes(b"k" * 100)
+        (self.tmp / "secret.pem").write_text("do not serve\n")
+        got = {}
+        t = threading.Thread(target=self.mod.cmd_host, kwargs={"cfg": self.cfg, "port": 0, "bind": "127.0.0.1", "ready": lambda srv: got.update(srv=srv)}, daemon=True)
+        t.start()
+        for _ in range(100):
+            if "srv" in got:
+                break
+            time.sleep(0.05)
+        srv = got["srv"]
+        self.addCleanup(srv.shutdown)
+        port = srv.server_address[1]
+
+        def get(path):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            c.putrequest("GET", path, skip_host=False, skip_accept_encoding=True)
+            c.endheaders()
+            r = c.getresponse()
+            body = r.read()
+            c.close()
+            return r.status, body
+        self.assertEqual(get("/manifest"), (200, b"touhou-update 1\n"))
+        self.assertEqual(get("/files/kernel.elf")[0], 200)
+        self.assertEqual(get("/")[0], 404, "no listing of the folder")
+        self.assertEqual(get("/files/")[0], 404, "no listing of a subfolder")
+        self.assertEqual(get("/../secret.pem")[0], 404, "nothing outside the folder")
+        self.assertEqual(get("/%2e%2e/secret.pem")[0], 404, "nothing outside the folder, escaped either")
+
+    def test_host_wants_a_published_folder(self):
+        self.assertEqual(self.mod.cmd_host(self.cfg, port=0, bind="127.0.0.1"), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

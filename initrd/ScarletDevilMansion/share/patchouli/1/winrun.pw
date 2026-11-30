@@ -1,0 +1,30 @@
+.page winrun 1 run a 64-bit Windows console program
+
+# SYNOPSIS
+*winrun* [*-v*] _PROGRAM.EXE_ [_ARGUMENT_...]
+
+*./*_PROGRAM.EXE_ [_ARGUMENT_...]
+
+# DESCRIPTION
+`winrun` loads a 64-bit Windows console program (a PE32+ image for x86-64) and runs it on TouhouOS. It is an ordinary program, not part of the kernel: it checks every header, section, import and relocation of the file before anything runs (a damaged or unusual file is refused with the reason), maps the sections at the image's preferred base or moves the image and applies its base relocations, and connects the program's imports to a layer of about a hundred `KERNEL32.dll` functions built into `winrun` itself, which call the system underneath with the Windows x64 calling convention. A function the program imports but `winrun` lacks only matters when it is called: the program then stops with a message that names it.
+
+Each thread of the program gets a thread environment block (TEB) of its own and the process a PEB, reached through the `gs` segment as Windows programs expect, so the last error, the thread-local slots and the thread and process ids are found where compilers look for them. What works: the standard handles, `WriteFile`, `ReadFile` and the console calls; files and directories by narrow and wide names, `FindFirstFile`; the command line and the environment; heaps and `VirtualAlloc`; threads (`CreateThread`), waits on threads, events, mutexes and semaphores, critical sections, SRW locks, condition variables and `InitOnce`; time and system queries; the exit status of `ExitProcess` or of the program's entry.
+
+A file that starts with `MZ` is started through `winrun` by the kernel: after `chmod +x` it runs by its name, `./hello.exe`, like a script with its interpreter.
+
+Not supported yet: programs with a `.tls` directory, structured exception handling, DLLs of the program's own, 32-bit programs, anything with a window. The test programs in `tests/win` of the source tree (built on the development PC with clang and lld-link) are what has been tried; their output is compared with what a real Windows prints.
+
+# OPTIONS
+@ *-v*
+    Say where each part of the image went, how each import was resolved and where the TEB and the stack are, before the program starts.
+
+# EXIT STATUS
+The exit status the program gives (`ExitProcess`, or the value its entry returns); 126 when the file cannot be run (not a PE32+ image for x86-64, damaged, refused for a reason it names, out of memory); 127 when the program called a function `winrun` does not have; 2 for a usage error.
+
+# EXAMPLES
+    winrun hello.exe
+    winrun -v reloc_low.exe
+    chmod +x teb.exe && ./teb.exe
+
+# SEE ALSO
+linux(1), chmod(1)

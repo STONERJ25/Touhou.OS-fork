@@ -579,7 +579,14 @@ static int cmd_status(void) {
         gmtime_r(&t, &tmv);
         char when[40];
         strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S UTC", &tmv);
-        say("installed by the last push: version %s, %s", version, when);
+        const char *pulled = strstr(mf, "\npulled ");
+        if (pulled) {
+            char url[310] = "?";
+            sscanf(pulled + 8, "%300s", url);
+            say("installed by the last pull: version %s, %s (from %s)", version, when, url);
+        } else {
+            say("installed by the last push: version %s, %s", version, when);
+        }
         free(mf);
     } else {
         say("no push has been installed yet (no %s on the ESP)", MF_NAME);

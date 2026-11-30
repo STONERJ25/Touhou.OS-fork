@@ -174,7 +174,8 @@ python tests/run_all.py pager     # also: manual, shrine; with no argument every
 produces them, and checks two things: the screen, by replaying the serial output through `tests/vt.py` (a small
 terminal emulator with `rows_text()` and `row_attrs()`), and the result, by `cat`-ing the saved files. Full-screen
 programs are started with `LINES=16 COLUMNS=70`. Waiting is always for something to appear on the screen, never a fixed
-delay, because the guest can be slow when the host is busy (a guest `sleep 3` has taken tens of seconds of real time).
+delay, because the guest can be slow when the host is busy (a guest `sleep 3` has taken tens of seconds of real time; much of that was
+Windows ignoring QEMU's 1 ms timer, which `tools/qemu.py` now prevents: [POWER_AND_TIME.md](POWER_AND_TIME.md), "The system tick and the TSC").
 
 ## Known limits
 

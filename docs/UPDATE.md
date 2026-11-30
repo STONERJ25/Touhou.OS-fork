@@ -304,7 +304,10 @@ As root. In this order, and **nothing is written to the ESP before every byte is
 4. The ESP is mounted read-only: **`update.iss`** holds the `issued` of the last pull that was begun here, and the word `done` when that install ran to its end
    ([below](#the-anti-rollback-number-and-a-power-cut)). A smaller `issued` is refused (rollback protection); an equal one that is `done` is
    "nothing new" (exit 0: the periodic check of an unchanged server, and the case of a pulled build that fell back, which must not be installed again); an equal one that is
-   not `done` goes on to the comparison of the files (the install was cut short). Files whose installed
+   not `done` goes on to the comparison of the files (the install was cut short). Since 2026-11-29 the time of the last **push** counts as installed too (the `issued`
+   of a pushed `update.mf`: the machine's own clock when it installed the push, which NTP sets at every start; `update status` shows it): a manifest published before a
+   later push is older than what runs, so the next start does not replace a newer pushed build with it (a machine that is both pushed to and pulling:
+   `remote-update.py push` while `update.pull=` is set). A machine clock far in the future at a push would hold pulls back until the publishing PC's clock passes it. Files whose installed
    copy has the listed size and hash are not fetched; the kernel and initrd go as a pair; a different loader is skipped (with a note) unless `--loader`.
 5. Each file that is new: `GET URL/files/PATH` into memory, at most the listed size (more is refused: "more than the N bytes it may have"), hashed as it arrives, then checked
    for size, SHA-256 and kind (the push's checks: ELF, gzip/tar initrd, printable command line). The deadline is 120 s plus one second per 64 KiB.
@@ -421,8 +424,14 @@ same home network (192.168.1.15), served the next build with `serve-update.py se
 (`33e0cd73ec421632`), fetched and checked the kernel and the initrd (the loader in the manifest was left alone, as without `--loader`), recorded the number in
 `update.iss`, installed on trial and restarted; the new start ran the pulled files (start 1 of 2, `update status` named version `77fced8`) and `update confirm`
 made them the installed system. The same manifest again: "nothing new". A folder written by `serve-update.py export --no-cmdline --issued 1700000000 DIR` and
-served by a plain `python -m http.server`: refused ("issued at 1700000000, before the last pull installed here ... rollback protection"), nothing changed. Not
-tried there yet: the automatic mode (`update.pull=` and the self-confirmation), a pull over https, a pull from outside the home network. Notes: Windows let the
+served by a plain `python -m http.server`: refused ("issued at 1700000000, before the last pull installed here ... rollback protection"), nothing changed.
+**The automatic mode, the same evening:** the Dell's command line got `update.pull=http://192.168.1.15:8090/` (by a push of its whole line plus the word);
+`remote-update.py publish` signed build `ccc3099` into `~/TouhouOS-updates` and `remote-update.py host` served it; after a restart the Dell's own `update auto`
+fetched the manifest and both files 90 s into the start (21:34:18), installed them on trial, restarted, fetched the manifest again 3 minutes into the new start
+(21:37:43) and confirmed itself: nobody logged in between the restart and the confirmation. A second round with build `3c4b714` (published 22:37,
+fetched 22:39:42, confirmation fetch 22:43:06) went the same way, and `update status` then said `installed by the last pull: version 3c4b714, 2026-11-30 03:37:34 UTC
+(from http://192.168.1.15:8090/)`. Not tried there yet: a pull over https, a pull from outside the
+home network, a pulled build that does not come up (QEMU: `update_pull_hung_kernel_falls_back_and_is_not_pulled_again`). Notes: Windows let the
 PC's Python accept the connection from the LAN without a prompt (an inbound rule for it existed); `serve` writes its start lines through a buffer, so when its
 output goes to a file the file stays empty until it ends (`python -u` shows them at once).
 

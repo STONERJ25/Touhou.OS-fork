@@ -105,6 +105,18 @@ because there is no way to see where a PC stopped. If no tick arrives within 200
 routing the 8259 does not expect), the local APIC timer takes over as the 1 kHz tick (`timer_verify`; reproduce with QEMU
 `-machine q35,pit=off`). The boot log says which references were used (`TSC references: ...`).
 
+The uptime (`uptime_ms`, which every sleep and timeout counts in) is the number of ticks, so a tick that never arrives is time the guest
+never sees. On real hardware none goes missing. Under QEMU without acceleration they do when QEMU's main loop wakes less often than once
+a millisecond: on 2026-11-29 Windows 11 ignored QEMU's request for a 1 ms timer (it does that for a process it judges invisible, a
+headless QEMU, and changes its mind now and then), QEMU woke every 10 ms, the guest kept about one tick in ten, a guest `sleep 5` took
+50 s of host time, NTP stepped the clock by +3 to +7 s at every boot, and `update_unconfirmed_falls_back` (its trial watchdog counts 20
+guest seconds) timed out twice in a row although nothing in the guest had changed. Earlier notes that blamed "a busy host" for a guest
+`sleep 3` taking tens of seconds were probably this too. `tools/qemu.py` now opts every QEMU it starts out of Windows power throttling
+(`keep_full_speed`: execution speed and the timer-resolution rule under the process's own control, both off); the 1 ms came back at once
+and the same `sleep 5` took 7 s. The rest (QEMU's 1 ms waits still miss about a third of the 1 kHz ticks, so the boot-time NTP step is
++1 to +2.5 s) would go with an uptime taken from the TSC instead of the tick count, an idea that is not built yet. A quick check of a host:
+the `[Sakuya] clock set from ...` line of a test guest's serial log; more than a second or two at every boot means lost ticks.
+
 ### DMA below 4 GiB
 
 `dma_alloc()` hands out memory below 4 GiB (`pmm_alloc_below`) even on a machine with 16 GiB of RAM, so controllers

@@ -87,11 +87,39 @@ connection attempt for minutes, and if the first has gone by then it is not foun
 output of every ssh in temporary files (`sshvia.run_capture`), stop the process tree on a timeout and, as a last resort, stop any process whose command line names the run's temporary jump-host
 config file (`sshvia.kill_marked`). It showed on the real machine as an `off` that took minutes to say that the machine was off.
 
+## The other way: the machine pulls from this PC (2026-11-29)
+
+A push needs the PC connected from the restart to the confirmation. The machine can also fetch its updates by itself ([UPDATE.md](UPDATE.md), "Pulling from a server"):
+a signed manifest and the files in a folder that any web server can serve, checked against the public key baked into the image, installed on trial, confirmed by the new
+system itself once it has fetched and verified the manifest again with its own network code. Since 2026-11-29 the Dell does that **from this PC**:
+
+```
+python tools/build.py                          # in the main checkout: the image carries the ssh key and the signing key's public half (assets/local/update/pubkey.hex)
+python tools/remote-update.py publish          # sign build/esp into the pull folder (pull_dir, default ~/TouhouOS-updates): manifest + files/, never cmdline.txt
+python tools/remote-update.py host             # serve that folder (pull_port, default 8090) until Ctrl-C; one line per request shows when the machine fetches
+```
+
+The machine's command line has `update.pull=http://192.168.1.15:8090/` (this PC's address on the home network; given with `remote-update.py push -- --cmdline "..."`,
+the whole line as it was plus the word). It looks 90 seconds after every start and every 6 hours after that; a manifest that is newer than what it has installed (by
+pull or by push: a manifest published before the last push is older) is fetched, installed on trial, the machine restarts, and 3 minutes into the new start it
+fetches the manifest again and confirms itself; if that does not work (the new system's network is broken, or this PC stopped serving), the watchdog restarts it
+and after two tries the loader brings the previous files back. When this PC is away or does not serve, nothing happens: the machine finds nothing and goes on.
+
+`publish` refuses an image that would lock the machine out: one that does not let this PC's ssh key in (as `push` does) or that lacks the signing key's public half
+(a pulled system without it could neither verify the next manifest nor confirm itself). `host` serves the pull folder and nothing else (no listings, nothing above it;
+the private key lives in `~/.touhou-os/`, never in the pull folder). Tried on the Dell on 2026-11-29 (UPDATE.md, "Tried on the Dell"): a published build was fetched by
+the machine's own timer 90 s after its start, installed, restarted on trial, fetched again 3 minutes later and confirmed, with nobody logged in.
+
+Notes: a DHCP reservation for this PC keeps the address in the word valid; the start right after a push is a trial start, on which the automatic mode stays out of the
+way (the next start pulls); the private key (`~/.touhou-os/update-signing-key.pem`, id `33e0cd73ec421632`) is not encrypted: back it up, and keep it off any share.
+`host` runs only as long as the terminal (or the assistant's session) that started it; nothing starts it at logon. It listens on every address of this PC, so on
+another network it would offer the folder there too: only signed, public build files are in it, but there is no reason to run it away from home.
+
 ## Limits
 
 The jump host has to be up (there is no way to switch *it* on from far away), and so does the LAN. The dev PC has to stay connected from the restart until the confirmation (about two minutes; the machine
-waits five). A new system whose network does not work cannot be confirmed, so the machine falls back after about ten minutes. Pulling updates (the machine fetches a signed manifest from a server by itself,
-the parked design in [UPDATE.md](UPDATE.md)) would take the dev PC out of that window altogether: not built.
+waits five). A new system whose network does not work cannot be confirmed, so the machine falls back after about ten minutes. Pulling updates (above: the machine fetches a signed manifest by itself)
+takes the dev PC out of that window: it only has to serve the folder until the machine has confirmed itself.
 
 ## Tests
 

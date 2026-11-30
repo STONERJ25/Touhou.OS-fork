@@ -104,6 +104,41 @@ def qemu_version():
     return _QEMU_VERSION
 
 
+def keep_full_speed(pid):
+    """Windows only, best effort: opts the QEMU process with this pid out of power throttling, so that its guest's clock keeps time.
+
+    QEMU asks Windows for a 1 ms timer (timeBeginPeriod), and the guest's tick (the 8254 PIT at 1000 Hz, kernel/drivers/timer.c) is only as regular as the waits of QEMU's
+    main loop. Windows 11 ignores that request for a process it judges invisible or unimportant (a headless QEMU), and decides so again from time to time. On
+    2026-11-29 it did: the waits were 10 ms, the guest lost about nine ticks in ten, a guest's `sleep 5` took 50 s of host time and update_unconfirmed_falls_back
+    (whose trial watchdog counts 20 guest seconds) timed out twice in a row, though nothing in the guest had changed. With EXECUTION_SPEED and
+    IGNORE_TIMER_RESOLUTION under the process's own control and off, the 1 ms came back at once (`sleep 5` took 7 s). Returns True when Windows took it."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class PowerThrottlingState(ctypes.Structure):
+            _fields_ = [("Version", wintypes.ULONG), ("ControlMask", wintypes.ULONG), ("StateMask", wintypes.ULONG)]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.SetProcessInformation.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        h = k32.OpenProcess(0x0200, False, pid)                                  # PROCESS_SET_INFORMATION
+        if not h:
+            return False
+        try:
+            state = PowerThrottlingState(1, 0x1 | 0x4, 0)                       # version 1; EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION controlled, both off
+            return bool(k32.SetProcessInformation(h, 4, ctypes.byref(state), ctypes.sizeof(state)))   # 4 = ProcessPowerThrottling
+        finally:
+            k32.CloseHandle(h)
+    except (OSError, AttributeError, ValueError):
+        return False
+
+
 def check_tools():
     for what, path, var in (("QEMU", QEMU, "TOUHOU_QEMU"), ("UEFI firmware (code)", OVMF_CODE, "TOUHOU_OVMF_CODE"),
                             ("UEFI firmware (vars)", OVMF_VARS, "TOUHOU_OVMF_VARS")):
@@ -284,6 +319,7 @@ class Qemu:
         args = self._args(vars_copy, sp, qp)
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if self.display == "none" else 0     # Windows only: no console window
         self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=flags)
+        keep_full_speed(self.proc.pid)                                          # (or the guest's clock may run ten times slow: see keep_full_speed)
         deadline = time.time() + scaled(15)
         while True:
             try:
@@ -515,7 +551,14 @@ def cmd_run(args):
     a = q._args(vars_copy, None, None)
     a += ["-serial", "stdio"]
     print("qemu:", " ".join(a))
-    sys.exit(subprocess.call(a))
+    with subprocess.Popen(a) as p:                                              # (what subprocess.call does, with the speed kept)
+        keep_full_speed(p.pid)
+        try:
+            code = p.wait()
+        except BaseException:
+            p.kill()
+            raise
+    sys.exit(code)
 
 
 def cmd_boot(args):
