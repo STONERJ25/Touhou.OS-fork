@@ -17,6 +17,7 @@ static Task *g_list;
 static int g_next_tid = 1;
 static volatile bool g_need_resched;
 static volatile bool g_tick_pending;    /* sched_tick ran in this interrupt: task_on_trap_return still has to say whether it interrupted user mode */
+static u32 g_tick_charge;               /* and how many ticks of CPU time that tick charged (sched_tick's argument) */
 static Task *g_reap;
 static u64 g_gs_loaded;                 /* what IA32_GS_BASE holds right now (0 at boot: gdt.c loads a zero-based selector into gs) */
 static u64 g_fs_loaded;                 /* what IA32_FS_BASE holds right now: user threads load their own TLS base when they run */
@@ -192,8 +193,8 @@ void task_on_trap_return(TrapFrame *tf) {
         Task *c = g_current;
         if (c->proc) {
             bool user = (tf->cs & 3) == 3;
-            if (user) c->utime_ticks++;
-            if (c->proc->itimer_virt | c->proc->itimer_prof) ktimers_cpu_tick(c->proc, user);        /* setitimer(ITIMER_VIRTUAL, ITIMER_PROF) */
+            if (user) c->utime_ticks += g_tick_charge;
+            if (c->proc->itimer_virt | c->proc->itimer_prof) ktimers_cpu_tick(c->proc, user, g_tick_charge);        /* setitimer(ITIMER_VIRTUAL, ITIMER_PROF) */
         }
         lockup_tick(c, tf, c == g_idle);                                                            /* the soft-lockup detector (kernel/sched/watchdog.c) */
     }
@@ -228,7 +229,7 @@ void task_interrupt(Task *t) {
     irq_restore(f);
 }
 
-void sched_tick(void) {
+void sched_tick(u32 charge) {
     u64 now = uptime_ms();
     if (g_alarms_armed) alarm_tick(now);
     if (g_ktimers_armed) ktimers_tick(now);         /* POSIX timers (kernel/linux/timers.c) */
@@ -245,7 +246,8 @@ void sched_tick(void) {
             t = t->next;
         } while (t != g_list);
     }
-    g_current->cpu_ticks++;
+    g_current->cpu_ticks += charge;                 /* the ticks of real time since the previous one (kernel/drivers/timer.c, tick_charge): usually 1 */
+    g_tick_charge = charge;
     g_tick_pending = true;
     if (g_current == g_idle) g_need_resched = true;
     else if (--g_current->slice <= 0) g_need_resched = true;
@@ -376,7 +378,7 @@ void task_yield(void) {
 void task_sleep_ms(u64 ms) {
     if (!ms) { task_yield(); return; }
     u64 f = irq_save();
-    g_current->wake_ms = uptime_ms() + ms;
+    g_current->wake_ms = uptime_ms_ceil() + ms;
     g_current->state = TASK_SLEEPING;
     schedule();
     irq_restore(f);
@@ -430,7 +432,7 @@ bool wq_block_timeout(WaitQueue *wq, u64 ms) {
     Task *t = g_current;
     t->timed = true;
     t->timed_out = false;
-    t->wake_ms = uptime_ms() + ms;
+    t->wake_ms = uptime_ms_ceil() + ms;
     wq_enqueue(wq, t);
     t->state = TASK_BLOCKED;
     schedule();
@@ -503,7 +505,7 @@ void sem_wait(Semaphore *s) {
 
 bool sem_wait_timeout(Semaphore *s, u64 ms) {
     u64 f = irq_save();
-    u64 deadline = uptime_ms() + ms;
+    u64 deadline = uptime_ms_ceil() + ms;
     while (s->count <= 0) {
         u64 now = uptime_ms();
         if (now >= deadline || !wq_block_timeout(&s->wq, deadline - now)) {

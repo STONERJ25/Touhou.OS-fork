@@ -6,6 +6,8 @@
  * (overlapping fragments; an atomic fragment is an ordinary packet), RFC 4443 (the errors of the receive path) and RFC 1981 (path MTU discovery: only ever lowered, never below 1280).
  */
 #include "net6k.h"
+#include "mld.h"
+#include "dhcp6.h"
 #include "kernel.h"
 #include "mm.h"
 #include "random.h"
@@ -64,12 +66,13 @@ bool ip6_is_ours(const In6 *a) {
     return x && (x->state == A6_PREFERRED || x->state == A6_DEPRECATED);
 }
 
-/* The groups this host listens to on a card: all nodes (link-local and interface-local) and the solicited-node group of each of its addresses (tentative ones too: duplicate address
- * detection must hear the solicitations of others). Sockets cannot join groups and no MLD report is sent. */
+/* The groups this host listens to on a card: all nodes (link-local and interface-local), the solicited-node group of each of its addresses (tentative ones too: duplicate address
+ * detection must hear the solicitations of others) and the groups sockets joined there (mld.c, which also sends the MLD reports for all but all-nodes). */
 bool ip6_mcast_for_us(NetDev *d, const In6 *dst) {
     static const u8 all1[16] = { 0xFF, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
     static const u8 all2[16] = { 0xFF, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
     if (!memcmp(dst->b, all1, 16) || !memcmp(dst->b, all2, 16)) return true;
+    if (mld_joined(d, dst)) return true;
     if (!in6_is_solicited_node(dst)) return false;
     Ip6If *f = d->ip6;
     if (!f) return false;
@@ -287,7 +290,7 @@ static NetDev *single_card(int *count) {
 int ip6_pick(const In6 *src_hint, const In6 *dst, u32 scope, Pick6 *p) {
     memset(p, 0, sizeof *p);
     NetDev *lo = netdev_loopback(), *dev = NULL;
-    bool have_hint = src_hint && !in6_is_any(src_hint);
+    bool have_hint = src_hint && !in6_is_any(src_hint) && !in6_is_mcast(src_hint);   /* a socket bound to a group sends from an address of ours */
     if (in6_is_any(dst)) return -EINVAL;
     if (in6_is_loopback(dst) || ip6_is_ours(dst)) {                        /* a destination on this host goes through the loopback, from the address it was sent to */
         if (!lo || !(lo->flags & NDF_UP)) return -ENETDOWN;
@@ -659,6 +662,8 @@ void ip6_tick(u64 now) {
             if (a->state == A6_PREFERRED && a->pref_end && now >= a->pref_end) a->state = A6_DEPRECATED;
         }
     }
+    mld_tick(now);                                                           /* before nd6_tick: a group is reported before the probe for the address that wants it */
+    dhcp6_tick(now);
 }
 
 void ip6_dev_added(NetDev *d) {

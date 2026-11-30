@@ -6,6 +6,7 @@
 #include "linux.h"
 #include "cmdline.h"
 #include "initcall.h"
+#include "pagecache.h"
 
 #define AT_NULL   0
 #define AT_PAGESZ 6
@@ -77,11 +78,18 @@ int elf_map(File *f, AddrSpace *as, const ElfFile *e, u64 bias, ElfMapped *m) {
         /* Only the pages that hold file data are allocated now. What lies beyond them (the .bss: p_memsz - p_filesz) stays demand-zero like any mmap region: a page
          * is allocated, zeroed and mapped by uvm_fault the first time it is touched (by the program or by a system call that reads or writes it), and a fork does not copy
          * the pages that were never touched. A program with a .bss of hundreds of megabytes costs what it uses; before this, every page of it was allocated at exec. The page
-         * that holds the end of the file data and the start of the .bss is among the populated ones, so the bytes after the data in it are zero. */
-        u64 data_end = filesz ? ALIGN_UP(vaddr + filesz, PAGE_SIZE) : start;
-        rc = data_end > start ? uvm_populate(as, start, data_end - start) : 0;
+         * that holds the end of the file data and the start of the .bss is among the populated ones, so the bytes after the data in it are zero.
+         *
+         * With the page cache (docs/PAGECACHE.md) not even the file data is read now: the whole pages of it come from the cache when they are first touched, shared by every
+         * process that runs the file and copied at the first write (the data, RELRO before mprotect). Only the page where the data ends and the .bss begins is still filled
+         * here, as a page of its own, because its tail must read as zeros. A segment whose offset and address differ modulo the page size (no linker makes one) is read. */
+        u64 fend = vaddr + filesz, data_end = filesz ? ALIGN_UP(fend, PAGE_SIZE) : start, lazy_end = start;
+        if (filesz && pagecache_enabled() && pagecache_lazy_ok(f->vn) && ((ph->p_offset ^ vaddr) & (PAGE_SIZE - 1)) == 0)
+            lazy_end = ph->p_memsz > filesz ? ALIGN_DOWN(fend, PAGE_SIZE) : data_end;
+        if (lazy_end > start) uvm_attach_file(as, start, f, ph->p_offset - (vaddr - start), lazy_end);
+        rc = data_end > lazy_end ? uvm_populate(as, lazy_end, data_end - lazy_end) : 0;
         if (rc) break;
-        u64 va = vaddr, remaining = filesz, foff = ph->p_offset;
+        u64 va = MAX(vaddr, lazy_end), remaining = fend > va ? fend - va : 0, foff = ph->p_offset + (va - vaddr);
         while (remaining && !rc) {
             u64 chunk = MIN(remaining, PAGE_SIZE - (va & (PAGE_SIZE - 1)));
             paddr_t pa = vmm_translate(as->pml4, va, NULL);
@@ -293,6 +301,7 @@ static int exec_file(Process *p, const char *path, char *const argv[], char *con
     if (rc) return rc;
     if (!S_ISREG(f->vn->mode)) { file_put(f); return -EACCES; }
     if (vfs_access(f->vn, &p->cred, X_OK)) { file_put(f); return -EACCES; }
+    if (vfs_deny_write_access(f->vn)) { file_put(f); return -ETXTBSY; }    /* execve(2): a file open for writing does not run (a script only for the exec, a program for its life) */
     char abs[256];
     path_normalize(p->cwd_path, path, abs, sizeof abs);
     file_set_path(f, abs);                                              /* the segments we map from it are named after it in /proc/<pid>/maps */
@@ -303,6 +312,7 @@ static int exec_file(Process *p, const char *path, char *const argv[], char *con
     bool windows = n >= 64 && head[0] == 'M' && head[1] == 'Z';       /* a Windows program: run as if it began with "#!/bin/winrun" (docs/WINDOWS.md, W3) */
     if ((n >= 4 && head[0] == '#' && head[1] == '!') || windows) {
         /* Script: re-run with the interpreter. */
+        vfs_allow_write_access(f->vn);
         if (depth >= EXEC_SCRIPT_DEPTH) { file_put(f); return -ELOOP; }
         file_put(f);
         static char winrun[] = "/bin/winrun";
@@ -333,7 +343,7 @@ static int exec_file(Process *p, const char *path, char *const argv[], char *con
 
     if (w->decide) {                                                    /* the file picks the personality: markers in it say Linux or native, none keeps the process's own */
         unsigned mark = g_exec_inherit ? 0 : linux_elf_mark(f);
-        if (mark == (ELF_MARK_LINUX | ELF_MARK_NATIVE)) { file_put(f); return -ENOEXEC; }      /* it claims to be both: no personality can run it */
+        if (mark == (ELF_MARK_LINUX | ELF_MARK_NATIVE)) { vfs_allow_write_access(f->vn); file_put(f); return -ENOEXEC; }      /* it claims to be both: no personality can run it */
         if (mark) w->abi = mark == ELF_MARK_LINUX ? ABI_LINUX : ABI_NATIVE;
         w->root = w->abi == ABI_LINUX ? linux_exec_root(p) : NULL;     /* a Linux process keeps its root; a native one enters the Linux root, if there is one */
         w->decide = false;
@@ -346,7 +356,9 @@ static int exec_file(Process *p, const char *path, char *const argv[], char *con
 
     AddrSpace nas;
     rc = uvm_new(&nas);
-    if (rc) { file_put(f); return rc; }
+    if (rc) { vfs_allow_write_access(f->vn); file_put(f); return rc; }
+    vnode_get(f->vn);
+    nas.exe_deny = f->vn;                                               /* the new address space keeps the file closed to writers while it runs it (uvm_destroy lets go) */
     u64 entry, sp, argv_u, envp_u;
     int argc;
     u32 fmode = f->vn->mode, fuid = f->vn->uid, fgid = f->vn->gid;      /* for setuid/setgid programs */

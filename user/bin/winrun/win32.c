@@ -83,12 +83,11 @@ enum {
  * object (for DuplicateHandle of GetCurrentThread) and the link in the list of all TEBs (TlsAlloc clears a new slot in every thread). The main thread's TEB
  * is static; CreateThread allocates the others. */
 struct Obj;
-typedef struct TebExtra { struct Obj *self; uint8_t *next; } TebExtra;
+typedef struct TebExtra { struct Obj *self; uint8_t *next; int detached; void *seh_top; } TebExtra;   /* W4: detached (modules.c), seh_top (seh.c) */
 #define EXTRA(teb) ((TebExtra *)((teb) + TEB_SIZE))
 static uint8_t g_teb[TEB_SIZE + 4096] __attribute__((aligned(4096)));
 static uint8_t g_peb[PEB_SIZE] __attribute__((aligned(4096)));
 static uint8_t g_params[PARAMS_SIZE] __attribute__((aligned(16)));
-static void *g_tls_array[1];                    /* ThreadLocalStoragePointer: one module, and images with a .tls directory are still refused */
 static uint64_t g_tls_used;                     /* TlsAlloc's bitmap of the 64 slots */
 static uint8_t *g_tebs = g_teb;                 /* the list of every live thread's TEB, through TebExtra.next */
 static int g_gs_ok;                             /* gs: points at the TEBs (the kernel has SYS_gsbase); without it there is only the main thread's */
@@ -127,6 +126,13 @@ static pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
 static int g_waiters;                           /* threads in g_cond: a change with nobody waiting needs no wake-up */
 static void lock(void) { pthread_mutex_lock(&g_lock); }
 static void unlock(void) { pthread_mutex_unlock(&g_lock); }
+/* W4: for modules.c and seh.c */
+void win32_lock(void) { lock(); }
+void win32_unlock(void) { unlock(); }
+uint8_t *win32_next_teb(uint8_t *teb) { return teb ? EXTRA(teb)->next : g_tebs; }
+uint8_t *win32_cur_teb(void) { return cur_teb(); }
+int *win32_detached(uint8_t *teb) { return &EXTRA(teb)->detached; }
+void **win32_seh_top(void) { return &EXTRA(cur_teb())->seh_top; }
 static void wake_all(void) { if (g_waiters) pthread_cond_broadcast(&g_cond); }
 /* waits on g_cond (g_lock held) until woken or until the absolute CLOCK_REALTIME deadline (NULL: no deadline); 1 when the deadline passed */
 static int wait_until(const struct timespec *deadline) {
@@ -212,7 +218,7 @@ void win32_init(uint64_t image_base, const char *image_path, const char *cmdline
     PUT64(g_teb, TEB_SELF, g_teb);
     PUT64(g_teb, TEB_PROCESS_ID, getpid());
     PUT64(g_teb, TEB_THREAD_ID, gettid());
-    PUT64(g_teb, TEB_TLS_POINTER, g_tls_array);
+    PUT64(g_teb, TEB_TLS_POINTER, 0);               /* W4: winrun_process_start gives the main thread its TLS array before any Windows code runs */
     PUT64(g_teb, TEB_PEB, g_peb);
     g_peb[PEB_BEING_DEBUGGED] = 0;
     PUT64(g_peb, PEB_IMAGE_BASE, image_base);
@@ -239,6 +245,7 @@ void *win32_teb(void) { return g_teb; }
 /* ---------------------------------------------------------------- W0: process, standard handles, errors */
 
 static WINAPI void ExitProcess(DWORD code) {
+    winrun_process_detach();                    /* W4: TLS callbacks and DllMain with DLL_PROCESS_DETACH, in the calling thread */
     fflush(NULL);
     _exit((int)code);
 }
@@ -292,16 +299,7 @@ static WINAPI void SetLastError(DWORD e) { g_last_error = e; }
 static WINAPI char *GetCommandLineA(void) { return g_cmdline_a; }
 static WINAPI WCHAR *GetCommandLineW(void) { return g_cmdline_w; }
 
-static WINAPI HANDLE GetModuleHandleA(const char *name) {
-    if (!name) return (HANDLE)(uintptr_t)g_image_base;
-    g_last_error = ERROR_MOD_NOT_FOUND;
-    return NULL;
-}
-static WINAPI HANDLE GetModuleHandleW(const WCHAR *name) {
-    if (!name) return (HANDLE)(uintptr_t)g_image_base;
-    g_last_error = ERROR_MOD_NOT_FOUND;
-    return NULL;
-}
+/* GetModuleHandleA/W and GetModuleFileNameA/W: modules.c (W4: the program's DLLs and the built-in ones have handles too) */
 
 /* The process heap: libc's malloc with a 16-byte header in front of every block that keeps its size (HeapSize answers it); blocks stay 16-byte aligned
  * as the x64 Windows heap's are. One heap: GetProcessHeap's handle is a constant. */
@@ -622,15 +620,6 @@ static WINAPI void LeaveCriticalSection(void *cs) {
 }
 static WINAPI void DeleteCriticalSection(void *cs) { pthread_mutex_destroy(CS_MUTEX(cs)); memset(cs, 0, 40); }
 
-static WINAPI DWORD GetModuleFileNameA(HANDLE module, char *buf, DWORD size) {
-    if (module && module != (HANDLE)(uintptr_t)g_image_base) { g_last_error = ERROR_MOD_NOT_FOUND; return 0; }
-    size_t n = strlen(g_image_path);
-    if (!size) { g_last_error = 122; return 0; }
-    if (n >= size) { memcpy(buf, g_image_path, size - 1); buf[size - 1] = 0; g_last_error = 122; return size; }       /* truncated: ERROR_INSUFFICIENT_BUFFER */
-    memcpy(buf, g_image_path, n + 1);
-    g_last_error = ERROR_SUCCESS;
-    return (DWORD)n;
-}
 
 /* FILETIME: 100 ns intervals since 1601-01-01 UTC; 11644473600 seconds lie between that and the Unix epoch. */
 static WINAPI void GetSystemTimeAsFileTime(uint64_t *ft) {
@@ -765,6 +754,10 @@ typedef struct { Obj *obj; uint8_t *teb; ThreadProc fn; void *param; uint8_t *st
  * process running while other threads do, as on Windows. */
 static __attribute__((noreturn)) void thread_finish(DWORD code) {
     uint8_t *me = cur_teb();
+    winrun_thread_detach();                    /* W4: DLL_THREAD_DETACH (once: a thread that returned did it on its Windows stack already) */
+    void **tls = *(void ***)(me + TEB_TLS_POINTER);
+    PUT64(me, TEB_TLS_POINTER, 0);
+    winrun_tls_array_free(tls);
     lock();
     Obj *o = EXTRA(me)->self;
     if (o) { o->exit_code = code; o->signaled = 1; put_obj_locked(o); EXTRA(me)->self = NULL; }
@@ -772,6 +765,15 @@ static __attribute__((noreturn)) void thread_finish(DWORD code) {
     wake_all();
     unlock();
     pthread_exit(NULL);
+}
+
+/* W4: the first Windows-side frame of a new thread, on its Windows stack: the modules' DLL_THREAD_ATTACH work, the start routine, DLL_THREAD_DETACH */
+typedef struct { ThreadProc fn; void *param; } ThreadBody;
+static WINAPI DWORD thread_body(ThreadBody *b) {
+    winrun_thread_attach();
+    DWORD code = b->fn(b->param);
+    winrun_thread_detach();
+    return code;
 }
 
 static void *thread_main(void *arg) {
@@ -784,11 +786,10 @@ static void *thread_main(void *arg) {
     wake_all();                                /* CreateThread waits for the id */
     while (ts->obj->suspended) wait_until(NULL);
     unlock();
-    ThreadProc fn = ts->fn;
-    void *param = ts->param;
+    ThreadBody body = { ts->fn, ts->param };
     uint8_t *top = ts->stack + ts->stack_size;
     free(ts);
-    thread_finish(winrun_call_on_stack_arg((void *)fn, param, top));
+    thread_finish(winrun_call_on_stack_arg((void *)thread_body, &body, top));
 }
 
 static WINAPI HANDLE CreateThread(void *sa, size_t stack_size, ThreadProc fn, void *param, DWORD flags, DWORD *tid) {
@@ -812,7 +813,6 @@ static WINAPI HANDLE CreateThread(void *sa, size_t stack_size, ThreadProc fn, vo
     PUT64(teb, TEB_STACK_LIMIT, stack);
     PUT64(teb, TEB_SELF, teb);
     PUT64(teb, TEB_PROCESS_ID, getpid());
-    PUT64(teb, TEB_TLS_POINTER, g_tls_array);
     PUT64(teb, TEB_PEB, g_peb);
     o->kind = OBJ_THREAD;
     o->refs = 2;                               /* the handle, and the running thread */
@@ -821,6 +821,7 @@ static WINAPI HANDLE CreateThread(void *sa, size_t stack_size, ThreadProc fn, vo
     lock();
     HANDLE h = new_handle_locked(o);
     if (!h) { unlock(); munmap(stack, size); free(teb); free(o); free(ts); g_last_error = ERROR_TOO_MANY_OPEN_FILES; return NULL; }
+    PUT64(teb, TEB_TLS_POINTER, winrun_tls_array_new());      /* W4: its own copy of every module's TLS, made under the lock a DLL's load takes too */
     EXTRA(teb)->self = o;
     EXTRA(teb)->next = g_tebs;
     g_tebs = teb;
@@ -835,6 +836,7 @@ static WINAPI HANDLE CreateThread(void *sa, size_t stack_size, ThreadProc fn, vo
         g_obj[slot_of(h)] = NULL;
         for (uint8_t **p = &g_tebs; *p; p = &EXTRA(*p)->next) if (*p == teb) { *p = EXTRA(teb)->next; break; }
         unlock();
+        winrun_tls_array_free(*(void ***)(teb + TEB_TLS_POINTER));
         munmap(stack, size); free(teb); free(o); free(ts);
         g_last_error = ERROR_NOT_ENOUGH_MEMORY;
         return NULL;
@@ -1464,14 +1466,14 @@ static WINAPI void GetLocalTime(uint16_t *st) { system_time(st, 1); }
 #define E(f) { #f, (void *)f }
 static const Win32Export kernel32[] = {
     E(ExitProcess), E(GetStdHandle), E(WriteFile), E(WriteConsoleA), E(ReadFile), E(GetLastError), E(SetLastError),
-    E(GetCommandLineA), E(GetCommandLineW), E(GetModuleHandleA), E(GetModuleHandleW),
+    E(GetCommandLineA), E(GetCommandLineW),
     E(GetProcessHeap), E(HeapAlloc), E(HeapFree), E(HeapReAlloc), E(HeapSize), E(VirtualAlloc), E(VirtualFree),
     E(GetEnvironmentVariableA), E(lstrlenA), E(GetTickCount), E(GetTickCount64), E(QueryPerformanceCounter), E(QueryPerformanceFrequency),
     E(GetCurrentProcessId), E(Sleep), E(GetFileType), E(GetConsoleMode), E(SetConsoleMode),
     E(CreateFileA), E(CloseHandle), E(GetFileSize),
     E(TlsAlloc), E(TlsFree), E(TlsGetValue), E(TlsSetValue), E(GetCurrentThreadId), E(GetCurrentProcess), E(GetCurrentThread), E(IsDebuggerPresent),
     E(InitializeCriticalSection), E(InitializeCriticalSectionAndSpinCount), E(EnterCriticalSection), E(TryEnterCriticalSection), E(LeaveCriticalSection),
-    E(DeleteCriticalSection), E(GetModuleFileNameA), E(GetSystemTimeAsFileTime), E(SetConsoleCtrlHandler), E(GetConsoleOutputCP), E(GetConsoleCP),
+    E(DeleteCriticalSection), E(GetSystemTimeAsFileTime), E(SetConsoleCtrlHandler), E(GetConsoleOutputCP), E(GetConsoleCP),
     E(SetConsoleOutputCP), E(FlushFileBuffers),
     E(SetFilePointer), E(SetFilePointerEx), E(GetFileAttributesA), E(DeleteFileA), E(CreateDirectoryA), E(RemoveDirectoryA), E(GetCurrentDirectoryA),
     E(MultiByteToWideChar), E(WideCharToMultiByte),
@@ -1491,6 +1493,14 @@ static const Win32Export kernel32[] = {
 };
 
 const Win32Dll win32_dlls[] = {
-    { "kernel32.dll", kernel32 },
-    { NULL, NULL },
+    { "kernel32.dll", kernel32, seh_kernel32, modules_kernel32 },     /* W4: exception handling (seh.c), modules and DLLs (modules.c) */
+    { "ntdll.dll", seh_ntdll, NULL, NULL },     /* W4: the exception-handling calls, __C_specific_handler */
+    { NULL, NULL, NULL, NULL },
 };
+
+void *win32_builtin(const Win32Dll *dll, const char *name) {
+    const Win32Export *lists[3] = { dll->exports, dll->more, dll->more2 };
+    for (int i = 0; i < 3; i++)
+        for (const Win32Export *e = lists[i]; e && e->name; e++) if (!strcmp(e->name, name)) return e->fn;
+    return NULL;
+}

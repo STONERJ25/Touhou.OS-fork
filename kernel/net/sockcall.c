@@ -3,6 +3,7 @@
  * from kernel/fs/socket.c), plus sendto, recvfrom, getsockname, getpeername, setsockopt, getsockopt and netctl.
  */
 #include "netsock.h"
+#include "mld.h"
 #include "kernel.h"
 #include "cpu.h"
 #include "mm.h"
@@ -77,11 +78,17 @@ long inet_bind(File *f, u64 uaddr, u64 len) {
         b.m4 = true;
         b.a4 = addr;
     } else {
-        if (in6_is_mcast(&a.a6)) { net_unlock(); return -EINVAL; }
+        if (in6_is_mcast(&a.a6) && s->kind != SK_UDP) { net_unlock(); return -EINVAL; }   /* a datagram socket may bind to a group: it hears that group only (mld.c) */
         b.m6 = true;
         b.a6 = a.a6;
         if (in6_is_any(&a.a6)) {
             b.m4 = !s->v6only;                                         /* :: takes IPv4 packets too unless IPV6_V6ONLY says otherwise */
+        } else if (in6_is_mcast(&a.a6)) {
+            /* a group: no address of ours, and IPv6 only; one of link scope or less needs its card (sin6_scope_id), as on Linux */
+            if (in6_scope(&a.a6) <= IP6_SCOPE_LINK) {
+                if (!a.scope || !ip6_scope_dev(a.scope)) { net_unlock(); return -EINVAL; }
+                scope = a.scope;
+            }
         } else {
             NetDev *od = NULL;
             Addr6 *oa = ip6_addr_find(&a.a6, &od);
@@ -463,6 +470,7 @@ static long sys_setsockopt(TrapFrame *tf) {
     if (!is_sock(f)) return -ENOTSOCK;
     int level = (int)A1(tf), name = (int)A2(tf);
     u64 len = A4(tf);
+    if (level == IPPROTO_IPV6 && is_inet(f) && mld_sockopt(name)) return mld_setsockopt(f->priv, name, (const void *)A3(tf), len);   /* joining groups: bigger values */
     u8 val[16];
     memset(val, 0, sizeof val);
     if (len > sizeof val) len = sizeof val;
@@ -502,6 +510,9 @@ static long sys_setsockopt(TrapFrame *tf) {
         if (name == IP_TTL) { if (iv < 1 || iv > 255) rc = -EINVAL; else s->ttl = (u8)iv; }
         else if (name == IP_TOS) s->tos = (u8)iv;
         else if (name == 10 || name == 11) { }                              /* IP_MTU_DISCOVER, IP_RECVERR: accepted, no effect */
+        else if (name == 8) s->pktinfo4 = iv != 0;                          /* IP_PKTINFO, IP_RECVTTL, IP_RECVTOS: the control messages of recvmsg (kernel/linux/net.c) */
+        else if (name == 12) s->recvttl = iv != 0;
+        else if (name == 13) s->recvtos = iv != 0;
         else rc = -ENOPROTOOPT;
     } else if (level == IPPROTO_IPV6 && s->family == AF_INET6) {
         switch (name) {
@@ -513,7 +524,7 @@ static long sys_setsockopt(TrapFrame *tf) {
         case IPV6_TCLASS: if (len < 4 || iv < -1 || iv > 255) rc = -EINVAL; else s->tos = iv < 0 ? 0 : (u8)iv; break;
         case IPV6_MULTICAST_HOPS: if (len < 4 || iv < -1 || iv > 255) rc = -EINVAL; else s->mcast_hops = iv < 0 ? 1 : (u8)iv; break;
         case IPV6_MULTICAST_LOOP: if (len < 4 || iv < 0 || iv > 1) rc = -EINVAL; else s->mcast_loop = iv != 0; break;
-        case IPV6_RECVPKTINFO: s->recvpktinfo = iv != 0; break;              /* accepted and read back; no control messages are delivered */
+        case IPV6_RECVPKTINFO: s->recvpktinfo = iv != 0; break;              /* the control messages of recvmsg (kernel/linux/net.c) */
         case IPV6_RECVHOPLIMIT: s->recvhoplimit = iv != 0; break;
         case IPV6_RECVTCLASS: s->recvtclass = iv != 0; break;
         case IPV6_MULTICAST_IF: case IPV6_MTU_DISCOVER: case IPV6_RECVERR: case IPV6_DONTFRAG: case IPV6_CHECKSUM: case IPV6_PKTINFO: case IPV6_HOPLIMIT:
@@ -581,7 +592,9 @@ static long sys_getsockopt(TrapFrame *tf) {
             default: rc = -ENOPROTOOPT;
             }
         } else if (level == IPPROTO_IP) {
-            if (name == IP_TTL) iv = s->ttl; else if (name == IP_TOS) iv = s->tos; else rc = -ENOPROTOOPT;
+            if (name == IP_TTL) iv = s->ttl; else if (name == IP_TOS) iv = s->tos;
+            else if (name == 8) iv = s->pktinfo4; else if (name == 12) iv = s->recvttl; else if (name == 13) iv = s->recvtos;      /* IP_PKTINFO, IP_RECVTTL, IP_RECVTOS */
+            else rc = -ENOPROTOOPT;
         } else if (level == IPPROTO_IPV6 && s->family == AF_INET6) {
             switch (name) {
             case IPV6_V6ONLY: iv = s->v6only; break;

@@ -111,11 +111,12 @@ long lnx_mremap(TrapFrame *tf) {
         } else {
             u64 na = uvm_find_free(as, nsz);
             rc = na ? uvm_map(as, na, nsz, prot, vflags) : -ENOMEM;
-            if (!rc && v->file) {                           /* the mapping that moves still shows its file, from the offset it had at its old place */
+            if (!rc && (v->file || v->mfile)) {             /* the mapping that moves still shows its file, from the offset it had at its old place */
                 Vma *moved = vma_find(as, na);
                 if (moved) {
                     uvm_copy_file(moved, v);
                     moved->file_off = v->file_off + (old - v->start);
+                    moved->file_vend = v->file_vend > old ? MIN(na + (v->file_vend - old), na + osz) : na;     /* the page cache's part moves along; what grows is demand-zero */
                 }
             }
             if (!rc) {

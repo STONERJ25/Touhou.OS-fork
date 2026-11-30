@@ -200,6 +200,39 @@ static void test_time_math(void) {
     long ms = (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000;
     CHECK(ms >= 25 && ms < 200);
     CHECK(time(NULL) > 1700000000);
+    {   /* since 2026-11-29 the uptime counts the TSC (kernel/drivers/timer.c): readings carry nanoseconds and never go back */
+        char src[64] = "";
+        FILE *f = fopen("/proc/clock", "r");
+        if (f) { if (!fgets(src, sizeof src, f)) src[0] = 0; fclose(f); }
+        int sub_ms = 0, backwards = 0;
+        struct timespec prev = b, cur;
+        for (int i = 0; i < 2000; i++) {
+            clock_gettime(i & 1 ? CLOCK_REALTIME : CLOCK_MONOTONIC, &cur);
+            if (cur.tv_nsec % 1000000) sub_ms++;
+            if (!(i & 1)) {
+                if (cur.tv_sec < prev.tv_sec || (cur.tv_sec == prev.tv_sec && cur.tv_nsec < prev.tv_nsec)) backwards++;
+                prev = cur;
+            }
+            CHECK(cur.tv_nsec >= 0 && cur.tv_nsec < 1000000000);
+        }
+        CHECK(backwards == 0);
+        if (!strncmp(src, "source: tsc", 11)) CHECK(sub_ms > 1900);       /* (a reading that falls on a whole millisecond: one in a million) */
+    }
+    {   /* a sleep never ends before the time asked, by the nanosecond clock (POSIX). Deadlines from the rounded-down uptime ended up to a millisecond early
+         * (the ShrineC session measured nanosleep(5 ms) at 4.49 ms, 2026-11-30); they start from the rounded-up uptime now. */
+        static const long asks[] = { 1000000, 2000000, 5000000 };
+        int early = 0;
+        for (int k = 0; k < 3; k++)
+            for (int i = 0; i < 3; i++) {
+                struct timespec a, b, req = { 0, asks[k] };
+                clock_gettime(CLOCK_MONOTONIC, &a);
+                nanosleep(&req, NULL);
+                clock_gettime(CLOCK_MONOTONIC, &b);
+                long ns = (b.tv_sec - a.tv_sec) * 1000000000L + (b.tv_nsec - a.tv_nsec);
+                if (ns < asks[k]) { early++; printf("  nanosleep(%ld ns) took only %ld ns\n", asks[k], ns); }
+            }
+        CHECK(early == 0);
+    }
     CHECK(fabs(sin(M_PI / 6) - 0.5) < 1e-9);
     CHECK(fabs(cos(0) - 1.0) < 1e-12);
     CHECK(fabs(sqrt(2.0) - 1.4142135623730951) < 1e-12);

@@ -423,7 +423,7 @@ def ext4_on_disks_with_4096_byte_sectors():
 
 @test
 def ext4_a_directory_of_twenty_thousand_files_and_a_big_file():
-    """One hashed directory with 20000 entries is listed (ls, and ls -l, which looks up and stats every name), every name is compared with the source tree, the files that have content
+    """One directory with 20000 entries (linear: mke2fs -d does not index; the hash trees are ext4_hash_trees_journal_replay_and_attributes's) is listed (ls, and ls -l, which looks up and stats every name), every name is compared with the source tree, the files that have content
     are read back, a name that is not there is not found; a file of 100 MB is read with dd, cat and md5sum (the numbers are printed: this is QEMU's emulated CPU and virtio disk,
     not hardware)."""
     if skip_reason():
@@ -611,6 +611,111 @@ def ext4_mount_options_encrypted_files_and_a_volume_that_needs_recovery():
         g.ok(f"umount {MNT}")
         g.poweroff()
     assert sha(odd) == before
+
+
+# ---------------------------------------------------------------------------------------------- hash trees, the journal, extended attributes
+
+
+def probe_expect(manifest, mnt):
+    """What xattrprobe must print for the calls below (as root), from the manifest: the values Linux's getxattr gave for the source tree, and what debugfs added."""
+    f = manifest["files"]
+
+    def val(path, name):
+        v = f[path]["xattrs"][name]
+        return f"= {len(v) // 2} {v}"
+
+    ops = [("get", "/small", "user.colour", val("/small", "user.colour")), ("get", "/small", "user.empty", "= 0 "), ("fget", "/small", "user.colour", val("/small", "user.colour")),
+           ("getsize", "/big", "user.big", f"= {len(f['/big']['xattrs']['user.big']) // 2} "), ("getsmall", "/big", "user.big", "= -1 errno 34"),
+           ("get", "/big", "user.big", val("/big", "user.big")), ("get", "/many", "user.attr39", val("/many", "user.attr39")),
+           ("get", "/adir", "user.dir", val("/adir", "user.dir")), ("get", "/acl", "system.posix_acl_access", val("/acl", "system.posix_acl_access")),
+           ("get", "/acldir", "system.posix_acl_default", val("/acldir", "system.posix_acl_default")), ("get", "/secured", "security.label", val("/secured", "security.label")),
+           ("get", "/secured", "trusted.note", val("/secured", "trusted.note")), ("get", "/plain", "user.nothing", "= -1 errno 61"), ("get", "/plain", "foo.bar", "= -1 errno 95"),
+           ("get", "/plain", "user.", "= -1 errno 22"), ("get", "/plain", "system.data", "= -1 errno 95"), ("lget", "/link", "user.colour", "= -1 errno 61"),
+           ("get", "/link", "trusted.other", val("/plain", "trusted.other"))]
+    lines, args = [], []
+    for op, path, name, want in ops:
+        args += [op, mnt + path, name]
+        lines.append(f"{op} {mnt}{path} {name} {want}")
+
+    def names(path):
+        ns = sorted(f[path].get("xattrs", {}))
+        return f"= {sum(len(n) + 1 for n in ns)} {','.join(ns)}"
+
+    for op, path in (("list", "/many"), ("list", "/secured"), ("list", "/plain"), ("llist", "/link"), ("flist", "/acl"), ("list", "/acldir"), ("listsize", "/small")):
+        args += [op, mnt + path]
+        want = names(path) if op != "llist" else "= 0 "
+        if op == "listsize":
+            want = want.split(" ")[0] + " " + want.split(" ")[1] + " "
+        lines.append(f"{op} {mnt}{path} {want}")
+    return args, lines
+
+
+@test
+def ext4_hash_trees_journal_replay_and_attributes():
+    """The second round of the driver (docs/EXT4.md): a directory of 3000 names whose hash tree uses the unsigned half-MD4 hash is walked and every name found (find, md5sum and
+    readlink look each one up through the tree) and the log says nothing about a damaged tree; a volume that needs recovery, with three committed transactions and one that was never
+    committed in its journal (debugfs's jbd2 writer, checksums v3), mounts with the transactions replayed in memory (the log line counts them; the file the first one changed reads
+    as the journal has it, the block the third one revoked and the uncommitted one read as on the disk) and with -o noload as the disk has it; and a static Linux program asks
+    for extended attributes through getxattr, lgetxattr, fgetxattr, listxattr, llistxattr and flistxattr: the values Linux gave for the source tree, ACLs in the attribute
+    format, the errors Linux gives (ENODATA, EOPNOTSUPP, ERANGE, EINVAL), trusted.* hidden from an ordinary user; /proc answers EOPNOTSUPP. Every image is unchanged afterwards."""
+    if skip_reason():
+        print("SKIP:", skip_reason())
+        return
+    ms = ext4img.ensure(WORK, ["hash_halfmd4_u", "ext4_xattr", "fz_ext4_1k"])
+    jr = derive("fz_ext4_1k", "journaled")
+    contents = ext4img.add_transactions(jr, "v3", "q")
+    probe = ext4img.build_probe(WORK)
+    xa = derive("ext4_xattr", "xattr-probe", debugfs=[f"write {wsl_path(probe)} xattrprobe"])
+    hashed = WORK / "hash_halfmd4_u.img"
+    imgs = [hashed, jr, xa]
+    before = {p: sha(p) for p in imgs}
+    files = ms["fz_ext4_1k"]["files"]
+    with boot("t-ext4-dx-jr-xattr", disk=hashed, extra=virtio("d1", jr) + virtio("d2", xa)) as (g, vm):
+        g.ok(f"mkdir -p {MNT}")
+        g.ok(f"mount -t ext4 -o ro /dev/vda {MNT}")
+        walk_and_compare(g, MNT, ms["hash_halfmd4_u"], "hash_halfmd4_u")
+        some = sorted(p for p in ms["hash_halfmd4_u"]["files"] if p.startswith("/h/"))
+        out = g.ok("stat " + " ".join(f"'{MNT}{p}'" for p in some[::300]))
+        assert out.count("Size:") == len(some[::300]), out
+        g.fails(f"stat {MNT}/h/not-there-at-all 2>&1", r"No such file")
+        assert "hash tree is damaged" not in g.ok("dmesg"), "the tree of a good volume is used, not given up"
+        g.ok(f"umount {MNT}")
+
+        g.ok(f"mount -t ext4 -o ro /dev/vdb {MNT}")
+        log = g.ok("dmesg | grep 'ext4: vdb'")
+        assert re.search(r"vdb needs journal recovery .*: 3 committed transactions of its journal are replayed in memory .*1 copies revoked, 0 failed", log), log
+        size = files["/hello.txt"]["size"]
+        want = {"/hello.txt": hashlib.md5(contents["/hello.txt"][:size]).hexdigest(), "/text.txt": files["/text.txt"]["md5"], "/dir/f05.txt": files["/dir/f05.txt"]["md5"]}
+        out = g.ok("md5sum " + " ".join(f"{MNT}{p}" for p in want))
+        got = {line.split()[1][len(MNT):]: line.split()[0] for line in out.splitlines() if line.strip()}
+        assert got == want, f"replayed: {got} against {want}"
+        g.ok(f"umount {MNT}")
+        g.ok(f"mount -t ext4 -o ro,noload /dev/vdb {MNT}")
+        assert "the journal is not replayed here (the mount options say not to" in g.ok("dmesg | grep 'ext4: vdb'")
+        out = g.ok(f"md5sum {MNT}/hello.txt")
+        assert out.split()[0] == files["/hello.txt"]["md5"], "noload: the disk as it is"
+        g.ok(f"umount {MNT}")
+
+        g.ok(f"mount -t ext4 -o ro /dev/vdc {MNT}")
+        args, lines = probe_expect(ms["ext4_xattr"], MNT)
+        out = g.ok(f"linux {MNT}/xattrprobe " + " ".join(f"'{a}'" for a in args), timeout=120)
+        got = out.splitlines()
+        bad = [(w, x) for w, x in zip(lines, got + [None] * len(lines)) if w != x]
+        assert not bad, "xattrprobe as root:\n" + "\n".join(f"  want {w}\n  got  {x}" for w, x in bad[:12])
+        out = g.ok(f"echo x > /tmp/xa; linux {MNT}/xattrprobe get /proc/self/status user.a list /proc/self/status")
+        assert out.splitlines() == ["get /proc/self/status user.a = -1 errno 95", "list /proc/self/status = 0 "], out
+        users, groups = id_maps(g)
+        other = next(n for n, u in users.items() if u > 1000)
+        out = g.ok(f"su {other} -c \"linux {MNT}/xattrprobe list {MNT}/secured get {MNT}/secured trusted.note get {MNT}/acl system.posix_acl_access\"")
+        acl = ms["ext4_xattr"]["files"]["/acl"]["xattrs"]["system.posix_acl_access"]
+        assert out.splitlines() == [f"list {MNT}/secured = 15 security.label", f"get {MNT}/secured trusted.note = -1 errno 61",
+                                    f"get {MNT}/acl system.posix_acl_access = {len(acl) // 2} {acl}"], out
+        g.ok(f"umount {MNT}")
+        out, rc = g.run("dmesg | grep -E 'WARNING|panic|BUG:|Oops'")
+        assert not out.strip(), out
+        g.poweroff()
+    for p in imgs:
+        assert sha(p) == before[p], f"the guest wrote to {p.name}"
 
 
 # ---------------------------------------------------------------------------------------------- the Linux root on a disk

@@ -37,44 +37,54 @@ static const struct { int n; void *fn; } g_stubs[] = { P10(1) P10(2) P10(3) P10(
 
 typedef struct {
     uint8_t *img;
-    int used;
     char *err;
     size_t errlen;
 } Ctx;
+static int g_stubs_used;                /* for every image: the program's and its DLLs' */
 
+/* W4: an import from a DLL that is not built in comes from the program's own DLL of that name (modules.c loads it, and its imports, if it is not yet
+ * loaded); a function it does not export gets a stub like a built-in DLL's missing function. */
 static int resolve_one(void *vctx, const PeImport *imp) {
     Ctx *c = vctx;
     const Win32Dll *dll = NULL;
     for (const Win32Dll *d = win32_dlls; d->dll; d++)
         if (!strcasecmp(d->dll, imp->dll)) dll = d;
-    if (!dll) {
-        snprintf(c->err, c->errlen, "imports %s, which is not built in (only KERNEL32.dll)", imp->dll);
-        return -1;
-    }
     void *fn = NULL;
     int stub = 0;
-    if (imp->name)
-        for (const Win32Export *e = dll->exports; e->name && !fn; e++)
-            if (!strcmp(e->name, imp->name)) fn = e->fn;
+    const char *from = "built in";
+    if (dll) {
+        if (imp->name) fn = win32_builtin(dll, imp->name);
+    } else {
+        int missing;
+        char why[400];
+        WinModule *m = winrun_load_dll(imp->dll, 0, &missing, why, sizeof why);
+        if (!m && missing) {
+            snprintf(c->err, c->errlen, "imports %s, which is not built in (only KERNEL32.dll and ntdll.dll) and not next to the program", imp->dll);
+            return -1;
+        }
+        if (!m) { snprintf(c->err, c->errlen, "%s", why); return -1; }
+        fn = winrun_export(m, imp->name, imp->ordinal);
+        from = m->name;
+    }
     if (!fn) {
         stub = 1;
-        if (c->used < NSTUBS) {
-            int n = g_stubs[c->used].n;
+        if (g_stubs_used < NSTUBS) {
+            int n = g_stubs[g_stubs_used].n;
             g_stub_dll[n] = imp->dll;
             g_stub_name[n] = imp->name;
             g_stub_ord[n] = imp->ordinal;
-            fn = g_stubs[c->used++].fn;
+            fn = g_stubs[g_stubs_used++].fn;
         } else fn = (void *)stub_overflow;
     }
     memcpy(c->img + imp->iat_rva, &fn, 8);
     if (winrun_verbose) {
-        if (imp->name) fprintf(stderr, "winrun: import %s!%s -> %s\n", imp->dll, imp->name, stub ? "unimplemented (stub)" : "built in");
-        else fprintf(stderr, "winrun: import %s!#%u -> unimplemented (stub)\n", imp->dll, imp->ordinal);
+        if (imp->name) fprintf(stderr, "winrun: import %s!%s -> %s\n", imp->dll, imp->name, stub ? "unimplemented (stub)" : from);
+        else fprintf(stderr, "winrun: import %s!#%u -> %s\n", imp->dll, imp->ordinal, stub ? "unimplemented (stub)" : from);
     }
     return 0;
 }
 
 int winrun_resolve(const PeImage *pe, uint8_t *img, char *err, size_t errlen) {
-    Ctx c = { img, 0, err, errlen };
+    Ctx c = { img, err, errlen };
     return pe_imports(pe, img, resolve_one, &c, err, errlen) ? -1 : 0;
 }

@@ -1,0 +1,9 @@
+; The ntdll.dll names the W4 test programs import (structured exception handling), for llvm-dlltool.
+LIBRARY ntdll.dll
+EXPORTS
+__C_specific_handler
+RtlCaptureContext
+RtlLookupFunctionEntry
+RtlVirtualUnwind
+RtlUnwindEx
+RtlPcToFileHeader

@@ -45,7 +45,7 @@ An entry is never both `PTE_W` and `PTE_COW`.
 | present in a private mapping (data, heap, stack, anonymous `mmap`, a private file mapping, also a read-only one such as the program text) | the same frame, read-only and marked in **both** parent and child, refcount + 1 |
 | not present (demand-zero memory nobody touched) | not present: each side gets its own zero page when it touches it |
 | a private page with a futex waiter on it (see below) | an eager copy; the parent's entry is untouched |
-| `cow=off` | an eager copy of every private page |
+| `cow=off` | an eager copy of every private page that is not marked already (a page of the page cache and the zero page are shared as they are: [PAGECACHE.md](PAGECACHE.md)) |
 
 Read-only pages are marked too so that a later `mprotect(PROT_WRITE)` finds the mark. The parent's entries change under its
 feet, so each one is invalidated (`INVLPG` in `vmm_map`, because the parent's tables are the loaded ones). **One CPU runs
@@ -85,7 +85,8 @@ and the `rep movsb` continues. The list of ways the kernel writes user memory, a
 |---|---|
 | `copy_to_user`, `clear_user` (every system call that returns data: `read`, `clock_gettime`, `wait`, `stat`, signal frames, the Linux personality's results, `clear_tid` at thread exit) | the write fault, as above (`cow_test kernel_writes`: `read()` and `clock_gettime` into a shared page in the child and in the parent) |
 | `uvm_write` (through the direct map, which has no rights): fork's `settid` word in the **child**, the exec stack, the Linux stack image | `uvm_write` calls `uvm_cow_break` for each page first; exec and the Linux stack write into a new address space whose pages are fresh |
-| exec's segment loader and the private file `mmap` (`vfs_read` into the direct map) | the pages were allocated a moment before (after `uvm_unmap` for `MAP_FIXED`): never shared |
+| exec's segment loader (only the page where the data ends and the `.bss` begins, since the page cache) and the private file `mmap` with `pagecache=off` (`vfs_read` into the direct map) | the pages were allocated a moment before (after `uvm_unmap` for `MAP_FIXED`): never shared |
+| the page cache's pages and the zero page ([PAGECACHE.md](PAGECACHE.md)) | mapped read-only and marked from the start: every write, by the program or the kernel, is a write fault that copies |
 | futex words | the kernel only reads them; see below for the key |
 | `/proc/<pid>/cmdline`, `environ` | reads only |
 
@@ -188,6 +189,7 @@ the design: every line matched at the first run. Not written: a fork bomb at the
 ## Not done
 
 * A native `vfork` and `posix_spawn` through it (the Linux personality has the real one: "vfork" above).
-* A shared zero page for reads of untouched memory; sharing of page-table pages; `Pss`.
+* Sharing of page-table pages; `Pss`. (The shared zero page for reads of untouched memory exists since 2026-11-29, with the page cache
+  that shares the pages of mapped files and programs: [PAGECACHE.md](PAGECACHE.md).)
 * Reserving memory at fork (strict accounting), `MADV_DONTFORK`/`MADV_WIPEONFORK` (accepted and ignored, as before).
 * More than one CPU: TLB shootdown, and an atomic test of the reference count in `uvm_cow_break`.

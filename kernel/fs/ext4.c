@@ -246,7 +246,7 @@ static const VNodeOps ext4_special_ops = {
 
 /* ---------------------------------------------------------------------------------------------- mount options */
 
-typedef struct { bool rw, nosuid; } Opts;
+typedef struct { bool rw, nosuid, noload; } Opts;
 
 static int parse_opts(const char *s, Opts *o) {
     char tok[80];
@@ -264,8 +264,9 @@ static int parse_opts(const char *s, Opts *o) {
         if (KEY("ro")) { }
         else if (KEY("rw")) o->rw = true;
         else if (KEY("nosuid")) o->nosuid = true;
+        else if (KEY("noload") || KEY("norecovery")) o->noload = true;
         else if (KEY("defaults") || KEY("noatime") || KEY("relatime") || KEY("strictatime") || KEY("nodev") || KEY("exec") || KEY("noexec") || KEY("suid") || KEY("dev") ||
-                 KEY("auto") || KEY("noauto") || KEY("user") || KEY("nouser") || KEY("async") || KEY("sync") || KEY("quiet") || KEY("utf8") || KEY("noload") || KEY("norecovery") ||
+                 KEY("auto") || KEY("noauto") || KEY("user") || KEY("nouser") || KEY("async") || KEY("sync") || KEY("quiet") || KEY("utf8") ||
                  KEY("errors") || KEY("data") || KEY("barrier") || KEY("nobarrier") || KEY("discard") || KEY("nodiscard") || KEY("user_xattr") || KEY("nouser_xattr") ||
                  KEY("acl") || KEY("noacl") || KEY("commit") || KEY("delalloc") || KEY("nodelalloc") || KEY("lazytime") || KEY("nolazytime") || KEY("i_version") ||
                  KEY("init_itable") || KEY("noinit_itable") || KEY("inode_readahead_blks") || KEY("journal_checksum") || KEY("nojournal_checksum") || KEY("grpid") ||
@@ -330,7 +331,7 @@ static int ext4_mount(const char *source, u32 flags, Mount *mt) {
     Ext4Dev ed = { ext4_blk_io, dev, dev->sectors * dev->sector_size, dev->sector_size };
     char why[256];
     why[0] = 0;
-    rc = ext4_vol_open(&m->vol, &ed, why, sizeof why);
+    rc = ext4_vol_open(&m->vol, &ed, o.noload ? E4_OPEN_NOREPLAY : 0, why, sizeof why);
     if (rc) {
         klog("Keine", "ext4: %s is not a mountable ext2/3/4 volume: %s (%d)", dev->name, why[0] ? why : "unreadable", rc);
         kfree(m);
@@ -357,10 +358,14 @@ static int ext4_mount(const char *source, u32 flags, Mount *mt) {
     ext4_feature_text(v, feat, sizeof feat);
     klog("Keine", "%s: %s mounted on %s, %lu MiB, %u-byte blocks, label '%s', %s (%s), read-only (this driver cannot write)", mt->type->name, dev->name, mt->target,
          (unsigned long)(v->blocks * v->bsize >> 20), v->bsize, v->label, ext4_flavour(v), feat);
-    if (v->incompat & E4_INCOMPAT_RECOVER)
-        klog("Keine", "ext4: %s needs journal recovery (the machine that used it last did not shut it down cleanly) and the journal is not replayed here: what is shown is the "
+    if ((v->incompat & E4_INCOMPAT_RECOVER) && v->jr_done)
+        klog("Keine", "ext4: %s needs journal recovery (the machine that used it last did not shut it down cleanly): %u committed transactions of its journal are replayed in "
+             "memory (%u blocks read from the journal instead of their places; %u copies revoked, %u failed their checksums); the disk is not written, so it still needs its "
+             "recovery where it can be written", dev->name, v->jr_trans, v->jr_blocks, v->jr_revoked, v->jr_badsum);
+    else if (v->incompat & E4_INCOMPAT_RECOVER)
+        klog("Keine", "ext4: %s needs journal recovery (the machine that used it last did not shut it down cleanly) and the journal is not replayed here (%s): what is shown is the "
              "disk as it is, so a file that was being written can be short or missing and a directory can lag behind its files. Mount it where it can be written, or run e2fsck on it",
-             dev->name);
+             dev->name, v->jr_why[0] ? v->jr_why : "it cannot be read");
     if (v->state & 2)
         klog("Keine", "ext4: %s is marked as having errors (the file system noticed damage while it was in use): what is shown may be damaged", dev->name);
     if (v->last_orphan)
@@ -417,6 +422,108 @@ static int ext4_statfs_op(Mount *mt, struct gstatfs *out) {
     out->f_namelen = E4_NAME_MAX;
     strlcpy(out->f_fstypename, mt->type->name, sizeof out->f_fstypename);
     return 0;
+}
+
+/* ---------------------------------------------------------------------------------------------- extended attributes, for the Linux personality */
+
+/* Which attributes a caller sees, and under which names: the rules of xattr(7). user.* belongs to regular files and directories and needs read permission on the file; trusted.*
+ * is root's (others neither see nor read it); security.* and the two POSIX ACLs are anyone's; the other system.* names (system.data, which holds inline data, system.richacl)
+ * and names with an index this driver has no prefix for are not attributes a program can ask for (Linux has no handler for them either). */
+static bool xattr_visible(const VNode *vn, const Cred *c, u32 index) {
+    switch (index) {
+    case 1: return S_ISREG(vn->mode) || S_ISDIR(vn->mode);
+    case 4: return !c || c->uid == 0;
+    case 2: case 3: case 6: return true;
+    default: return false;
+    }
+}
+
+static const char *xattr_prefix(u32 index) {
+    switch (index) {
+    case 1: return "user.";
+    case 2: return "system.posix_acl_access";
+    case 3: return "system.posix_acl_default";
+    case 4: return "trusted.";
+    case 6: return "security.";
+    default: return NULL;
+    }
+}
+
+static bool is_ext4_vnode(const VNode *vn) {
+    return vn && vn->priv && (vn->ops == &ext4_dir_ops || vn->ops == &ext4_file_ops || vn->ops == &ext4_link_ops || vn->ops == &ext4_special_ops);
+}
+
+typedef struct { const VNode *vn; const Cred *c; char *buf; size_t cap, len; } XList;
+
+static int xlist_cb(void *ctx, const Ext4Xattr *a) {
+    XList *l = ctx;
+    const char *p = xattr_prefix(a->index);
+    if (!p || !xattr_visible(l->vn, l->c, a->index)) return 0;
+    size_t pl = strlen(p), n = pl + a->nlen + 1;
+    for (u32 i = 0; i < a->nlen; i++) if (!a->name[i]) return 0;          /* a NUL inside a name cannot be listed */
+    if (l->buf && l->len + n <= l->cap) {
+        memcpy(l->buf + l->len, p, pl);
+        memcpy(l->buf + l->len + pl, a->name, a->nlen);
+        l->buf[l->len + n - 1] = 0;
+    }
+    l->len += n;
+    return 0;
+}
+
+long ext4_vn_listxattr(VNode *vn, const Cred *c, char *buf, size_t size) {
+    if (!is_ext4_vnode(vn)) return -ENOSYS;
+    Ext4Inode *ni = vn->priv;
+    Ext4Mnt *m = ni->mnt;
+    XList l = { vn, c, size ? buf : NULL, size, 0 };
+    mutex_lock(&m->lock);
+    int rc = ext4_xattrs(ni->f, xlist_cb, &l);
+    mutex_unlock(&m->lock);
+    if (rc < 0) return rc;
+    if (size && l.len > size) return -ERANGE;
+    return (long)l.len;
+}
+
+long ext4_vn_getxattr(VNode *vn, const Cred *c, const char *name, void *buf, size_t size) {
+    if (!is_ext4_vnode(vn)) return -ENOSYS;
+    static const struct { const char *p; u32 index; bool whole; } map[] = {
+        { "user.", 1, false }, { "trusted.", 4, false }, { "security.", 6, false },
+        { "system.posix_acl_access", 2, true }, { "system.posix_acl_default", 3, true },
+    };
+    u32 index = 0;
+    const char *rest = NULL;
+    for (size_t i = 0; i < sizeof map / sizeof *map && !rest; i++) {
+        size_t pl = strlen(map[i].p);
+        if (map[i].whole ? strcmp(name, map[i].p) != 0 : strncmp(name, map[i].p, pl) != 0) continue;
+        index = map[i].index;
+        rest = name + (map[i].whole ? pl : pl);
+    }
+    if (!rest) return -EOPNOTSUPP;                                         /* no such namespace (or a system.* name nobody can ask for) */
+    if (index == 1) {                                                      /* the namespaces' own rules come first, as in Linux: then the name */
+        if (!S_ISREG(vn->mode) && !S_ISDIR(vn->mode)) return -ENODATA;
+        if (vfs_access(vn, c, R_OK)) return -EACCES;
+    }
+    if (index == 4 && c && c->uid != 0) return -ENODATA;
+    if (!*rest && (index == 1 || index == 4 || index == 6)) return -EINVAL;   /* a prefix and nothing after it */
+    Ext4Inode *ni = vn->priv;
+    Ext4Mnt *m = ni->mnt;
+    u8 *tmp = kmalloc(E4_XATTR_MAX);
+    if (!tmp) return -ENOMEM;
+    mutex_lock(&m->lock);
+    int rc = ext4_xattr_get(ni->f, index, rest, tmp, E4_XATTR_MAX);
+    mutex_unlock(&m->lock);
+    long out = rc;
+    if (rc >= 0 && (index == 2 || index == 3)) {                          /* an ACL: the format programs read is not the one on the disk */
+        int n = ext4_acl_to_xattr(tmp, (u32)rc, NULL, 0);
+        if (n < 0) out = n;
+        else if (!size) out = n;
+        else if ((size_t)n > size) out = -ERANGE;
+        else out = ext4_acl_to_xattr(tmp, (u32)rc, buf, size);
+    } else if (rc >= 0 && size) {
+        if ((size_t)rc > size) out = -ERANGE;
+        else memcpy(buf, tmp, (size_t)rc);
+    }
+    kfree(tmp);
+    return out;
 }
 
 const FsType g_ext4_type = { .name = "ext4", .mount = ext4_mount, .unmount = ext4_unmount, .statfs = ext4_statfs_op, .busy = ext4_busy };

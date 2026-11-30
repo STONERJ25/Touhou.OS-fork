@@ -94,3 +94,14 @@ GlobalMemoryStatusEx
 GetSystemTime
 GetLocalTime
 WinrunNeverHasThis
+RaiseException
+SetUnhandledExceptionFilter
+AddVectoredExceptionHandler
+RemoveVectoredExceptionHandler
+SetErrorMode
+LoadLibraryA
+LoadLibraryW
+LoadLibraryExA
+FreeLibrary
+GetProcAddress
+GetModuleHandleW

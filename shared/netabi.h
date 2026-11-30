@@ -71,6 +71,12 @@
 #define IPV6_MULTICAST_IF   17
 #define IPV6_MULTICAST_HOPS 18
 #define IPV6_MULTICAST_LOOP 19
+#define IPV6_ADD_MEMBERSHIP 20              /* struct ipv6_mreq (20 bytes): join a group (kernel/net/mld.c) */
+#define IPV6_DROP_MEMBERSHIP 21             /* leave it */
+#define IPV6_JOIN_GROUP     IPV6_ADD_MEMBERSHIP     /* the names of RFC 3493 */
+#define IPV6_LEAVE_GROUP    IPV6_DROP_MEMBERSHIP
+#define MCAST_JOIN_GROUP    42              /* struct group_req (136 bytes), RFC 3678; at level IPPROTO_IPV6 */
+#define MCAST_LEAVE_GROUP   45
 #define IPV6_MTU_DISCOVER   23
 #define IPV6_MTU            24
 #define IPV6_RECVERR        25

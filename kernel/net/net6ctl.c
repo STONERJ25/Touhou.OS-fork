@@ -6,6 +6,8 @@
  * Written from the descriptions of the Linux files in proc(5) and the headers <linux/if_addr.h>, <linux/ipv6_route.h> and <linux/neighbour.h> for the numbers.
  */
 #include "net6k.h"
+#include "mld.h"
+#include "dhcp6.h"
 #include "kernel.h"
 #include "process.h"
 #include "vfs.h"
@@ -289,4 +291,6 @@ void ip6_netctl_init(void) {
     procfs_register("net/udp6", gen_udp6);
     procfs_register("net/ndp", nd6_proc);
     procfs_register_rw("net/inject_dev", gen_inject_help, put_inject_dev);
+    mld_proc_init();                                                         /* net/igmp6, net/mld */
+    dhcp6_proc_init();                                                       /* net/dhcp6 */
 }

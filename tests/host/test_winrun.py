@@ -18,7 +18,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent.parent
 OUT = REPO / "build" / "host-winrun"
 PROGS = REPO / "build" / "winprogs"
-NAMES = ["hello", "exitcode", "args", "heap", "unused_import", "called_import", "reloc", "reloc_low", "otherdll", "files"]
+NAMES = ["hello", "exitcode", "args", "heap", "unused_import", "called_import", "reloc", "reloc_low", "otherdll", "files", "tls", "seh", "dlltest"]
 
 sys.path.insert(0, str(REPO / "tools"))
 
@@ -40,8 +40,8 @@ def build_programs():
 def build_tool():
     OUT.mkdir(parents=True, exist_ok=True)
     exe = OUT / "petool"
-    srcs = [REPO / "user" / "bin" / "winrun" / "pe.c", REPO / "tests" / "win" / "petool.c"]
-    deps = srcs + [REPO / "user" / "bin" / "winrun" / "pe.h"]
+    srcs = [REPO / "user" / "bin" / "winrun" / "pe.c", REPO / "user" / "bin" / "winrun" / "unwind.c", REPO / "tests" / "win" / "petool.c"]
+    deps = srcs + [REPO / "user" / "bin" / "winrun" / "pe.h", REPO / "user" / "bin" / "winrun" / "unwind.h"]
     if exe.exists() and all(d.stat().st_mtime <= exe.stat().st_mtime for d in deps):
         return exe
     cc = shutil.which("gcc") or shutil.which("clang")
@@ -126,13 +126,120 @@ class CrossCheck(Fixture):
 
 class Fuzz(Fixture):
     def test_damaged_files_never_crash(self):
-        """3000 damaged copies of each of three programs, fixed seeds: refused or loaded, never a crash or a sanitizer report"""
-        for n, seed in (("hello", 1), ("heap", 2), ("reloc", 3)):
+        """3000 damaged copies of each of three programs, fixed seeds: refused or loaded, never a crash or a sanitizer report; W4: 2000 of the programs with
+        TLS, unwind data and exports (the TLS directory, every UNWIND_INFO and every export are read too)"""
+        for n, seed, count in (("hello.exe", 1, 3000), ("heap.exe", 2, 3000), ("reloc.exe", 3, 3000), ("seh.exe", 4, 2000), ("tls.exe", 5, 2000),
+                               ("helper.dll", 6, 2000)):
             with self.subTest(n):
-                out = petool("--fuzz", PROGS / f"{n}.exe", seed, 3000)
+                out = petool("--fuzz", PROGS / n, seed, count)
                 m = re.match(r"accepted (\d+) refused (\d+)", out)
                 self.assertTrue(m, out)
-                self.assertGreater(int(m.group(2)), 1000, "most damaged files should be refused")
+                self.assertGreater(int(m.group(2)), count // 3, "most damaged files should be refused")
+
+
+# ---------------------------------------------------------------------- W4: the TLS directory, the unwind data, the exports, against llvm-readobj
+
+W4_FILES = ["tls.exe", "seh.exe", "dlltest.exe", "helper.dll", "dynamic.dll", "fail.dll"]
+
+
+def readobj_text(path, *flags):
+    r = subprocess.run([llvm("llvm-readobj"), *flags, Path(path).relative_to(REPO).as_posix()], cwd=REPO, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    return r.stdout
+
+
+def petool_of(name):
+    return petool("--dll", PROGS / name) if name.endswith(".dll") else petool(PROGS / name)
+
+
+def readobj_unwind(path):
+    """[(start, end, unwind info, (version, flags, prolog, frame register, frame offset, slots, handler), [code lines])] as llvm-readobj prints them"""
+    t = readobj_text(path, "--unwind")
+    funcs = []
+    for b in re.finditer(r"RuntimeFunction \{\n\s*StartAddress: [^(\n]*\((0x[0-9A-F]+)\)\n\s*EndAddress: [^(\n]*\((0x[0-9A-F]+)\)\n"
+                         r"\s*UnwindInfoAddress: [^(\n]*\((0x[0-9A-F]+)\)\n\s*UnwindInfo \{\n(.*?)\n    \}\n  \}", t, re.S):
+        body = b.group(4)
+        reg = re.search(r"FrameRegister: (?:\S+ \((0x[0-9A-F]+)\)|-)", body)
+        off = re.search(r"FrameOffset: (0x[0-9A-F]+|-)", body).group(1)
+        handler = re.search(r"Handler: [^(\n]*\((0x[0-9A-F]+)\)", body)
+        info = (int(re.search(r"Version: (\d+)", body).group(1)), int(re.search(r"Flags \[ \((0x[0-9A-F]+)\)", body).group(1), 16),
+                int(re.search(r"PrologSize: (\d+)", body).group(1)), int(reg.group(1), 16) if reg.group(1) else 0, 0 if off == "-" else int(off, 16),
+                int(re.search(r"UnwindCodeCount: (\d+)", body).group(1)), int(handler.group(1), 16) if handler else None)
+        codes = [c.strip() for c in re.findall(r"^\s+(0x[0-9A-F]{2}: .*)$", body, re.M)]
+        funcs.append((int(b.group(1), 16), int(b.group(2), 16), int(b.group(3), 16), info, codes))
+    return funcs
+
+
+def petool_unwind(text):
+    funcs = []
+    for line in text.splitlines():
+        w = line.split()
+        if w[0] == "func":
+            funcs.append([int(w[1], 16), int(w[2], 16), int(w[3], 16), None, []])
+        elif w[0] == "unwind":
+            funcs[-1][3] = (int(w[1]), int(w[2], 16), int(w[3]), int(w[4]), int(w[5], 16), int(w[6]), int(w[8], 16) if len(w) > 8 else None)
+        elif w[0] == "uwcode":
+            funcs[-1][4].append(line[len("uwcode "):])
+    return [tuple(f) for f in funcs]
+
+
+class W4(Fixture):
+    def test_tls_directory_matches_llvm_readobj(self):
+        """The TLS directory (template, index, callbacks, zero fill, characteristics) as pe_tls reads it after a move, and as llvm-readobj does"""
+        for n in ("tls.exe", "dlltest.exe", "helper.dll", "dynamic.dll"):
+            with self.subTest(n):
+                m = re.search(r"^tls (\S+) (\S+) (\S+) (\S+) (\S+) (\S+) (\d+)$", petool_of(n), re.M)
+                self.assertTrue(m, n)
+                t = readobj_text(PROGS / n, "--coff-tls-directory")
+                want = [int(re.search(rf"{k}: (0x[0-9A-F]+)", t).group(1), 16)
+                        for k in ("StartAddressOfRawData", "EndAddressOfRawData", "AddressOfIndex", "AddressOfCallBacks", "SizeOfZeroFill")]
+                want.append(int(re.search(r"Characteristics \[ \((0x[0-9A-F]+)\)", t).group(1), 16))
+                self.assertEqual([int(x, 16) for x in m.groups()[:6]], want)
+                self.assertEqual(int(m.group(7)), 1 if n.endswith(".exe") else 0, "the programs have one TLS callback, the DLLs none")
+
+    def test_unwind_info_matches_llvm_readobj(self):
+        """Every RUNTIME_FUNCTION of .pdata and its UNWIND_INFO (version, flags, prologue size, frame register and offset, every unwind code with its
+        operand, the handler): uw_decode's view and llvm-readobj's are the same"""
+        total = 0
+        for n in W4_FILES:
+            with self.subTest(n):
+                mine, theirs = petool_unwind(petool_of(n)), readobj_unwind(PROGS / n)
+                self.assertTrue(theirs, f"{n} has no unwind data")
+                self.assertEqual(mine, theirs)
+                total += len(theirs)
+        self.assertGreater(total, 50)
+
+    def test_exports_match_llvm_readobj(self):
+        """pe_export by every ordinal and by every name gives the RVAs llvm-readobj lists (helper.dll's NONAME ordinal 7 included)"""
+        for n in ("helper.dll", "dynamic.dll", "fail.dll"):
+            with self.subTest(n):
+                out = petool_of(n)
+                t = readobj_text(PROGS / n, "--coff-exports")
+                theirs = [(int(o), name, int(r, 16)) for o, name, r in re.findall(r"Export \{\n\s*Ordinal: (\d+)\n\s*Name: (\S*)\n\s*RVA: (0x[0-9A-F]+)", t)]
+                self.assertTrue(theirs)
+                self.assertEqual({int(o): int(r, 16) for o, r in re.findall(r"^export #(\d+) (0x[0-9a-f]+)$", out, re.M)}, {o: r for o, _, r in theirs})
+                self.assertEqual({k: int(r, 16) for k, r in re.findall(r"^export (\w+) (0x[0-9a-f]+)$", out, re.M)}, {k: r for _, k, r in theirs if k})
+        self.assertIn(7, [int(o) for o in re.findall(r"^export #(\d+)", petool_of("helper.dll"), re.M)])
+
+    def test_unwind_semantics_selftest(self):
+        """uw_unwind on a function written down from the specification's tables: from its body after a dynamic allocation (the frame register gives the
+        frame), from two points of its prologue (the operations not yet done are left out), through a chained entry; damaged unwind info refused"""
+        self.assertEqual(petool("--unwind-selftest").strip(), "unwind ok")
+
+    def test_damaged_tls_directory(self):
+        """A TLS directory whose AddressOfIndex is 0 is refused with its own reason"""
+        b = bytearray((PROGS / "tls.exe").read_bytes())
+        h = headers(b)
+        rva = struct.unpack_from("<I", b, h["dirs"] + 8 * 9)[0]
+        for i in range(h["nsec"]):
+            s = h["sect"] + 40 * i
+            vs, va, rs, rp = struct.unpack_from("<IIII", b, s + 8)
+            if va <= rva < va + max(vs, rs):
+                struct.pack_into("<Q", b, rp + rva - va + 16, 0)
+        p = OUT / "edge.exe"
+        p.write_bytes(bytes(b))
+        last = petool(p).splitlines()[-1]
+        self.assertTrue(last.startswith("refused: ") and "TLS index" in last, last)
 
 
 # ---------------------------------------------------------------------- hand-made damage, from the specification's layout

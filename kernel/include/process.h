@@ -47,6 +47,8 @@ typedef struct Vma {
     struct Vma *next;
     VmaFile *file;                  /* NULL: anonymous memory; else the file this mapping shows and the offset in it of `start` */
     u64 file_off;
+    struct File *mfile;             /* the page cache (docs/PAGECACHE.md): a not-present page below file_vend is the file's page at file_off + (va - start), shared read-only and copy-on-write; NULL: filled when it was made, or anonymous */
+    u64 file_vend;                  /* (a virtual address) where the pages from the file end; above it the mapping is demand-zero memory (an ELF segment's .bss) */
 } Vma;
 
 typedef struct AddrSpace {
@@ -55,6 +57,7 @@ typedef struct AddrSpace {
     u64 brk_start, brk;
     u64 mmap_next;
     Mutex lock;                     /* guards vmas and the page tables below pml4 against the process's other threads */
+    struct VNode *exe_deny;         /* the program this address space runs (a reference): its file cannot be opened for writing meanwhile (ETXTBSY, vfs_deny_write_access) */
 } AddrSpace;
 
 typedef enum { PROC_RUNNING, PROC_ZOMBIE } ProcState;
@@ -193,6 +196,7 @@ Vma     *vma_find(AddrSpace *as, u64 addr);
 int      uvm_map(AddrSpace *as, u64 addr, u64 len, u32 prot, u32 flags);   /* demand-zero region */
 void     uvm_set_file(AddrSpace *as, u64 addr, u64 len, const char *path, bool canonical, u64 dev, u64 ino, u64 off);   /* the mapping just made at addr shows this file, `off` into it (maps); a path that is not canonical yet is made so */
 void     uvm_copy_file(Vma *to, const Vma *from);                          /* `to` shows the same file as `from`, at the matching offset when it starts later */
+void     uvm_attach_file(AddrSpace *as, u64 addr, struct File *f, u64 off, u64 vend);   /* the mapping at addr is filled from f (offset off at addr) through the page cache up to vend; takes a File reference */
 int      uvm_populate(AddrSpace *as, u64 addr, u64 len);                   /* allocate and map pages now */
 int      uvm_unmap(AddrSpace *as, u64 addr, u64 len);
 int      uvm_protect(AddrSpace *as, u64 addr, u64 len, u32 prot);
@@ -270,7 +274,7 @@ void signal_process_exit(Process *p);
 void signal_exec_reset(Process *p);                                     /* execve: handlers back to default, nothing pending, POSIX timers gone */
 void signal_child_info(SigInfo *info, const Process *child, int code, int status);   /* the SIGCHLD siginfo for a child event (code CLD_*, status as in siginfo) */
 void process_cpu_ticks(const Process *p, u64 *user, u64 *total);        /* CPU time of all the threads, living and dead, in timer ticks */
-void ktimers_cpu_tick(Process *p, bool user);                           /* the scheduler tick ran this process: setitimer(ITIMER_VIRTUAL, ITIMER_PROF) */
+void ktimers_cpu_tick(Process *p, bool user, u32 n);                           /* the scheduler tick ran this process: setitimer(ITIMER_VIRTUAL, ITIMER_PROF) */
 void ktimers_tick(u64 now);                                             /* POSIX timers that are due (called from the timer interrupt while any is armed) */
 void ktimers_process_exit(Process *p);                                  /* exit and execve: the POSIX timers are dropped */
 void ktimer_signal_taken(Process *p, SigInfo *info);                    /* a timer's signal is being delivered: its siginfo gets the overrun count */
@@ -286,6 +290,12 @@ int  rlimit_nofile(const Process *p);                                   /* descr
 bool rlimit_nproc_exceeded(const Process *p);                           /* fork would take the real user above RLIMIT_NPROC (root is exempt) */
 int  rlimit_vm_check(const AddrSpace *as, u64 len, u32 prot, u32 vflags);                   /* -ENOMEM when mapping len more bytes of the caller's own space breaks RLIMIT_AS or RLIMIT_DATA */
 bool rlimit_stack_ok(const AddrSpace *as, u64 addr);                    /* the stack may grow down to this address (RLIMIT_STACK of the caller) */
+/* the memory pipes and AF_UNIX sockets hold, per real user (kernel/sys/rlimit.c, third round) */
+u64  usermem_limit(void);                                               /* bytes one user other than root may hold */
+u32  usermem_owner(void);                                               /* whom memory made now is charged to: the running process's real uid, 0 for root (exempt) */
+bool usermem_charge(u32 uid, u64 bytes);                                /* false when the user would go above the limit (nothing is charged then) */
+void usermem_uncharge(u32 uid, u64 bytes);
+u64  usermem_held(u32 uid);
 
 /* syscall plumbing */
 typedef long (*SyscallFn)(TrapFrame *tf);

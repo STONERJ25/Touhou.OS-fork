@@ -42,7 +42,8 @@ def host_says(*argv):
         wsl = shutil.which("wsl.exe")
         if not wsl:
             return ""
-        cmd = [wsl, "-e", *cmd]
+        import wslcap                                       # (the cap of tools/wslcap.py: a short command, no lock)
+        cmd = wslcap.wsl_argv(cmd)
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     except (OSError, subprocess.SubprocessError):

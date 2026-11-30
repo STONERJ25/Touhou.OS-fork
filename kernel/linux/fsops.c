@@ -9,6 +9,7 @@
 #include "calls.h"
 #include "numbers.h"
 #include "netabi.h"
+#include "ext4.h"
 
 static inline Process *me(void) { return current->proc; }
 
@@ -307,8 +308,88 @@ long lnx_open_via_proc(const char *abs, int flags) {
 
 /* ------------------------------------------------------------------ things that need no work, and things that are not supported */
 
-/* The extended-attribute calls (getxattr ... flistxattr): this system has no attributes to give, which is what "not supported" says. ls, cp and mv ask and carry on. */
+/* The extended-attribute calls that would change something (setxattr, removexattr and their l and f forms): no file system here keeps attributes it could change, which is
+ * what "not supported" says. ls, cp and mv ask and carry on. */
 long lnx_noxattr(TrapFrame *tf) { (void)tf; return -ENOTSUP; }
+
+/* ------------------------------------------------------------------ reading extended attributes (getxattr(2), listxattr(2), xattr(7)) */
+
+/* The attributes of files on ext2/3/4 volumes are the volume's own (kernel/fs/ext4.c, docs/EXT4.md "Extended attributes"). Every other file system answers what its Linux
+ * counterpart answers when it holds no attributes, as the oracle (WSL's Linux 6, 2026-11-30, tmpfs, procfs, sysfs, a pipe, ext4) showed: first the namespaces' own rules of
+ * xattr(7) (user.* belongs to regular files and directories, else ENODATA, and needs read permission; trusted.* is root's, else ENODATA), then an unknown namespace is
+ * EOPNOTSUPP; tmpfs, devtmpfs and ntfs3 keep attributes, so a name there is "no data" (ENODATA; a prefix alone EINVAL; ACLs ENODATA on tmpfs and devfs); vfat, procfs,
+ * pipes and sockets keep none: EOPNOTSUPP. A listing is empty on all of them. */
+#define LNX_XATTR_NAME_MAX 255
+#define LNX_XATTR_SIZE_MAX 65536
+
+static long xattr_elsewhere(VNode *v, const char *name) {
+    bool user = !strncmp(name, "user.", 5), trusted = !strncmp(name, "trusted.", 8), security = !strncmp(name, "security.", 9), system = !strncmp(name, "system.", 7);
+    if (user && !S_ISREG(v->mode) && !S_ISDIR(v->mode)) return -ENODATA;
+    if (user && vfs_access(v, &me()->cred, R_OK)) return -EACCES;
+    if (trusted && me()->cred.uid != 0) return -ENODATA;
+    const char *t = v->mount && v->mount->type ? v->mount->type->name : "";
+    bool tmp = !strcmp(t, "tmpfs") || !strcmp(t, "devfs"), keeps = tmp || !strcmp(t, "ntfs");
+    if ((!user && !trusted && !security && !system) || !keeps) return -EOPNOTSUPP;
+    if (system) return tmp && (!strcmp(name, "system.posix_acl_access") || !strcmp(name, "system.posix_acl_default")) ? -ENODATA : -EOPNOTSUPP;
+    if ((user && !name[5]) || (trusted && !name[8]) || (security && !name[9])) return -EINVAL;
+    return -ENODATA;
+}
+
+typedef struct { const char *name; u64 uval; size_t size; } XattrArg;
+
+static long do_getxattr(VNode *v, void *arg) {
+    XattrArg *a = arg;
+    void *kbuf = a->size ? kmalloc(a->size) : NULL;
+    if (a->size && !kbuf) return -ENOMEM;
+    long rc = ext4_vn_getxattr(v, &me()->cred, a->name, kbuf, a->size);
+    if (rc == -ENOSYS) rc = xattr_elsewhere(v, a->name);
+    if (rc > 0 && a->size && copy_to_user((void *)a->uval, kbuf, (size_t)rc)) rc = -EFAULT;
+    kfree(kbuf);
+    return rc;
+}
+
+static long do_listxattr(VNode *v, void *arg) {
+    XattrArg *a = arg;
+    char *kbuf = a->size ? kmalloc(a->size) : NULL;
+    if (a->size && !kbuf) return -ENOMEM;
+    long rc = ext4_vn_listxattr(v, &me()->cred, kbuf, a->size);
+    if (rc == -ENOSYS) rc = 0;
+    if (rc > 0 && a->size && copy_to_user((void *)a->uval, kbuf, (size_t)rc)) rc = -EFAULT;
+    kfree(kbuf);
+    return rc;
+}
+
+/* The name argument: at most 255 bytes, not empty (ERANGE otherwise, as Linux says). */
+static long xattr_name(u64 uname, char *name) {
+    long n = strncpy_from_user(name, (const char *)uname, LNX_XATTR_NAME_MAX + 1);
+    if (n == -ENAMETOOLONG) return -ERANGE;
+    if (n < 0) return n;
+    if (n == 0 || n > LNX_XATTR_NAME_MAX) return -ERANGE;
+    name[n] = 0;
+    return 0;
+}
+
+static long getxattr_at(int fd, u64 upath, bool nofollow, u64 uname, u64 uval, u64 size) {
+    char *name = kmalloc(LNX_XATTR_NAME_MAX + 2);
+    if (!name) return -ENOMEM;
+    long rc = xattr_name(uname, name);
+    XattrArg a = { name, uval, size > LNX_XATTR_SIZE_MAX ? LNX_XATTR_SIZE_MAX : (size_t)size };
+    if (!rc) rc = fd >= 0 ? with_fd_vnode(fd, do_getxattr, &a) : with_path_vnode(AT_FDCWD, upath, nofollow, do_getxattr, &a);
+    kfree(name);
+    return rc;
+}
+
+static long listxattr_at(int fd, u64 upath, bool nofollow, u64 ulist, u64 size) {
+    XattrArg a = { NULL, ulist, size > LNX_XATTR_SIZE_MAX ? LNX_XATTR_SIZE_MAX : (size_t)size };
+    return fd >= 0 ? with_fd_vnode(fd, do_listxattr, &a) : with_path_vnode(AT_FDCWD, upath, nofollow, do_listxattr, &a);
+}
+
+long lnx_getxattr(TrapFrame *tf) { return getxattr_at(-1, A0(tf), false, A1(tf), A2(tf), A3(tf)); }
+long lnx_lgetxattr(TrapFrame *tf) { return getxattr_at(-1, A0(tf), true, A1(tf), A2(tf), A3(tf)); }
+long lnx_fgetxattr(TrapFrame *tf) { return (int)A0(tf) < 0 ? -EBADF : getxattr_at((int)A0(tf), 0, false, A1(tf), A2(tf), A3(tf)); }
+long lnx_listxattr(TrapFrame *tf) { return listxattr_at(-1, A0(tf), false, A1(tf), A2(tf)); }
+long lnx_llistxattr(TrapFrame *tf) { return listxattr_at(-1, A0(tf), true, A1(tf), A2(tf)); }
+long lnx_flistxattr(TrapFrame *tf) { return (int)A0(tf) < 0 ? -EBADF : listxattr_at((int)A0(tf), 0, false, A1(tf), A2(tf)); }
 
 /* posix_fadvise and msync are hints: the page cache and the write-back do not exist, so there is nothing to advise or flush. */
 long lnx_hint(TrapFrame *tf) { (void)tf; return 0; }
@@ -356,8 +437,10 @@ long lnx_fcntl(TrapFrame *tf) {
     case LNX_F_ADD_SEALS: case LNX_F_GET_SEALS:
         return fd_get(me(), fd) ? 0 : -EBADF;
     case LNX_F_GETPIPE_SZ: case LNX_F_SETPIPE_SZ: {                 /* a pipe holds 16 KiB and its size cannot change; anything else is not a pipe */
-        File *f = fd_get(me(), fd);
-        return f && f->vn && S_ISFIFO(f->vn->mode) ? 16384 : -EBADF;
+        File *f = fd_get_ref(me(), fd);                             /* a reference while the File is looked at: another thread may close fd */
+        long rc = f && f->vn && S_ISFIFO(f->vn->mode) ? 16384 : -EBADF;
+        file_put(f);
+        return rc;
     }
     default: {
         SyscallFn f = syscall_native(SYS_fcntl);

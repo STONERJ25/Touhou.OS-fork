@@ -1,0 +1,113 @@
+-- IPv4
+no options: 5 bytes, controllen 0, MSG_CTRUNC 0
+setsockopt IP_PKTINFO 0, reads back 1
+IP_PKTINFO: 5 bytes, controllen 32, MSG_CTRUNC 0
+  level 0 type 8 len 28: ifindex lo spec_dst 127.0.0.1 addr 127.0.0.1
+setsockopt IP_RECVTTL 0, IP_RECVTOS 0
+all three, the sender's defaults: 5 bytes, controllen 80, MSG_CTRUNC 0
+  level 0 type 8 len 28: ifindex lo spec_dst 127.0.0.1 addr 127.0.0.1
+  level 0 type 2 len 20: ttl 64
+  level 0 type 1 len 17: tos 0x00
+the sender's socket has IP_TTL 7 and IP_TOS 0x10: 5 bytes, controllen 80, MSG_CTRUNC 0
+  level 0 type 8 len 28: ifindex lo spec_dst 127.0.0.1 addr 127.0.0.1
+  level 0 type 2 len 20: ttl 7
+  level 0 type 1 len 17: tos 0x10
+sendmsg with IP_TTL 9: 5
+one datagram with IP_TTL 9: 5 bytes, controllen 80, MSG_CTRUNC 0
+  level 0 type 8 len 28: ifindex lo spec_dst 127.0.0.1 addr 127.0.0.1
+  level 0 type 2 len 20: ttl 9
+  level 0 type 1 len 17: tos 0x10
+sendmsg with IP_TOS 0x20 as an int: 5
+one datagram with IP_TOS 0x20: 5 bytes, controllen 80, MSG_CTRUNC 0
+  level 0 type 8 len 28: ifindex lo spec_dst 127.0.0.1 addr 127.0.0.1
+  level 0 type 2 len 20: ttl 7
+  level 0 type 1 len 17: tos 0x20
+sendmsg with IP_TOS 0x28 as a byte: 5
+one datagram with IP_TOS 0x28: 5 bytes, controllen 80, MSG_CTRUNC 0
+  level 0 type 8 len 28: ifindex lo spec_dst 127.0.0.1 addr 127.0.0.1
+  level 0 type 2 len 20: ttl 7
+  level 0 type 1 len 17: tos 0x28
+sendmsg with IP_TTL 0: -22, with IP_TTL 256: -22, with IP_TTL of 1 byte: -22
+sendmsg with IP_RECVERR as a control message: -22, an unknown SOL_SOCKET type: -22
+SCM_RIGHTS on a UDP socket is ignored: 5
+what it sent: 5 bytes, controllen 80, MSG_CTRUNC 0
+  level 0 type 8 len 28: ifindex lo spec_dst 127.0.0.1 addr 127.0.0.1
+  level 0 type 2 len 20: ttl 7
+  level 0 type 1 len 17: tos 0x10
+an IPv6 control message on an IPv4 socket is ignored: 5
+what it sent: 5 bytes, controllen 80, MSG_CTRUNC 0
+  level 0 type 8 len 28: ifindex lo spec_dst 127.0.0.1 addr 127.0.0.1
+  level 0 type 2 len 20: ttl 7
+  level 0 type 1 len 17: tos 0x10
+this host has an address that is not the loopback: 1
+sendmsg with IP_PKTINFO naming it as the source: 5
+the receiver gets 5 bytes from the address named: 1
+IP_PKTINFO naming an address of another host: -101
+IP_PKTINFO of the wrong length: -22
+room for IP_PKTINFO only: 5 bytes, controllen 32, MSG_CTRUNC 1
+  level 0 type 8 len 28: ifindex lo spec_dst 127.0.0.1 addr 127.0.0.1
+room for a header and 4 bytes: 5 bytes, controllen 20, MSG_CTRUNC 1
+  level 0 type 8 len 20: 4 bytes of data
+room for less than a header: 5 bytes, controllen 0, MSG_CTRUNC 1
+no control buffer: 5 bytes, controllen 0, MSG_CTRUNC 1
+only IP_RECVTTL left on: 5 bytes, controllen 24, MSG_CTRUNC 0
+  level 0 type 2 len 20: ttl 7
+-- IPv6
+no options: 5 bytes, controllen 0, MSG_CTRUNC 0
+setsockopt IPV6_RECVPKTINFO 0
+IPV6_RECVPKTINFO: 5 bytes, controllen 40, MSG_CTRUNC 0
+  level 41 type 50 len 36: addr ::1 ifindex lo
+setsockopt IPV6_RECVHOPLIMIT 0, IPV6_RECVTCLASS 0
+all three, the sender's defaults: 5 bytes, controllen 88, MSG_CTRUNC 0
+  level 41 type 50 len 36: addr ::1 ifindex lo
+  level 41 type 52 len 20: hoplimit 64
+  level 41 type 67 len 20: tclass 0
+the sender's socket has IPV6_UNICAST_HOPS 5 and IPV6_TCLASS 0x28: 5 bytes, controllen 88, MSG_CTRUNC 0
+  level 41 type 50 len 36: addr ::1 ifindex lo
+  level 41 type 52 len 20: hoplimit 5
+  level 41 type 67 len 20: tclass 40
+sendmsg with IPV6_HOPLIMIT 3: 5
+one datagram with IPV6_HOPLIMIT 3: 5 bytes, controllen 88, MSG_CTRUNC 0
+  level 41 type 50 len 36: addr ::1 ifindex lo
+  level 41 type 52 len 20: hoplimit 3
+  level 41 type 67 len 20: tclass 40
+sendmsg with IPV6_HOPLIMIT -1: 5
+one datagram with IPV6_HOPLIMIT -1 (the socket's): 5 bytes, controllen 88, MSG_CTRUNC 0
+  level 41 type 50 len 36: addr ::1 ifindex lo
+  level 41 type 52 len 20: hoplimit 5
+  level 41 type 67 len 20: tclass 40
+sendmsg with IPV6_TCLASS 0x48: 5
+one datagram with IPV6_TCLASS 0x48: 5 bytes, controllen 88, MSG_CTRUNC 0
+  level 41 type 50 len 36: addr ::1 ifindex lo
+  level 41 type 52 len 20: hoplimit 5
+  level 41 type 67 len 20: tclass 72
+IPV6_HOPLIMIT 256: -22, IPV6_TCLASS 256: -22, IPV6_HOPLIMIT of 1 byte: -22
+sendmsg with IPV6_PKTINFO naming ::1: 5
+what it sent: 5 bytes, controllen 88, MSG_CTRUNC 0
+  level 41 type 50 len 36: addr ::1 ifindex lo
+  level 41 type 52 len 20: hoplimit 5
+  level 41 type 67 len 20: tclass 40
+IPV6_PKTINFO naming an address of another host: -22
+IPV6_PKTINFO that is too short: -22
+an unknown IPv6 control message: -22
+an IPv4 control message on an IPv6 socket is ignored: 5
+what it sent: 5 bytes, controllen 88, MSG_CTRUNC 0
+  level 41 type 50 len 36: addr ::1 ifindex lo
+  level 41 type 52 len 20: hoplimit 5
+  level 41 type 67 len 20: tclass 40
+room for IPV6_PKTINFO and 4 bytes more: 5 bytes, controllen 40, MSG_CTRUNC 1
+  level 41 type 50 len 36: addr ::1 ifindex lo
+-- UNIX
+sendmsg with SCM_CREDENTIALS naming this process: 5
+the receiver: 5 bytes, controllen 32, MSG_CTRUNC 0
+  level 1 type 2 len 28: credentials of this process 1
+SCM_CREDENTIALS of the wrong length: -22
+credentials with room for a header and 8 bytes: 5 bytes, controllen 24, MSG_CTRUNC 1
+  level 1 type 2 len 24: 8 bytes of data
+credentials and no control buffer: 5 bytes, controllen 0, MSG_CTRUNC 1
+an IP control message on a UNIX socket is ignored: 5
+what it sent: 5 bytes, controllen 32, MSG_CTRUNC 0
+  level 1 type 2 len 28: credentials of this process 1
+an unknown SOL_SOCKET type on a UNIX socket: -22
+done
+exit status: 0

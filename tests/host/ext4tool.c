@@ -128,6 +128,14 @@ static int file_crc(Ext4File *f, u64 cap, u32 chunk, u32 *crc, u64 *total) {
     return rc;
 }
 
+static u32 g_xsum;
+static int fuzz_xattr(void *ctx, const Ext4Xattr *a) {            /* touches every byte of an attribute (the sanitizers see an overrun) */
+    (void)ctx;
+    for (u32 k = 0; k < a->nlen; k++) g_xsum += a->name[k];
+    if (a->val) for (u32 k = 0; k < a->vlen; k++) g_xsum += a->val[k];
+    return 0;
+}
+
 static int cmd_walk(Ctx *c, const char *start, u64 cap, bool quiet, u64 *count) {
     struct Frame { Ext4File *dir; u64 cookie; size_t plen; } stack[48];
     int depth = 0;
@@ -188,6 +196,14 @@ static int cmd_walk(Ctx *c, const char *start, u64 cap, bool quiet, u64 *count) 
             char tgt[4200];
             ext4_readlink(f, tgt, sizeof tgt - 1);
         }
+        if (quiet) {                                            /* the fuzz reads every attribute too, and the ACLs as getxattr hands them out */
+            ext4_xattrs(f, fuzz_xattr, NULL);
+            static u8 val[E4_XATTR_MAX], x[E4_XATTR_MAX];
+            for (u32 idx = 2; idx <= 3; idx++) {
+                int n = ext4_xattr_get(f, idx, "", val, sizeof val);
+                if (n >= 0) ext4_acl_to_xattr(val, (u32)n, x, sizeof x);
+            }
+        }
         bool fresh = (f->mode & E4_S_IFMT) == E4_S_IFDIR && f->ino <= c->v->inodes && !(seen[f->ino / 8] & (1u << (f->ino % 8)));
         if (fresh && depth < 40) {
             seen[f->ino / 8] |= (u8)(1u << (f->ino % 8));
@@ -204,6 +220,17 @@ static int cmd_walk(Ctx *c, const char *start, u64 cap, bool quiet, u64 *count) 
     free(seen);
     if (count) *count = entries;
     return worst;
+}
+
+static int print_xattr(void *ctx, const Ext4Xattr *a) {
+    (void)ctx;
+    printf("%u\t", a->index);
+    for (u32 k = 0; k < a->nlen; k++) putchar(a->name[k]);
+    printf("\t");
+    if (a->vino) printf("inode=%u size=%u", a->vino, a->vlen);
+    else for (u32 k = 0; k < a->vlen; k++) printf("%02x", a->val[k]);
+    printf("\n");
+    return 0;
 }
 
 static int load_all(const char *path, u8 **mem, u64 *size) {
@@ -282,7 +309,7 @@ static int cmd_fuzz(const char *imgpath, u64 offset, u64 seed, u64 count, u32 nm
         c.chunk = 65536;
         char why[200];
         ext4_meta_hook = meta_note;
-        if (ext4_vol_open(&c.v, &c.dev, why, sizeof why)) { fprintf(stderr, "the image to fuzz does not open: %s\n", why); return 2; }
+        if (ext4_vol_open(&c.v, &c.dev, 0, why, sizeof why)) { fprintf(stderr, "the image to fuzz does not open: %s\n", why); return 2; }
         bsize = c.v->bsize;
         u64 n;
         cmd_walk(&c, "/", 1 << 20, true, &n);
@@ -348,7 +375,7 @@ static int cmd_fuzz(const char *imgpath, u64 offset, u64 seed, u64 count, u32 nm
         c.dev.sector = 512;
         c.chunk = (it & 1) ? 4096 : 65536;                          /* both the windowed and the direct read path */
         char why[200];
-        int rc = ext4_vol_open(&c.v, &c.dev, why, sizeof why);
+        int rc = ext4_vol_open(&c.v, &c.dev, 0, why, sizeof why);
         if (rc == 0) {
             mounted++;
             u64 n = 0;
@@ -390,11 +417,12 @@ int main(int argc, char **argv) {
     if (argc < 3) { fprintf(stderr, "usage: see the header of tests/host/ext4tool.c\n"); return 2; }
     const char *image = argv[1];
     u64 offset = 0;
-    u32 chunk = 65536;
+    u32 chunk = 65536, oflags = 0;
     int i = 2;
     for (; i < argc && argv[i][0] == '-' && argv[i][1] == '-'; i++) {
         if (!strcmp(argv[i], "--offset") && i + 1 < argc) offset = strtoull(argv[++i], NULL, 0);
         else if (!strcmp(argv[i], "--chunk") && i + 1 < argc) chunk = (u32)strtoul(argv[++i], NULL, 0);
+        else if (!strcmp(argv[i], "--noreplay")) oflags |= E4_OPEN_NOREPLAY;
         else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
     }
     if (i >= argc) return 2;
@@ -402,6 +430,27 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "fuzz")) {
         if (i + 1 >= argc) return 2;
         return cmd_fuzz(image, offset, strtoull(argv[i], NULL, 0), strtoull(argv[i + 1], NULL, 0), i + 2 < argc ? (u32)strtoul(argv[i + 2], NULL, 0) : 4);
+    }
+    if (!strcmp(cmd, "dxhash")) {                               /* dxhash VERSION SEED-UUID NAME...: the directory hash of each name, as `debugfs dx_hash` prints it (no image is read) */
+        if (i + 1 >= argc) return 2;
+        u32 version = (u32)strtoul(argv[i], NULL, 0), seed[4] = { 0, 0, 0, 0 };
+        const char *u = argv[i + 1];
+        u8 b[16];
+        int nb = 0;
+        for (const char *p = u; *p && nb < 16; p++) {
+            if (*p == '-') continue;
+            unsigned x;
+            if (sscanf(p, "%2x", &x) != 1) break;
+            b[nb++] = (u8)x;
+            p++;
+        }
+        if (nb == 16) for (int k = 0; k < 4; k++) seed[k] = e4_le32(b + 4 * k);       /* the superblock keeps the 16 bytes of the uuid as four little-endian words */
+        for (int k = i + 2; k < argc; k++) {
+            u32 minor;
+            u32 h = ext4_dx_hash(seed, version, (const u8 *)argv[k], (u32)strlen(argv[k]), &minor);
+            printf("%08x %08x %s\n", h, minor, argv[k]);
+        }
+        return 0;
     }
     Ctx c;
     memset(&c, 0, sizeof c);
@@ -416,14 +465,45 @@ int main(int argc, char **argv) {
     c.dev.sector = 512;
     c.chunk = chunk;
     char why[256];
-    int rc = ext4_vol_open(&c.v, &c.dev, why, sizeof why);
+    int rc = ext4_vol_open(&c.v, &c.dev, oflags, why, sizeof why);
     if (rc) {
         printf("open failed: %d %s\n", rc, why);
         return 1;
     }
     Ext4Vol *v = c.v;
     int ret = 0;
-    if (!strcmp(cmd, "info")) {
+    if (!strcmp(cmd, "journal")) {                                     /* what the replay of the journal did at the open */
+        printf("needs_recovery=%d replayed=%d transactions=%u blocks=%u revoked=%u badsum=%u why=%s\n", (v->incompat & E4_INCOMPAT_RECOVER) ? 1 : 0, v->jr_done ? 1 : 0,
+               v->jr_trans, v->jr_blocks, v->jr_revoked, v->jr_badsum, v->jr_why);
+        for (u32 k = 0; k < v->nov && k < 4096; k++)
+            printf("ov %llu %llu%s\n", (unsigned long long)v->ov[k].blk, (unsigned long long)(v->ov[k].jblk & ~E4_OV_ESCAPED), (v->ov[k].jblk & E4_OV_ESCAPED) ? " escaped" : "");
+    } else if (!strcmp(cmd, "xattrs")) {                               /* xattrs PATH: every stored attribute: index, name, value (hex), or the value's inode */
+        Ext4File *f;
+        rc = open_path(&c, i < argc ? argv[i] : "/", &f);
+        if (rc) { printf("error %d\n", rc); ret = 1; }
+        else {
+            rc = ext4_xattrs(f, print_xattr, NULL);
+            if (rc < 0) { printf("error %d\n", rc); ret = 1; }
+            ext4_file_close(f);
+        }
+    } else if (!strcmp(cmd, "getxattr") || !strcmp(cmd, "acl")) {     /* getxattr PATH INDEX NAME: one value (hex); acl PATH INDEX: an ACL as the attribute format gives it (hex) */
+        Ext4File *f;
+        rc = open_path(&c, i < argc ? argv[i] : "/", &f);
+        if (rc || i + 1 >= argc) { printf("error %d\n", rc); ret = 1; }
+        else {
+            u8 *val = malloc(E4_XATTR_MAX), *x = malloc(E4_XATTR_MAX);
+            int n = ext4_xattr_get(f, (u32)strtoul(argv[i + 1], NULL, 0), !strcmp(cmd, "acl") ? "" : (i + 2 < argc ? argv[i + 2] : ""), val, E4_XATTR_MAX);
+            if (n >= 0 && !strcmp(cmd, "acl")) {
+                n = ext4_acl_to_xattr(val, (u32)n, x, E4_XATTR_MAX);
+                memcpy(val, x, n > 0 ? (size_t)n : 0);
+            }
+            if (n < 0) { printf("error %d\n", n); ret = 1; }
+            else { for (int k = 0; k < n; k++) printf("%02x", val[k]); printf("\n"); }
+            free(val);
+            free(x);
+            ext4_file_close(f);
+        }
+    } else if (!strcmp(cmd, "info")) {
         char fl[512];
         ext4_feature_text(v, fl, sizeof fl);
         printf("flavour=%s\nlabel=%s\nrev=%u\nblock_size=%u\nblocks=%llu\nreserved_blocks=%llu\nfree_blocks_sb=%llu\ninodes=%u\nfree_inodes_sb=%u\nfirst_ino=%u\ninode_size=%u\n"
@@ -514,17 +594,40 @@ int main(int argc, char **argv) {
                 memcpy(names[k - 1], names[j], sizeof tmp);
                 memcpy(names[j], tmp, sizeof tmp);
             }
+            /* the first lookup on a directory opened afresh (cold: nothing of it in the cache), then every name */
+            ext4_file_close(d);
+            for (u32 s = 0; s < v->nslots; s++) v->slots[s].blk = ~0ull;
+            rc = open_path(&c, i < argc ? argv[i] : "/", &d);
+            if (rc) { printf("error %d\n", rc); return 1; }
             struct timespec t0, t1;
-            clock_gettime(CLOCK_MONOTONIC, &t0);
             u64 r0 = v->n_reads, found = 0;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            u32 ino0;
+            int first_rc = n ? ext4_dir_lookup(d, names[0], &ino0) : -ENOENT;
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            long first_us = (long)((t1.tv_sec - t0.tv_sec) * 1000000 + (t1.tv_nsec - t0.tv_nsec) / 1000);
+            u64 first_reads = v->n_reads - r0;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            r0 = v->n_reads;
             for (size_t k = 0; k < n; k++) {
                 u32 ino;
                 if (ext4_dir_lookup(d, names[k], &ino) == 0) found++;
             }
             clock_gettime(CLOCK_MONOTONIC, &t1);
-            printf("names=%zu found=%lu ms=%ld device_reads=%lu\n", n, (unsigned long)found, (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000),
-                   (unsigned long)(v->n_reads - r0));
+            printf("names=%zu found=%lu ms=%ld device_reads=%lu first_rc=%d first_us=%ld first_reads=%lu dx=%lu dx_fallback=%lu\n", n, (unsigned long)found,
+                   (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000), (unsigned long)(v->n_reads - r0), first_rc, first_us, (unsigned long)first_reads,
+                   (unsigned long)v->n_dx, (unsigned long)v->n_dx_fallback);
             free(names);
+            ext4_file_close(d);
+        }
+    } else if (!strcmp(cmd, "dxinfo")) {                             /* dxinfo DIR: the hash tree's root (version, levels) */
+        Ext4File *d;
+        rc = open_path(&c, i < argc ? argv[i] : "/", &d);
+        if (rc) { printf("error %d\n", rc); ret = 1; }
+        else {
+            u32 version = 0, levels = 0;
+            rc = ext4_dx_info(d, &version, &levels);
+            printf("dx=%d version=%u levels=%u unsigned=%d\n", rc, version, levels, (v->sb_flags & E4_SBF_UNSIGNED_HASH) ? 1 : 0);
             ext4_file_close(d);
         }
     } else if (!strcmp(cmd, "reads")) {

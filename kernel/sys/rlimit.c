@@ -7,7 +7,7 @@
  *
  * What is enforced, and where (the rest is stored and reported, so that programs that set them are not refused):
  *   RLIMIT_NOFILE  fd_install and fd_place (kernel/sys/process.c): soft 1024, hard 4096 (FD_HARD_MAX, the longest table: not even root goes above it); EMFILE / EBADF
- *   RLIMIT_NPROC   fork and the thread creation calls: the processes of one real user, root exempt; EAGAIN
+ *   RLIMIT_NPROC   fork and the thread creation calls: the tasks (processes and their threads, as Linux counts) of one real user, root exempt; EAGAIN
  *   RLIMIT_AS      uvm_map (every mmap, brk and the other ways to get address space): the sum of the process's mappings, the stack counted at its initial size; ENOMEM
  *   RLIMIT_DATA    uvm_map: writable private mappings (the heap, anonymous maps, the program's data and bss); ENOMEM
  *   RLIMIT_STACK   the page fault handler: a stack page deeper than the limit is not mapped, so the program gets SIGSEGV as on any system
@@ -17,6 +17,8 @@
 #include "process.h"
 #include "kernel.h"
 #include "initcall.h"
+#include "cpu.h"
+#include "cmdline.h"
 
 #define NPROC_DEFAULT  (MAX_PROCS / 2)          /* one user cannot fill the process table: root and the others keep the other half */
 
@@ -43,11 +45,16 @@ int rlimit_nofile(const Process *p) {
 
 typedef struct { u32 uid; u64 n; } UserCount;
 
+/* RLIMIT_NPROC counts tasks, as Linux does (setrlimit(2) says that on Linux the limit is really on the threads of the real user id, not only its processes; checked against
+ * Linux 6.18 in a fresh user namespace with the limit at 5: the main thread and four more fill it, the fifth thread and a fork fail with EAGAIN, and once the threads
+ * are gone four children can be forked). A live process counts its threads, a zombie counts one until its parent has collected it, as on every Unix, and a process
+ * that fork is still making counts one. (Third round, 2026-11-29; before it threads were not counted.) */
 static void count_cb(Process *q, void *ctx) {
     UserCount *c = ctx;
-    if (q->ruid == c->uid) c->n++;                  /* zombies count until their parent has collected them, as on every Unix */
+    if (q->ruid == c->uid) c->n += (q->state == PROC_ZOMBIE || q->nthreads < 1) ? 1 : (u64)q->nthreads;
 }
 
+/* fork, and the thread creation calls (SYS_thread_create, Linux clone with CLONE_THREAD): true when one more task would take the real user above the limit. */
 bool rlimit_nproc_exceeded(const Process *p) {
     if (p->cred.uid == 0 || p->ruid == 0) return false;         /* root (and a setuid-root program run by anybody) may always fork: the system must stay in the administrator's hands */
     u64 lim = p->rlim.cur[RLIMIT_NPROC];
@@ -55,6 +62,86 @@ bool rlimit_nproc_exceeded(const Process *p) {
     UserCount c = { p->ruid, 0 };
     process_for_each(count_cb, &c);
     return c.n >= lim;
+}
+
+/* ---- the memory that pipes and AF_UNIX sockets hold, per real user ----
+ *
+ * Third round (docs/HARDENING.md, "Limits"). A pipe (its 16 KiB ring lives in a 32 KiB heap block), a stream connection (two 32 KiB queues) and a datagram waiting in a
+ * receive queue are kernel memory that a program makes by asking, outside its address space: RLIMIT_AS does not see it and the OOM killer's badness does not count it,
+ * and a user with 128 processes of 1024 descriptors each could pin gigabytes. Each is charged to the real user of the process that made it (the maker of the pipe or of
+ * the connection, the sender of the datagram) and given back when it is freed, and a user other than root may hold usermem_limit() bytes in all: 1/16 of the RAM, at
+ * least 4 MiB, at most 64 MiB (Linux's pipe-user-pages-soft is 64 MiB; a 128 MiB guest gets 8 MiB, which is 256 pipes or 127 stream pairs). `usermem=KIB` on the
+ * command line sets another value (tests). Over the limit: pipe() and pipe2() fail with ENFILE (Linux's answer at pipe-user-pages-hard), the first open of a FIFO with
+ * ENOMEM, socketpair and connect of a stream and a datagram's send with ENOBUFS. Root (real or effective user id 0) and the kernel's own threads are exempt, as for
+ * RLIMIT_NPROC. The table holds USERMEM_SLOTS users at a time; the next one is refused (ENOBUFS, ENFILE) until one of them holds nothing. /proc/usermem shows it. */
+#define USERMEM_SLOTS 32
+static struct { u32 uid; u64 bytes; } g_um[USERMEM_SLOTS];
+static u64 g_um_limit;
+
+u64 usermem_limit(void) {
+    if (!g_um_limit) {
+        char v[16];
+        u64 lim = 0;
+        if (cmdline_value("usermem", v, sizeof v))
+            for (const char *s = v; *s >= '0' && *s <= '9' && lim < (1ULL << 40); s++) lim = lim * 10 + (u64)(*s - '0');
+        lim *= 1024;
+        if (!lim) {
+            lim = pmm_total_pages() * PAGE_SIZE / 16;
+            lim = lim < (4ULL << 20) ? (4ULL << 20) : lim > (64ULL << 20) ? (64ULL << 20) : lim;
+        }
+        g_um_limit = lim;
+    }
+    return g_um_limit;
+}
+
+u32 usermem_owner(void) {
+    const Process *p = current ? current->proc : NULL;
+    return !p || p->cred.uid == 0 || p->ruid == 0 ? 0 : p->ruid;     /* 0: exempt */
+}
+
+bool usermem_charge(u32 uid, u64 bytes) {
+    if (!uid || !bytes) return true;
+    u64 lim = usermem_limit();
+    u64 f = irq_save();
+    int i, empty = -1;
+    for (i = 0; i < USERMEM_SLOTS; i++) {
+        if (g_um[i].bytes && g_um[i].uid == uid) break;
+        if (!g_um[i].bytes && empty < 0) empty = i;
+    }
+    bool ok = false;
+    if (i < USERMEM_SLOTS) {
+        if (g_um[i].bytes + bytes <= lim) { g_um[i].bytes += bytes; ok = true; }
+    } else if (empty >= 0 && bytes <= lim) {
+        g_um[empty].uid = uid;
+        g_um[empty].bytes = bytes;
+        ok = true;
+    }
+    irq_restore(f);
+    return ok;
+}
+
+void usermem_uncharge(u32 uid, u64 bytes) {
+    if (!uid || !bytes) return;
+    u64 f = irq_save();
+    for (int i = 0; i < USERMEM_SLOTS; i++)
+        if (g_um[i].bytes && g_um[i].uid == uid) { g_um[i].bytes -= MIN(bytes, g_um[i].bytes); break; }
+    irq_restore(f);
+}
+
+u64 usermem_held(u32 uid) {
+    u64 n = 0, f = irq_save();
+    for (int i = 0; i < USERMEM_SLOTS; i++) if (g_um[i].bytes && g_um[i].uid == uid) n = g_um[i].bytes;
+    irq_restore(f);
+    return n;
+}
+
+static size_t gen_usermem(char *b, size_t cap) {
+    size_t n = (size_t)snprintf(b, cap, "limit %lu\n", (unsigned long)usermem_limit());
+    u64 f = irq_save();
+    for (int i = 0; i < USERMEM_SLOTS && n < cap; i++)
+        if (g_um[i].bytes) n += (size_t)snprintf(b + n, cap - n, "uid %u %lu\n", g_um[i].uid, (unsigned long)g_um[i].bytes);
+    irq_restore(f);
+    return n < cap ? n : cap;
 }
 
 /* Is `as` the address space of the running process? Only then do its limits apply: exec builds the next space of the same process before it is switched in, and its
@@ -152,5 +239,6 @@ static void rlimit_init(void) {
     syscall_register(SYS_getrlimit, sys_getrlimit);
     syscall_register(SYS_setrlimit, sys_setrlimit);
     syscall_register(SYS_prlimit, sys_prlimit);
+    procfs_register("usermem", gen_usermem);
 }
 INITCALL(rlimit_init);

@@ -45,6 +45,7 @@ u64     pmm_free_pages_count(void);
 Page   *pmm_page(paddr_t p);
 paddr_t pmm_ram_top(void);
 void    pmm_reclaim_boot_memory(void);              /* frees BOOT_RECLAIMABLE regions; call after the boot page tables are gone */
+void    pmm_set_reclaim(u64 (*fn)(u64 want));       /* called (interrupts off) when the free pages run low: the page cache gives back what nobody maps */
 
 /* ---- the out-of-memory killer (kernel/mm/oom.c, docs/HARDENING.md) ---- */
 paddr_t oom_alloc_user_page(bool zero, bool can_sleep);     /* pmm_alloc_user, and when the reserve is reached: kill one process, wait for its memory (if can_sleep), try once more; 0 if there is none */
@@ -92,5 +93,12 @@ size_t kmalloc_usable(void *p);
 u64    heap_bytes_in_use(void);
 u64    heap_slab_pages(void);                       /* pages the small-object slabs hold (they are never given back) */
 void   heap_init_debug(void);                       /* "heapdebug" on the command line: poison freed memory; call before the first allocation */
+bool   heap_object_freed(const void *p);            /* p is a heap object that is free right now (the fdrace knob's check: freed under its user?) */
+
+/* ---- allocation failures on purpose (kernel/mm/failalloc.c, "failalloc=" on the command line, docs/HARDENING.md) ---- */
+extern u8 g_failalloc_on;
+bool   failalloc_hit_slow(void *caller);
+static inline bool failalloc_hit(void *caller) { return __builtin_expect(g_failalloc_on, 0) && failalloc_hit_slow(caller); }      /* this allocation is to fail */
+void   failalloc_stats(u64 *seen, u64 *failed);     /* allocations that qualified so far, and how many of them failed */
 
 #endif

@@ -39,6 +39,15 @@ typedef struct Wire {
     NetDev *dev;                        /* the card a received packet came in on */
 } Wire;
 
+/* What arrived with a datagram besides its bytes and its sender: the facts recvmsg's control messages report (IP_PKTINFO, IP_TTL, IP_TOS, IPV6_PKTINFO,
+ * IPV6_HOPLIMIT, IPV6_TCLASS; kernel/linux/net.c). */
+typedef struct RecvMeta {
+    u32  dst4;                          /* the destination address of the packet (IPv4, host order) */
+    In6  dst6;                          /* or of the IPv6 packet */
+    u8   ttl, tos;                      /* its TTL or hop limit, its TOS byte or traffic class */
+    u32  ifindex;                       /* the card it came in on, numbered as Linux does (index + 1: lo is 1) */
+} RecvMeta;
+
 typedef struct Dgram {                  /* a queued UDP datagram (or whole ICMP packet / ICMPv6 message) */
     struct Dgram *next;
     u32  saddr;
@@ -47,8 +56,18 @@ typedef struct Dgram {                  /* a queued UDP datagram (or whole ICMP 
     bool v6;                            /* the sender is saddr6 (with scope), not saddr */
     u32  scope;
     In6  saddr6;
+    RecvMeta meta;                      /* zero for an ICMP packet */
     u8   data[];
 } Dgram;
+
+/* What the control messages of one sendmsg ask of the datagram it sends (kernel/linux/net.c): a source address (IP_PKTINFO's ipi_spec_dst, IPV6_PKTINFO's
+ * ipi6_addr), a TTL or hop limit (IP_TTL, IPV6_HOPLIMIT) and a TOS byte or traffic class (IP_TOS, IPV6_TCLASS) instead of the socket's; -1 means the socket's. */
+typedef struct SendOpts {
+    bool have_src;
+    u32  src4;                          /* host order */
+    In6  src6;
+    int  ttl, tos;
+} SendOpts;
 
 #define TCP_BUF      131072             /* send and receive ring size (power of two) */
 #define TCP_OOO      8                  /* out-of-order intervals remembered per connection */
@@ -81,7 +100,8 @@ typedef struct Sock {
     u16  ka_idle, ka_intvl;             /* TCP_KEEPIDLE, TCP_KEEPINTVL in seconds; 0 = the Linux defaults (7200, 75) */
     u8   ka_cnt;                        /* TCP_KEEPCNT; 0 = 9 */
     s32  linger_on, linger_sec;         /* SO_LINGER */
-    bool recvpktinfo, recvhoplimit, recvtclass;   /* IPV6_RECVPKTINFO, IPV6_RECVHOPLIMIT, IPV6_RECVTCLASS: accepted and read back; no control messages are delivered */
+    bool recvpktinfo, recvhoplimit, recvtclass;   /* IPV6_RECVPKTINFO, IPV6_RECVHOPLIMIT, IPV6_RECVTCLASS: a UDP socket's recvmsg delivers those control messages */
+    bool pktinfo4, recvttl, recvtos;    /* IP_PKTINFO, IP_RECVTTL, IP_RECVTOS: the same for IPv4 */
     u8   mcast_hops;                    /* IPV6_MULTICAST_HOPS (1 on Linux unless set) */
     bool mcast_loop;                    /* IPV6_MULTICAST_LOOP */
     WaitQueue wq;                       /* everything that can happen to the socket wakes this */
@@ -150,8 +170,10 @@ bool  sock_exists(Sock *s);
 ssize_t sk_recv(File *f, u8 *buf, size_t n, int mflags, u32 *from_addr, u16 *from_port);
 ssize_t sk_recv_ex(File *f, u8 *buf, size_t n, int mflags, u32 *from_addr, u16 *from_port, size_t *full);   /* + the full length of a datagram (for MSG_TRUNC) */
 ssize_t sk_recv_from(File *f, u8 *buf, size_t n, int mflags, SockAddr *from, size_t *full);                   /* the same with an address of either family */
+ssize_t sk_recv_meta(File *f, u8 *buf, size_t n, int mflags, SockAddr *from, size_t *full, RecvMeta *meta);   /* + what arrived with a datagram (zero for a stream) */
 ssize_t sk_send(File *f, const u8 *buf, size_t n, int mflags, bool have_addr, u32 daddr, u16 dport);
 ssize_t sk_send_to(File *f, const u8 *buf, size_t n, int mflags, const SockAddr *to);                         /* to == NULL: the connected peer */
+ssize_t sk_send_opts(File *f, const u8 *buf, size_t n, int mflags, const SockAddr *to, const SendOpts *o);    /* + per-datagram options of UDP (o may be NULL) */
 int   sk_block(Sock *s, u32 tmo, u64 *deadline);          /* sleeps on the socket with the lock dropped; 0, -EAGAIN (timeout), -EINTR */
 int   sk_get_sockaddr(u64 uaddr, u64 len, u32 *addr, u16 *port);        /* IPv4 only (the first interface of these calls) */
 int   sk_put_sockaddr(u64 uaddr, u64 ulenp, u32 addr, u16 port);

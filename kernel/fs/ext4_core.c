@@ -78,6 +78,55 @@ static int devread(Ext4Vol *v, u64 off, void *buf, size_t len) {
     return v->dev.read(v->dev.ctx, off, buf, len);
 }
 
+/* The first block of the journal's replay at or after volume block blk (NULL: none). */
+static const Ext4Ov *ov_from(const Ext4Vol *v, u64 blk) {
+    u32 lo = 0, hi = v->nov;
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        if (v->ov[mid].blk < blk) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < v->nov ? &v->ov[lo] : NULL;
+}
+
+/* len bytes of the volume from byte `within` of block blk on: from the device, except the blocks that the journal's replay holds newer copies of, which are read from the
+ * journal (a copy whose first four bytes were the journal's magic number is stored with zeros there: they are put back). Nothing is ever written anywhere. */
+static int vread(Ext4Vol *v, u64 blk, u32 within, u8 *out, size_t len) {
+    while (len) {
+        const Ext4Ov *o = v->nov ? ov_from(v, blk) : NULL;
+        if (o && o->blk == blk) {
+            size_t take = len < v->bsize - within ? len : v->bsize - within;
+            u8 *tmp = E4_ALLOC(v->bsize);
+            if (!tmp) return -ENOMEM;
+            int rc = devread(v, (o->jblk & ~E4_OV_ESCAPED) << v->bshift, tmp, v->bsize);
+            if (!rc) {
+                if (o->jblk & E4_OV_ESCAPED) { tmp[0] = 0xC0; tmp[1] = 0x3B; tmp[2] = 0x39; tmp[3] = 0x98; }
+                memcpy(out, tmp + within, take);
+            }
+            E4_FREE(tmp);
+            if (rc) return rc;
+            blk++;
+            within = 0;
+            out += take;
+            len -= take;
+            continue;
+        }
+        size_t take = len;
+        if (o && o->blk - blk <= (len >> v->bshift) + 1) {      /* stop before the next block the journal holds */
+            u64 room = ((o->blk - blk) << v->bshift) - within;
+            if (room < take) take = (size_t)room;
+        }
+        int rc = devread(v, (blk << v->bshift) + within, out, take);
+        if (rc) return rc;
+        u64 end = (u64)within + take;
+        blk += end >> v->bshift;
+        within = (u32)(end & (v->bsize - 1));
+        out += take;
+        len -= take;
+    }
+    return 0;
+}
+
 /* A block of metadata. The pointer is valid until the next call of bget(): every user copies what it needs (or finishes with it) before asking for another block.
  * Direct mapped: a block lives in slot (number mod slots), so a conflict costs a read and nothing else. */
 static int bget(Ext4Vol *v, u64 blk, const u8 **out) {
@@ -96,7 +145,7 @@ static int bget(Ext4Vol *v, u64 blk, const u8 **out) {
         if (!s->buf) return -ENOMEM;
     }
     s->blk = ~0ull;                                             /* nothing valid in the slot while it is being filled */
-    int rc = devread(v, blk << v->bshift, s->buf, v->bsize);
+    int rc = vread(v, blk, 0, s->buf, v->bsize);
     if (rc) return rc;
     s->blk = blk;
     v->n_misses++;
@@ -238,6 +287,11 @@ static int open_checked(Ext4Vol **out, const Ext4Dev *dev, const u8 *sb, char *w
     v->overhead = e4_le32(sb + 0x248);
     v->last_orphan = e4_le32(sb + 0xE8);
     v->free_inodes_sb = e4_le32(sb + 0x10);
+    if (rev == 1) {
+        for (int i = 0; i < 4; i++) v->hash_seed[i] = e4_le32(sb + 0xEC + 4 * i);
+        v->sb_flags = e4_le32(sb + 0x160);
+        v->journal_ino = e4_le32(sb + 0xE0);
+    }
     memcpy(v->uuid, sb + 0x68, 16);
     for (u32 i = 0; i < 16 && sb[0x78 + i]; i++) v->label[i] = (sb[0x78 + i] >= 32 && sb[0x78 + i] < 127) ? (char)sb[0x78 + i] : '?';
 
@@ -266,7 +320,9 @@ static int open_checked(Ext4Vol **out, const Ext4Dev *dev, const u8 *sb, char *w
     return 0;
 }
 
-int ext4_vol_open(Ext4Vol **out, const Ext4Dev *dev, char *why, size_t whyn) {
+static void journal_replay(Ext4Vol *v);
+
+int ext4_vol_open(Ext4Vol **out, const Ext4Dev *dev, u32 flags, char *why, size_t whyn) {
     *out = NULL;
     if (why && whyn) why[0] = 0;
     if (dev->size < 2048) { WHY("the device is smaller than a superblock"); return -EINVAL; }
@@ -280,6 +336,12 @@ int ext4_vol_open(Ext4Vol **out, const Ext4Dev *dev, char *why, size_t whyn) {
     }
     rc = open_checked(out, dev, sb, why, whyn);
     E4_FREE(sb);
+    if (rc == 0 && ((*out)->incompat & E4_INCOMPAT_RECOVER)) {
+        Ext4Vol *v = *out;
+        if (flags & E4_OPEN_NOREPLAY) snprintf(v->jr_why, sizeof v->jr_why, "the mount options say not to (noload, norecovery)");
+        else if (!(v->compat & E4_COMPAT_HAS_JOURNAL)) snprintf(v->jr_why, sizeof v->jr_why, "the volume has no journal of its own");
+        else journal_replay(v);
+    }
     return rc;
 }
 
@@ -287,6 +349,7 @@ void ext4_vol_close(Ext4Vol *v) {
     if (!v) return;
     if (v->slots) for (u32 i = 0; i < v->nslots; i++) E4_FREE(v->slots[i].buf);
     E4_FREE(v->slots);
+    E4_FREE(v->ov);
     E4_FREE(v);
 }
 
@@ -419,6 +482,8 @@ static int decode_inode(Ext4Vol *v, u32 ino, const u8 *raw, Ext4File *f) {
     u64 blocks = e4_le32(raw + 0x1C) | (u64)e4_le16(raw + 0x74) << 32;
     if ((v->ro_compat & E4_RO_HUGE_FILE) && (flags & E4_FL_HUGE_FILE)) blocks *= v->bsize / 512;      /* this inode counts in file system blocks */
     f->blocks512 = blocks;
+    f->xattr_blk = e4_le32(raw + 0x68) | (u64)e4_le16(raw + 0x76) << 32;
+    f->extra_isize = extra;
     f->generation = e4_le32(raw + 0x64);
     memcpy(f->iblock, raw + 0x28, 60);
     f->encrypted = (flags & E4_FL_ENCRYPT) != 0;
@@ -688,7 +753,7 @@ static ssize_t read_range(Ext4File *f, u64 off, u8 *out, size_t n) {
         if (m.kind != E4_MAP_MAPPED) {
             memset(out + done, 0, take);
         } else {
-            rc = devread(v, (m.pblk << v->bshift) + within, out + done, take);
+            rc = vread(v, m.pblk, within, out + done, take);
             if (rc) return done ? (ssize_t)done : rc;
         }
         done += take;
@@ -944,6 +1009,255 @@ static int index_lookup(Ext4File *d, const char *name, size_t nl, u32 *ino_out) 
     return -ENOENT;
 }
 
+/* ---------------------------------------------------------------------------------------------- hash-tree directories (dir_index) */
+
+/* The directory hash. Which function a tree uses is the root's hash_version: 0 the "legacy" hash, 1 half MD4, 2 TEA; 3, 4 and 5 are the same three reading the name's
+ * bytes as unsigned rather than signed numbers (a volume made on a machine whose char is unsigned says so in its superblock flags, and the reader adds 3). Half MD4 is the
+ * MD4 compression function of RFC 1320 cut to 8 steps per round (its constants and boolean functions, its rotations 3/7/11/19, 3/5/9/13, 3/9/11/15), TEA is the cipher of
+ * Wheeler and Needham with 16 rounds; both are fed the name in pieces of 32 (half MD4) or 16 (TEA) bytes, packed four bytes to a word with the first byte highest, and a
+ * piece shorter than that is filled with a pattern made of the remaining length. The state starts from the superblock's 128-bit seed (MD4's initial words if it is zero),
+ * and the result has its low bit cleared: the index uses that bit to mark a hash that continues in the next leaf. Checked against `debugfs dx_hash` for every version
+ * (tests/host/test_ext4.py, Hashed). */
+static void dx_pack(const u8 *s, u32 len, bool unsig, u32 *out, u32 words) {
+    u32 pad = (len & 0xff) * 0x01010101u;
+    u32 n = len < words * 4 ? len : words * 4, val = pad, k = 0;
+    for (u32 i = 0; i < n; i++) {
+        u32 c = unsig ? (u32)s[i] : (u32)(s32)(s8)s[i];
+        val = c + (val << 8);
+        if ((i & 3) == 3) {
+            out[k++] = val;
+            val = pad;
+        }
+    }
+    if (k < words) out[k++] = val;
+    while (k < words) out[k++] = pad;
+}
+
+static u32 rol32(u32 x, int s) { return (x << s) | (x >> (32 - s)); }
+
+static void dx_half_md4(u32 st[4], const u32 in[8]) {
+    #define MD4_F(x, y, z) ((z) ^ ((x) & ((y) ^ (z))))
+    #define MD4_G(x, y, z) (((x) & (y)) | ((x) & (z)) | ((y) & (z)))
+    #define MD4_H(x, y, z) ((x) ^ (y) ^ (z))
+    #define STEP(f, a, b, c, d, x, k, s) (a = rol32(a + f(b, c, d) + (x) + (k), s))
+    u32 a = st[0], b = st[1], c = st[2], d = st[3];
+    static const u8 r1[8] = { 0, 1, 2, 3, 4, 5, 6, 7 }, r2[8] = { 1, 3, 5, 7, 0, 2, 4, 6 }, r3[8] = { 3, 7, 2, 6, 1, 5, 0, 4 };
+    static const u8 s1[4] = { 3, 7, 11, 19 }, s2[4] = { 3, 5, 9, 13 }, s3[4] = { 3, 9, 11, 15 };
+    for (int i = 0; i < 8; i += 4) {
+        STEP(MD4_F, a, b, c, d, in[r1[i]], 0, s1[0]);
+        STEP(MD4_F, d, a, b, c, in[r1[i + 1]], 0, s1[1]);
+        STEP(MD4_F, c, d, a, b, in[r1[i + 2]], 0, s1[2]);
+        STEP(MD4_F, b, c, d, a, in[r1[i + 3]], 0, s1[3]);
+    }
+    for (int i = 0; i < 8; i += 4) {
+        STEP(MD4_G, a, b, c, d, in[r2[i]], 0x5A827999u, s2[0]);
+        STEP(MD4_G, d, a, b, c, in[r2[i + 1]], 0x5A827999u, s2[1]);
+        STEP(MD4_G, c, d, a, b, in[r2[i + 2]], 0x5A827999u, s2[2]);
+        STEP(MD4_G, b, c, d, a, in[r2[i + 3]], 0x5A827999u, s2[3]);
+    }
+    for (int i = 0; i < 8; i += 4) {
+        STEP(MD4_H, a, b, c, d, in[r3[i]], 0x6ED9EBA1u, s3[0]);
+        STEP(MD4_H, d, a, b, c, in[r3[i + 1]], 0x6ED9EBA1u, s3[1]);
+        STEP(MD4_H, c, d, a, b, in[r3[i + 2]], 0x6ED9EBA1u, s3[2]);
+        STEP(MD4_H, b, c, d, a, in[r3[i + 3]], 0x6ED9EBA1u, s3[3]);
+    }
+    #undef STEP
+    #undef MD4_F
+    #undef MD4_G
+    #undef MD4_H
+    st[0] += a;
+    st[1] += b;
+    st[2] += c;
+    st[3] += d;
+}
+
+static void dx_tea(u32 st[4], const u32 in[4]) {
+    u32 x = st[0], y = st[1], sum = 0;
+    for (int i = 0; i < 16; i++) {
+        sum += 0x9E3779B9u;
+        x += ((y << 4) + in[0]) ^ (y + sum) ^ ((y >> 5) + in[1]);
+        y += ((x << 4) + in[2]) ^ (x + sum) ^ ((x >> 5) + in[3]);
+    }
+    st[0] += x;
+    st[1] += y;
+}
+
+u32 ext4_dx_hash(const u32 seed[4], u32 version, const u8 *name, u32 len, u32 *minor) {
+    bool unsig = version >= 3;
+    u32 st[4] = { 0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u }, hash = 0, mn = 0;
+    if (seed && (seed[0] | seed[1] | seed[2] | seed[3])) memcpy(st, seed, sizeof st);
+    switch (version % 3) {
+    case 0: {                                                   /* legacy: two running words, each byte multiplied in */
+        u32 h0 = 0x12A3FE2Du, h1 = 0x37ABE8F9u;
+        for (u32 i = 0; i < len; i++) {
+            u32 c = unsig ? (u32)name[i] : (u32)(s32)(s8)name[i];
+            u32 h = h1 + (h0 ^ (c * 7152373u));
+            if (h & 0x80000000u) h -= 0x7FFFFFFFu;
+            h1 = h0;
+            h0 = h;
+        }
+        hash = h0 << 1;
+        break;
+    }
+    case 1: {
+        u32 in[8];
+        u32 left = len;
+        const u8 *p = name;
+        do {
+            dx_pack(p, left, unsig, in, 8);
+            dx_half_md4(st, in);
+            if (left <= 32) break;
+            left -= 32;
+            p += 32;
+        } while (1);
+        hash = st[1];
+        mn = st[2];
+        break;
+    }
+    default: {
+        u32 in[4];
+        u32 left = len;
+        const u8 *p = name;
+        do {
+            dx_pack(p, left, unsig, in, 4);
+            dx_tea(st, in);
+            if (left <= 16) break;
+            left -= 16;
+            p += 16;
+        } while (1);
+        hash = st[0];
+        mn = st[1];
+        break;
+    }
+    }
+    hash &= ~1u;
+    if (hash == 0xFFFFFFFEu) hash = 0xFFFFFFFCu;                /* the largest value marks the end of a listing: never a name's */
+    if (minor) *minor = mn;
+    return hash;
+}
+
+/* One index block of a hashed directory, checked: the root (block 0: "." and ".." as entries whose records cover the block, then dx_root_info: a zero word, hash_version,
+ * info_length 8, indirect_levels, a flag byte) or an interior node (an empty entry over the whole block). Both continue with limit (u16), count (u16) and the block for the
+ * smallest hashes (u32), then count - 1 pairs of hash (u32) and logical block (u32); limit is what fits in the block, less one pair when metadata_csum keeps a tail there.
+ * Returns the 8-byte slots (slot 0: limit/count and the first block), valid until the next bget(), or -EIO. */
+static int dx_node(Ext4File *d, u64 lblk, bool root, u32 *version, u32 *levels, const u8 **slots, u32 *count) {
+    Ext4Vol *v = d->v;
+    DirArea a;
+    int rc = dir_area_at(d, lblk << v->bshift, &a);
+    if (rc) return rc == 1 ? -EIO : rc;
+    const u8 *p = a.p;
+    u32 off;
+    if (root) {
+        if (e4_le32(p) != d->ino || e4_le16(p + 4) != 12 || p[6] != 1 || p[8] != '.') return -EIO;
+        if (p[12 + 6] != 2 || p[12 + 8] != '.' || p[12 + 9] != '.' || e4_le32(p + 0x18) != 0 || p[0x1D] != 8) return -EIO;
+        if (version) *version = p[0x1C];
+        if (levels) *levels = p[0x1E];
+        off = 0x20;
+    } else {
+        if (e4_le32(p) != 0 || p[6] != 0) return -EIO;
+        off = 8;
+    }
+    u32 limit = e4_le16(p + off), cnt = e4_le16(p + off + 2), full = (v->bsize - off) / 8;
+    if ((limit != full && limit != full - 1) || cnt == 0 || cnt > limit) return -EIO;
+    *slots = p + off;
+    *count = cnt;
+    return 0;
+}
+
+/* The slot whose subtree holds hash h: the last one whose hash is <= h (slot 0 stands for the hashes below slot 1's). The pairs must be in order around it. ~0u: they are not. */
+static u32 dx_find(const u8 *s, u32 count, u32 h) {
+    u32 lo = 1, hi = count - 1, at = 0;
+    while (lo <= hi && hi < count) {
+        u32 mid = lo + (hi - lo) / 2;
+        if (e4_le32(s + 8 * mid) <= h) { at = mid; lo = mid + 1; }
+        else hi = mid - 1;
+    }
+    if (at >= 2 && e4_le32(s + 8 * (at - 1)) > e4_le32(s + 8 * at)) return ~0u;
+    if (at + 1 < count && e4_le32(s + 8 * (at + 1)) <= h) return ~0u;
+    return at;
+}
+
+int ext4_dx_info(Ext4File *d, u32 *version, u32 *levels) {
+    if ((d->mode & E4_S_IFMT) != E4_S_IFDIR) return -ENOTDIR;
+    if (d->inline_data || !(d->flags & E4_FL_INDEX) || !(d->v->compat & E4_COMPAT_DIR_INDEX)) return -ENOENT;
+    const u8 *s;
+    u32 n;
+    return dx_node(d, 0, true, version, levels, &s, &n);
+}
+
+/* Is the name in this directory block? 0 (found), -ENOENT, -EIO (the block is damaged). */
+static int area_find(const Ext4Vol *v, bool wide_rec, const DirArea *a, const char *name, size_t nl, u32 *ino_out) {
+    for (u32 o = 0; o < a->len;) {
+        u32 ino, enl, ft;
+        int rl = dirent_at(v, wide_rec, a->p, a->len, o, &ino, &enl, &ft);
+        if (rl < 0) return rl;
+        if (ino && enl == nl && !memcmp(a->p + o + 8, name, nl)) {
+            *ino_out = ino;
+            return 0;
+        }
+        o += (u32)rl;
+    }
+    return -ENOENT;
+}
+
+/* A lookup through the hash tree: the root, `indirect_levels` interior nodes, a leaf; then, while the next slot's hash is this hash with the continuation bit, the next
+ * leaves. 0: found; -ENOENT: the tree says there is no such name; 1: the tree cannot be used (damaged, a hash this driver does not have, deeper than the format allows):
+ * the caller reads the blocks instead; other negative numbers: errors of the leaf block or of memory, as a scan would have them. */
+static int dx_lookup(Ext4File *d, const char *name, size_t nl, u32 *ino_out) {
+    Ext4Vol *v = d->v;
+    bool wide_rec = v->bsize == 65536;
+    u64 nblocks = (d->size + v->bsize - 1) >> v->bshift;
+    struct { u64 lblk; u32 at, count; } path[3];
+    const u8 *s;
+    u32 count, version, levels;
+    int rc = dx_node(d, 0, true, &version, &levels, &s, &count);
+    if (rc) return rc == -ENOMEM ? rc : 1;
+    if (levels > ((v->incompat & E4_INCOMPAT_LARGEDIR) ? 2u : 1u) || version > 5) return 1;
+    if (version <= 2 && (v->sb_flags & E4_SBF_UNSIGNED_HASH)) version += 3;
+    u32 h = ext4_dx_hash(v->hash_seed, version, (const u8 *)name, (u32)nl, NULL);
+    u32 depth = levels + 1;
+    u64 lblk = 0;
+    for (u32 lv = 0; lv < depth; lv++) {
+        if (lv) {
+            rc = dx_node(d, lblk, false, NULL, NULL, &s, &count);
+            if (rc) return rc == -ENOMEM ? rc : 1;
+        }
+        u32 at = dx_find(s, count, h);
+        if (at == ~0u) return 1;
+        path[lv].lblk = lblk;
+        path[lv].at = at;
+        path[lv].count = count;
+        lblk = e4_le32(s + 8 * at + 4);
+        if (lblk == 0 || lblk >= nblocks) return 1;
+    }
+    for (u32 hop = 0;; hop++) {
+        DirArea a;
+        rc = dir_area_at(d, lblk << v->bshift, &a);
+        if (rc) return rc == 1 ? 1 : rc;
+        rc = area_find(v, wide_rec, &a, name, nl, ino_out);
+        if (rc != -ENOENT) return rc;
+        if (hop >= E4_DX_MAX_HOPS) return 1;
+        int lv = (int)depth - 1;                                /* the next leaf in hash order: the next slot of the deepest node that has one */
+        while (lv >= 0 && path[lv].at + 1 >= path[lv].count) lv--;
+        if (lv < 0) return -ENOENT;
+        rc = dx_node(d, path[lv].lblk, lv == 0, NULL, NULL, &s, &count);
+        if (rc || count != path[lv].count) return rc == -ENOMEM ? rc : 1;
+        u32 at = ++path[lv].at;
+        if ((e4_le32(s + 8 * at) & ~1u) != h) return -ENOENT;   /* the next leaf starts with another hash: the name is not there */
+        lblk = e4_le32(s + 8 * at + 4);
+        for (u32 k = (u32)lv + 1; k < depth; k++) {             /* down the first slots to a leaf */
+            if (lblk == 0 || lblk >= nblocks) return 1;
+            rc = dx_node(d, lblk, false, NULL, NULL, &s, &count);
+            if (rc) return rc == -ENOMEM ? rc : 1;
+            path[k].lblk = lblk;
+            path[k].at = 0;
+            path[k].count = count;
+            lblk = e4_le32(s + 4);
+        }
+        if (lblk == 0 || lblk >= nblocks) return 1;
+    }
+}
+
 int ext4_dir_lookup(Ext4File *d, const char *name, u32 *ino_out) {
     Ext4Vol *v = d->v;
     if ((d->mode & E4_S_IFMT) != E4_S_IFDIR) return -ENOTDIR;
@@ -953,6 +1267,16 @@ int ext4_dir_lookup(Ext4File *d, const char *name, u32 *ino_out) {
     if (d->inline_data && name[0] == '.' && (nl == 1 || (nl == 2 && name[1] == '.'))) {          /* an inline directory has neither entry: "." is itself, ".." is the number in i_block */
         *ino_out = nl == 1 ? d->ino : e4_le32(d->iblock);
         return 0;
+    }
+    if (!d->inline_data && !d->dx_bad && (d->flags & E4_FL_INDEX) && !(d->flags & E4_FL_CASEFOLD) && (v->compat & E4_COMPAT_DIR_INDEX)) {
+        int rc = dx_lookup(d, name, nl, ino_out);
+        if (rc <= 0) {
+            v->n_dx++;
+            return rc;
+        }
+        d->dx_bad = true;                                       /* the blocks are all ordinary directory blocks too: a scan finds what the tree would have */
+        v->n_dx_fallback++;
+        E4_LOG("directory inode %u: its hash tree is damaged or of a kind this driver does not read; its lookups read its blocks one by one instead", d->ino);
     }
     bool wide_rec = !d->inline_data && v->bsize == 65536;
     if (!d->hdone) build_index(d);
@@ -999,6 +1323,408 @@ int ext4_readlink(Ext4File *f, char *out, size_t cap) {
     }
     E4_FREE(tmp);
     return rc;
+}
+
+/* ---------------------------------------------------------------------------------------------- extended attributes and POSIX ACLs */
+
+/* Extended attributes live in two places (the ext4 disk layout document, "Extended Attributes"): after the inode's extra fields (offset 128 + extra_isize, starting with the
+ * magic 0xEA020000) and in one block that i_file_acl names (a 32-byte header: magic 0xEA020000, reference count, h_blocks = 1, hash, checksum; several inodes can share one
+ * block, the count says how many). Both hold the same entries: name length (u8), name index (u8), value offset (u16), value inode (u32, ea_inode: the value is that inode's
+ * content), value size (u32), hash (u32), the name; each padded to 4 bytes, the list ended by a zero u32. In the inode the value offset counts from the first entry, in the
+ * block from the block's start. Nothing of the hashes or the checksum is verified; every offset and length is checked against its area. */
+static int xattr_area(const u8 *base, u32 room, const u8 *vbase, u32 vroom, Ext4XattrFn fn, void *ctx) {
+    u32 o = 0;
+    while (o + 4 <= room && e4_le32(base + o) != 0) {
+        if (o + 16 > room) return -EIO;
+        const u8 *e = base + o;
+        u32 nlen = e[0], voff = e4_le16(e + 2), vino = e4_le32(e + 4), vsize = e4_le32(e + 8);
+        u32 elen = (16 + nlen + 3) & ~3u;
+        if (o + elen > room) return -EIO;
+        Ext4Xattr a = { e[1], e + 16, nlen, NULL, vsize, vino };
+        if (vino == 0) {
+            if ((u64)voff + vsize > vroom) return -EIO;
+            a.val = vbase + voff;
+        }
+        int r = fn(ctx, &a);
+        if (r) return r;
+        o += elen;
+    }
+    return 0;
+}
+
+int ext4_xattrs(Ext4File *f, Ext4XattrFn fn, void *ctx) {
+    Ext4Vol *v = f->v;
+    u32 isz = v->inode_size;
+    if (isz > 128) {
+        const u8 *raw;
+        int rc = inode_ptr(v, f->ino, &raw);
+        if (rc) return rc;
+        u32 start = 128 + f->extra_isize;
+        if (start + 4 <= isz && e4_le32(raw + start) == E4_XATTR_MAGIC) {
+            rc = xattr_area(raw + start + 4, isz - start - 4, raw + start + 4, isz - start - 4, fn, ctx);
+            if (rc) return rc;
+        }
+    }
+    if (f->xattr_blk) {
+        if (!blk_ok(v, f->xattr_blk)) return -EIO;
+        const u8 *b;
+        int rc = bget(v, f->xattr_blk, &b);
+        if (rc) return rc;
+        if (e4_le32(b) != E4_XATTR_MAGIC || e4_le32(b + 8) != 1) return -EIO;
+        return xattr_area(b + 32, v->bsize - 32, b, v->bsize, fn, ctx);
+    }
+    return 0;
+}
+
+typedef struct { u32 index; const char *name; size_t nl; u8 *buf; size_t cap; u32 len, vino; bool found; } XGet;
+
+static int xget_cb(void *ctx, const Ext4Xattr *a) {
+    XGet *g = ctx;
+    if (a->index != g->index || a->nlen != g->nl || memcmp(a->name, g->name, g->nl)) return 0;
+    g->found = true;
+    g->len = a->vlen;
+    g->vino = a->vino;
+    if (!a->vino && g->buf && g->cap >= a->vlen) memcpy(g->buf, a->val, a->vlen);
+    return 1;
+}
+
+int ext4_xattr_get(Ext4File *f, u32 index, const char *name, u8 *buf, size_t cap) {
+    XGet g = { index, name, strlen(name), buf, cap, 0, 0, false };
+    int rc = ext4_xattrs(f, xget_cb, &g);
+    if (rc < 0) return rc;
+    if (!g.found) return -ENODATA;
+    if (g.len > E4_XATTR_MAX) return -EIO;
+    if (!buf) return (int)g.len;
+    if (cap < g.len) return -ERANGE;
+    if (g.vino) {                                               /* ea_inode: the value is the content of an inode of its own */
+        if (!(f->v->incompat & E4_INCOMPAT_EA_INODE)) return -EIO;
+        Ext4File *vf;
+        rc = ext4_file_open(f->v, g.vino, &vf);
+        if (rc) return rc;
+        ssize_t r = (vf->mode & E4_S_IFMT) == E4_S_IFREG && vf->size == g.len ? ext4_read(vf, 0, buf, g.len) : -EIO;
+        ext4_file_close(vf);
+        if (r != (ssize_t)g.len) return r < 0 ? (int)r : -EIO;
+    }
+    return (int)g.len;
+}
+
+/* POSIX ACLs (POSIX.1e draft 17; the attribute names system.posix_acl_access and system.posix_acl_default, indexes 2 and 3 with an empty name). ext4 stores them compactly:
+ * a version word 1 (u32), then entries of tag (u16) and permissions (u16), followed by a user or group id (u32) only for the tags ACL_USER (2) and ACL_GROUP (8); the other
+ * tags (ACL_USER_OBJ 1, ACL_GROUP_OBJ 4, ACL_MASK 0x10, ACL_OTHER 0x20) have no id. getxattr hands out the format every Linux program expects (what getfacl and the C
+ * library's acl functions read): version 2 (u32), then every entry as tag (u16), permissions (u16), id (u32; 0xFFFFFFFF where the tag has none). */
+int ext4_acl_to_xattr(const u8 *d, u32 len, u8 *out, size_t cap) {
+    if (len < 4 || e4_le32(d) != 1) return -EIO;
+    u32 n = 0;
+    for (u32 o = 4; o < len; n++) {
+        if (len - o < 4) return -EIO;
+        u32 tag = e4_le16(d + o);
+        if (tag == 1 || tag == 4 || tag == 0x10 || tag == 0x20) o += 4;
+        else if ((tag == 2 || tag == 8) && len - o >= 8) o += 8;
+        else return -EIO;
+    }
+    if (n == 0) return -ENODATA;                                /* an empty list is no ACL */
+    u32 need = 4 + 8 * n;
+    if (!out) return (int)need;
+    if (cap < need) return -ERANGE;
+    out[0] = 2; out[1] = 0; out[2] = 0; out[3] = 0;
+    u32 k = 4;
+    for (u32 o = 4; o < len; k += 8) {
+        u32 tag = e4_le16(d + o), id = 0xFFFFFFFFu;
+        memcpy(out + k, d + o, 4);                              /* tag and permissions, both little endian in both formats */
+        if (tag == 2 || tag == 8) { id = e4_le32(d + o + 4); o += 8; } else o += 4;
+        out[k + 4] = (u8)id; out[k + 5] = (u8)(id >> 8); out[k + 6] = (u8)(id >> 16); out[k + 7] = (u8)(id >> 24);
+    }
+    return (int)need;
+}
+
+/* ---------------------------------------------------------------------------------------------- the journal (jbd2), replayed in memory */
+
+/* A volume whose last user did not unmount it cleanly (needs_recovery) has committed transactions in its journal that may not have reached their places yet: ext4 writes
+ * metadata (and with data=journal, file data) first to the journal, then, later, to where it belongs. A reader that ignores the journal shows the older state. This replay
+ * applies those transactions *in memory*: it builds a table of volume block -> the journal block that holds its newest committed copy, and every read of such a block
+ * (vread) is served from the journal instead. The disk is never written, so the volume still needs its recovery afterwards, which the next Linux (or e2fsck) does.
+ *
+ * The format, from the jbd2 part of the ext4 disk layout document: every field is big-endian. The journal is the file of inode s_journal_inum; its block 0 is the journal
+ * superblock (magic 0xC03B3998, block type 3 or 4 (version 2), block size, the log's length s_maxlen and first block s_first, the first transaction's sequence number
+ * s_sequence and its block s_start (0: nothing to replay), and for version 2 the feature words: incompat revoke 0x1, 64bit 0x2, async_commit 0x4, csum_v2 0x8, csum_v3 0x10,
+ * fast_commit 0x20, and the uuid at 0x30 that seeds the checksums). The log is circular over blocks [s_first, s_maxlen). Every log block starts with the magic, a type and
+ * the sequence number of its transaction: 1 a descriptor (tags that name the volume blocks whose copies follow it in the log, in order), 2 a commit (the transaction is
+ * complete), 5 a revoke (volume blocks whose older copies must not be replayed). A tag is t_blocknr (u32), then with csum_v3 t_flags (u32), t_blocknr_high (u32),
+ * t_checksum (u32): 16 bytes; else t_checksum (u16), t_flags (u16), t_blocknr_high (u32, only with 64bit): 8 or 12 bytes, 2 more with csum_v2. Flags: escape 1 (the copy's
+ * first four bytes were the magic), same_uuid 2 (else 16 bytes of uuid follow the tag), last_tag 8. With csum_v2 or v3 a descriptor and a revoke block end in a crc32c of
+ * themselves, the commit block holds one at 0x10, and each tag the crc32c of the sequence number and its copy (v2: the low 16 bits).
+ *
+ * The rules: the log is read from s_start while each block has the magic and the expected sequence number; a transaction counts once its commit block is read (a commit,
+ * descriptor or revoke block whose checksum is wrong ends the log there); a revoke in transaction T cancels the copies of that block from transactions up to T; a copy whose
+ * checksum is wrong is left out. A journal this driver cannot read (fast commits, unknown features, a damaged superblock) is left alone and the volume is shown as on disk. */
+
+#define JBD_MAGIC 0xC03B3998u
+#define JBD_DESCRIPTOR 1u
+#define JBD_COMMIT 2u
+#define JBD_REVOKE 5u
+#define JBD_FEAT_REVOKE 0x1u
+#define JBD_FEAT_64BIT 0x2u
+#define JBD_FEAT_ASYNC 0x4u
+#define JBD_FEAT_CSUM2 0x8u
+#define JBD_FEAT_CSUM3 0x10u
+#define JBD_FEAT_FAST 0x20u
+#define JBD_TAG_ESCAPE 0x1u
+#define JBD_TAG_SAME_UUID 0x2u
+#define JBD_TAG_LAST 0x8u
+
+static u32 jbe32(const u8 *p) { return (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3]; }
+static u32 jbe16(const u8 *p) { return (u32)p[0] << 8 | p[1]; }
+
+/* crc32c (Castagnoli, reflected polynomial 0x82F63B78) as jbd2 uses it: the register is updated, never inverted (the caller starts from ~0 for the seed). */
+static u32 g_crc32c[256];
+static bool g_crc32c_ready;
+
+static u32 crc32c(u32 crc, const u8 *p, size_t n) {
+    if (!g_crc32c_ready) {
+        for (u32 i = 0; i < 256; i++) {
+            u32 c = i;
+            for (int k = 0; k < 8; k++) c = (c & 1) ? (c >> 1) ^ 0x82F63B78u : c >> 1;
+            g_crc32c[i] = c;
+        }
+        g_crc32c_ready = true;
+    }
+    while (n--) crc = g_crc32c[(crc ^ *p++) & 0xff] ^ (crc >> 8);
+    return crc;
+}
+
+typedef struct {
+    Ext4Vol *v;
+    Ext4File jf;                                /* the journal's inode */
+    u32 first, maxlen, tagsz, tail, seed;
+    bool csum, csum3, b64;
+} Jr;
+
+/* Journal block `jb` (a block of the journal file) into buf; its volume block in *pblk. */
+static int jr_read(Jr *j, u32 jb, u8 *buf, u64 *pblk) {
+    Ext4Map m;
+    int rc = ext4_map_block(&j->jf, jb, &m);
+    if (rc) return rc;
+    if (m.kind != E4_MAP_MAPPED) return -EIO;
+    if (pblk) *pblk = m.pblk;
+#ifdef EXT4_HOST
+    if (ext4_meta_hook) ext4_meta_hook(m.pblk, j->v->bsize);    /* the fuzz damages the journal's blocks too */
+#endif
+    return devread(j->v, m.pblk << j->v->bshift, buf, j->v->bsize);
+}
+
+static u32 jr_next(const Jr *j, u32 pos, u64 n) { return j->first + (u32)(((u64)(pos - j->first) + n) % (j->maxlen - j->first)); }
+
+static bool jr_sum_at(const Jr *j, const u8 *b, u32 off) {      /* the crc32c of the block, counting its 4 bytes at off as zeros, against those bytes */
+    static const u8 z[4];
+    u32 c = crc32c(j->seed, b, off);
+    c = crc32c(c, z, 4);
+    c = crc32c(c, b + off + 4, j->v->bsize - off - 4);
+    return c == jbe32(b + off);
+}
+
+static bool tid_ge(u32 a, u32 b) { return (s32)(a - b) >= 0; }   /* sequence numbers wrap: a is b or later */
+
+/* The checksum of version 1 (compat feature 1, "journal_checksum" of older kernels): a CRC-32 with the polynomial 0x04C11DB7 taken most significant bit first, never inverted,
+ * over the descriptor blocks and the copies of one transaction (not its revoke blocks), starting from ~0; the commit block keeps it at 0x10 when it says type 1 (crc32), size 4. */
+static u32 crc32_be(u32 crc, const u8 *p, size_t n) {
+    while (n--) {
+        crc ^= (u32)*p++ << 24;
+        for (int k = 0; k < 8; k++) crc = (crc & 0x80000000u) ? (crc << 1) ^ 0x04C11DB7u : crc << 1;
+    }
+    return crc;
+}
+
+/* A stable sort of the (block, value) pairs by block (bottom-up merge), so that among copies of one block the last one in the log stays last. */
+static void ov_sort(Ext4Ov *a, Ext4Ov *tmp, u32 n) {
+    for (u32 w = 1; w < n; w *= 2) {
+        for (u32 lo = 0; lo < n; lo += 2 * w) {
+            u32 mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n, i = lo, k = mid, o = lo;
+            while (i < mid && k < hi) tmp[o++] = a[k].blk < a[i].blk ? a[k++] : a[i++];
+            while (i < mid) tmp[o++] = a[i++];
+            while (k < hi) tmp[o++] = a[k++];
+        }
+        memcpy(a, tmp, (size_t)n * sizeof *a);
+    }
+}
+
+/* Sorts and keeps the last pair of every block: 0, or -ENOMEM (nothing changed). */
+static int ov_settle(Ext4Ov *a, u32 *n) {
+    if (*n < 2) return 0;
+    Ext4Ov *tmp = E4_ALLOC((size_t)*n * sizeof *a);
+    if (!tmp) return -ENOMEM;
+    ov_sort(a, tmp, *n);
+    E4_FREE(tmp);
+    u32 o = 0;
+    for (u32 i = 0; i < *n; i++) {
+        if (i + 1 < *n && a[i + 1].blk == a[i].blk) continue;
+        a[o++] = a[i];
+    }
+    *n = o;
+    return 0;
+}
+
+/* Appends a pair, growing the table by doubling up to E4_JR_MAX_BLOCKS: 0, or -ENOMEM / -E2BIG. */
+static int ov_push(Ext4Ov **a, u32 *n, u32 *cap, u64 blk, u64 val) {
+    if (*n == *cap) {
+        if (*cap >= E4_JR_MAX_BLOCKS) return -E2BIG;
+        u32 nc = *cap ? *cap * 2 : 256;
+        Ext4Ov *b = E4_ALLOC((size_t)nc * sizeof *b);
+        if (!b) return -ENOMEM;
+        if (*n) memcpy(b, *a, (size_t)*n * sizeof *b);
+        E4_FREE(*a);
+        *a = b;
+        *cap = nc;
+    }
+    (*a)[*n].blk = blk;
+    (*a)[*n].jblk = val;
+    (*n)++;
+    return 0;
+}
+
+/* Is a copy of volume block blk in transaction tid revoked (a revoke record for it in transaction tid or later)? */
+static bool jr_revoked(const Ext4Ov *rv, u32 nrv, u64 blk, u32 tid) {
+    u32 lo = 0, hi = nrv;
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        if (rv[mid].blk < blk) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < nrv && rv[lo].blk == blk && tid_ge((u32)rv[lo].jblk, tid);
+}
+
+#define JRWHY(...) snprintf(v->jr_why, sizeof v->jr_why, __VA_ARGS__)
+
+static void journal_replay(Ext4Vol *v) {
+    Jr j;
+    memset(&j, 0, sizeof j);
+    j.v = v;
+    u8 *buf = NULL, *data = NULL;
+    Ext4Ov *ov = NULL, *rv = NULL;
+    u32 nov = 0, nrv = 0, cov = 0, crv = 0;
+    const u8 *raw;
+    if (v->journal_ino == 0 || inode_ptr(v, v->journal_ino, &raw) || decode_inode(v, v->journal_ino, raw, &j.jf) ||
+        (j.jf.mode & E4_S_IFMT) != E4_S_IFREG || j.jf.inline_data) {
+        JRWHY("the journal's inode %u cannot be read", v->journal_ino);
+        goto out;
+    }
+    buf = E4_ALLOC(v->bsize);
+    data = E4_ALLOC(v->bsize);
+    if (!buf || !data) { JRWHY("no memory"); goto out; }
+    if (jr_read(&j, 0, buf, NULL) || jbe32(buf) != JBD_MAGIC || (jbe32(buf + 4) != 3 && jbe32(buf + 4) != 4)) {
+        JRWHY("the journal has no superblock");
+        goto out;
+    }
+    u32 jbs = jbe32(buf + 0xC), seq = jbe32(buf + 0x18), start = jbe32(buf + 0x1C);
+    j.maxlen = jbe32(buf + 0x10);
+    j.first = jbe32(buf + 0x14);
+    if (jbs != v->bsize || j.first == 0 || j.first >= j.maxlen || (u64)j.maxlen > (j.jf.size >> v->bshift)) {
+        JRWHY("the journal's superblock does not fit its file (block size %u, %u blocks from %u)", jbs, j.maxlen, j.first);
+        goto out;
+    }
+    if (start == 0) {                                           /* the journal is empty: nothing was left to do */
+        v->jr_done = true;
+        goto out;
+    }
+    u32 incompat = jbe32(buf + 4) == 4 ? jbe32(buf + 0x28) : 0;
+    if (incompat & JBD_FEAT_FAST) { JRWHY("the journal uses fast commits, which this driver does not replay"); goto out; }
+    if (incompat & ~(JBD_FEAT_REVOKE | JBD_FEAT_64BIT | JBD_FEAT_ASYNC | JBD_FEAT_CSUM2 | JBD_FEAT_CSUM3)) { JRWHY("the journal has features this driver does not know (0x%x)", incompat); goto out; }
+    if (start < j.first || start >= j.maxlen) { JRWHY("the journal's log starts outside it"); goto out; }
+    j.csum3 = (incompat & JBD_FEAT_CSUM3) != 0;
+    j.csum = j.csum3 || (incompat & JBD_FEAT_CSUM2);
+    j.b64 = (incompat & JBD_FEAT_64BIT) != 0;
+    j.tagsz = j.csum3 ? 16 : 8 + (j.b64 ? 4 : 0) + (j.csum ? 2 : 0);
+    j.tail = j.csum ? 4 : 0;
+    if (j.csum) j.seed = crc32c(~0u, buf + 0x30, 16);
+    bool v1sum = !j.csum && jbe32(buf + 4) == 4 && (jbe32(buf + 0x24) & 1);   /* version 1's crc32 of a transaction (compat "checksum") */
+
+    /* three walks of the log: where it ends (the transactions with a commit block), then the revoke records of those, then their copies */
+    u32 end = seq;
+    for (int pass = 0; pass < 3; pass++) {
+        u32 pos = start, cur = seq, crc1 = ~0u;
+        for (u64 steps = 0; steps < j.maxlen;) {
+            if (pass > 0 && tid_ge(cur, end)) break;
+            u64 pb;
+            if (jr_read(&j, pos, buf, &pb) || jbe32(buf) != JBD_MAGIC || jbe32(buf + 8) != cur) break;
+            u32 type = jbe32(buf + 4);
+            if (type == JBD_COMMIT) {
+                if (j.csum && !jr_sum_at(&j, buf, 0x10)) break;
+                if (pass == 0 && v1sum && buf[0xC] == 1 && buf[0xD] == 4 && crc1 != jbe32(buf + 0x10)) break;   /* the transaction's crc32 is wrong: it did not reach the disk whole */
+                crc1 = ~0u;
+                cur++;
+                if (pass == 0) end = cur;
+                pos = jr_next(&j, pos, 1);
+                steps++;
+            } else if (type == JBD_REVOKE) {
+                if (j.csum && !jr_sum_at(&j, buf, v->bsize - 4)) break;
+                u32 used = jbe32(buf + 12), w = j.b64 ? 8 : 4;
+                if (used < 16 || used > v->bsize - j.tail) break;
+                if (pass == 1) {
+                    for (u32 o = 16; o + w <= used; o += w) {
+                        u64 b = j.b64 ? ((u64)jbe32(buf + o) << 32 | jbe32(buf + o + 4)) : jbe32(buf + o);
+                        int rc = ov_push(&rv, &nrv, &crv, b, cur);
+                        if (rc) { JRWHY("%s", rc == -E2BIG ? "the journal holds too many revoke records" : "no memory"); goto out; }
+                    }
+                }
+                pos = jr_next(&j, pos, 1);
+                steps++;
+            } else if (type == JBD_DESCRIPTOR) {
+                if (j.csum && !jr_sum_at(&j, buf, v->bsize - 4)) break;
+                if (pass == 0 && v1sum) crc1 = crc32_be(crc1, buf, v->bsize);
+                u32 o = 12, n = 0;
+                bool last = false, bad = false;
+                while (!last) {                                 /* the tags: the volume block of the n-th copy after this descriptor */
+                    if (o + j.tagsz > v->bsize - j.tail || n >= j.maxlen) { bad = true; break; }
+                    const u8 *t = buf + o;
+                    u32 fl = j.csum3 ? jbe32(t + 4) : jbe16(t + 6);
+                    u64 b = jbe32(t) | (j.b64 ? (u64)jbe32(t + 8) << 32 : 0);
+                    u32 sum = j.csum3 ? jbe32(t + 12) : jbe16(t + 4);
+                    o += j.tagsz + ((fl & JBD_TAG_SAME_UUID) ? 0 : 16);
+                    last = (fl & JBD_TAG_LAST) != 0;
+                    n++;
+                    if (pass == 0 && v1sum) {                   /* version 1 sums the copies too */
+                        if (jr_read(&j, jr_next(&j, pos, n), data, NULL)) { bad = true; break; }
+                        crc1 = crc32_be(crc1, data, v->bsize);
+                    }
+                    if (pass != 2) continue;
+                    u64 dpb;
+                    if (jr_read(&j, jr_next(&j, pos, n), data, &dpb)) { bad = true; break; }
+                    if (b >= v->blocks) { v->jr_badsum++; continue; }
+                    if (jr_revoked(rv, nrv, b, cur)) { v->jr_revoked++; continue; }
+                    if (j.csum) {
+                        u8 sq[4] = { (u8)(cur >> 24), (u8)(cur >> 16), (u8)(cur >> 8), (u8)cur };
+                        u32 c = crc32c(crc32c(j.seed, sq, 4), data, v->bsize);
+                        if ((j.csum3 ? c : (c & 0xffff)) != sum) { v->jr_badsum++; continue; }
+                    }
+                    int rc = ov_push(&ov, &nov, &cov, b, dpb | ((fl & JBD_TAG_ESCAPE) ? E4_OV_ESCAPED : 0));
+                    if (rc) { JRWHY("%s", rc == -E2BIG ? "the journal holds more blocks than this driver keeps" : "no memory"); goto out; }
+                }
+                if (bad) {
+                    if (pass == 0) break;                       /* a descriptor that makes no sense ends the log */
+                    JRWHY("the journal's log changed between two readings of it");
+                    goto out;
+                }
+                pos = jr_next(&j, pos, 1 + (u64)n);
+                steps += 1 + (u64)n;
+            } else {
+                break;
+            }
+        }
+        if (pass == 1 && ov_settle(rv, &nrv)) { JRWHY("no memory"); goto out; }
+    }
+    if (ov_settle(ov, &nov)) { JRWHY("no memory"); goto out; }
+    v->ov = ov;
+    v->nov = nov;
+    ov = NULL;
+    v->jr_trans = end - seq;
+    v->jr_blocks = nov;
+    v->jr_done = true;
+    for (u32 i = 0; i < v->nslots; i++) v->slots[i].blk = ~0ull;  /* what was read while the journal was being read is the disk's: read it again */
+out:
+    E4_FREE(j.jf.inl);
+    E4_FREE(buf);
+    E4_FREE(data);
+    E4_FREE(ov);
+    E4_FREE(rv);
 }
 
 int ext4_statfs(Ext4Vol *v, Ext4Stat *out) {

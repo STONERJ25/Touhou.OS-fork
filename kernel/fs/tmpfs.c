@@ -419,8 +419,10 @@ static int tmp_truncate(VNode *v, u64 size) {
 }
 
 /* Shared mappings of a file: hand out the file's own pages (allocated on demand, zero-filled). The mapping takes a page
- * reference, so truncating or deleting the file while it is mapped cannot pull the memory out from under the mapper. */
-static int tmp_mmap_phys(VNode *v, u64 off, paddr_t *phys) {
+ * reference, so truncating or deleting the file while it is mapped cannot pull the memory out from under the mapper.
+ * ref: the reference is taken here, under the lock (the page cache, kernel/mm/pagecache.c: a truncation between the lookup and the
+ * caller's own pmm_get_page could free the page first). */
+static int tmp_page_at(VNode *v, u64 off, paddr_t *phys, bool ref) {
     if (!S_ISREG(v->mode)) return -ENODEV;
     TmpNode *t = v->priv;
     TmpFs *fs = fs_of(v);
@@ -436,10 +438,14 @@ static int tmp_mmap_phys(VNode *v, u64 off, paddr_t *phys) {
             else { t->file.pages[idx] = phys_to_virt(p); g_pages_used++; }
         }
         if (!rc) *phys = virt_to_phys_hhdm(t->file.pages[idx]);
+        if (!rc && ref) pmm_get_page(*phys);
     }
     mutex_unlock(&fs->lock);
     return rc;
 }
+
+static int tmp_mmap_phys(VNode *v, u64 off, paddr_t *phys) { return tmp_page_at(v, off, phys, false); }
+static int tmp_cache_page(VNode *v, u64 off, paddr_t *phys) { return tmp_page_at(v, off, phys, true); }
 
 static ssize_t tmp_readlink(VNode *v, char *buf, size_t n) {
     TmpNode *t = v->priv;
@@ -462,7 +468,7 @@ static void tmp_release(VNode *v) {
 }
 
 static const VNodeOps tmp_ops = {
-    .read = tmp_read, .write = tmp_write, .truncate = tmp_truncate, .mmap_phys = tmp_mmap_phys,
+    .read = tmp_read, .write = tmp_write, .truncate = tmp_truncate, .mmap_phys = tmp_mmap_phys, .cache_page = tmp_cache_page,
     .lookup = tmp_lookup, .create = tmp_create, .mkdir = tmp_mkdir, .symlink = tmp_symlink,
     .link = tmp_link, .unlink = tmp_unlink, .rmdir = tmp_rmdir, .rename = tmp_rename, .readdir = tmp_readdir,
     .readlink = tmp_readlink, .release = tmp_release,

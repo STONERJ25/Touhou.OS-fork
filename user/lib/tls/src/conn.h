@@ -121,6 +121,9 @@ struct TlsConn {
     int fd;
     unsigned flags;
     int timeout_ms;
+    int hs_timeout_ms;                              /* the whole handshake (TlsConfig.handshake_timeout_ms resolved), < 0: no limit */
+    int64_t hs_deadline;                            /* tls_os_monotonic_ms() at which an unfinished handshake fails; 0 until it starts */
+    unsigned long long wire_in;                     /* bytes the socket gave, records and all (the deadline's message says how many came) */
     unsigned suites_mask;
     void (*random)(void *ctx, void *buf, size_t n);
     void *random_ctx;

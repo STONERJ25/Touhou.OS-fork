@@ -52,7 +52,7 @@ Both libraries are static libraries under `user/lib`, linked into every program 
 ```c
 #include <tls.h>
 
-TlsConfig cfg = { 0 };                          /* verify against $SSL_CERT_FILE or /etc/ssl/cacert.pem, 30 s timeout */
+TlsConfig cfg = { 0 };                          /* verify against $SSL_CERT_FILE or /etc/ssl/cacert.pem, 30 s timeout, 60 s for the handshake */
 cfg.alpn = "http/1.1";
 TlsConn *c = tls_connect(fd, "example.org", &cfg);      /* fd: a connected TCP socket; the handshake runs here */
 if (tls_status(c) < 0) {
@@ -106,7 +106,8 @@ partial handshake messages between calls. Rules for the event loop:
 * `tls_write` returns how many bytes it accepted; they may still be queued. `tls_poll_events` includes `POLLOUT` while
   anything is queued, and `tls_flush(c)` returns 0 once it is all on the socket.
 * A read can produce output (the answer to a server's KeyUpdate request): that is why `tls_read` may return `TLS_WANT_WRITE`.
-* Timeouts are the caller's business in this mode (`TlsConfig.timeout_ms` is used only while a blocking call waits).
+* Timeouts are the caller's business in this mode (`TlsConfig.timeout_ms` is used only while a blocking call waits), except the handshake's deadline
+  (`TlsConfig.handshake_timeout_ms`, see "The handshake's deadline"), which every call checks.
 
 ### Trust store
 
@@ -192,9 +193,32 @@ seconds kept `http_get` alive as long as it liked (docs/UPDATE_PULL_REVIEW.md, f
 
 The body stays limited by the silence timeout and by the caller (`on_body` may stop it; `update pull` has a deadline per file). The error is
 `HTTP_E_TIMEOUT` with "did not finish its response header within N s (K bytes of it came)". `tls_set_timeout()` (new in libtls) lets libhttp cut
-each TLS read to what is left. Not covered: each wait *inside* the TLS handshake is cut to the header limit, but a server that trickles handshake
-records can add them up (the handshake has no deadline of its own yet). Tests: `tests/host/test_http_deadline.py` (a byte every 200 ms against a
-1.5 s limit: given up after 1.5 s; a header without end: refused by size or field count within a second; a slow body is not cut).
+each TLS read to what is left. Tests: `tests/host/test_http_deadline.py` (a byte every 200 ms against a 1.5 s limit: given up after 1.5 s; a header
+without end: refused by size or field count within a second; a slow body is not cut).
+
+### The handshake's deadline (2026-11-29, agent `net-2`)
+
+Each wait inside the TLS handshake was cut to the silence timeout, but the waits were not added up: a server that sent its flight a byte every
+100 ms (well inside any silence timeout) held `tls_connect` for as long as it liked, 27 minutes for one 16 KiB record. `TlsConfig.handshake_timeout_ms`
+limits the whole handshake, from the ClientHello to the server's Finished:
+
+| value | meaning |
+|---|---|
+| 0 (the default) | 60 s, or `timeout_ms` when that is longer; no limit when `timeout_ms` is below 0 (a caller that allows silence for ever allows this too) |
+| > 0 | that many milliseconds |
+| < 0 | no limit |
+
+The deadline is a point in time (`tls_os_monotonic_ms()` when the ClientHello goes, plus the limit), so nothing the server sends moves it. A blocking
+handshake cuts each wait to what is left; a non-blocking one (`TLS_NONBLOCK`) is checked at every call of `tls_handshake` (and of `tls_read` /
+`tls_write` before the connection is up), so an event loop that keeps calling ends it on time, and the loop's own poll timeout still decides how long a
+server that sends nothing at all is waited for. The error is `TLS_E_TIMEOUT` with "the handshake did not finish within 1.5 s (N bytes came from the
+server in that time)". **libhttp** passes `HttpOptions.handshake_timeout_ms` (0: what is left of the header deadline when the handshake starts, so the 30 s
+header deadline now covers the handshake exactly; a shorter `tls->handshake_timeout_ms` wins); a late handshake is `HTTP_E_TLS` with
+`tls_error == TLS_E_TIMEOUT`. Tests (`tests/host/test_http_deadline.py`, class `HandshakeDeadline`, a server that announces a 16 KiB handshake record and
+trickles it): blocking and non-blocking, given up after 1.50 s against a 1.5 s deadline, when 20 bytes had come; with no deadline (-1) and a 1 s silence
+timeout the client stays until the server closes after 3 s; the 60 s default does not cut a 3 s trickle; `http_get` with its own value, with only the
+header deadline, with a shorter value in the TLS configuration; a real handshake (Python's `ssl`) fits a 3 s deadline. The QEMU tests `tls_guest_handshakes`,
+`tls_guest_refusals` (a stalling server still says "sent nothing for 3 s") and `tls_guest_ipv6_literal` pass with it.
 
 ## https_get
 

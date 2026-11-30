@@ -5,6 +5,7 @@
  * Written from RFC 4443 (ICMPv6) and RFC 8200 section 8.1 (the pseudo-header checksum).
  */
 #include "net6k.h"
+#include "mld.h"
 #include "netsock.h"
 #include "kernel.h"
 #include "mm.h"
@@ -229,7 +230,10 @@ void icmp6_input(NetDev *d, const u8 *pkt, size_t pktlen, u32 uoff, bool to_tent
     case ND_ROUTER_SOLICIT: case ND_ROUTER_ADVERT: case ND_NEIGHBOR_SOLICIT: case ND_NEIGHBOR_ADVERT: case ND_REDIRECT:
         nd6_input(d, pkt, pktlen, uoff, to_tentative);
         return;
-    default:                                                                 /* MLD queries and the like: nobody here sends reports, so there is nothing to answer */
+    case 130: case 131: case 132: case 143:                                  /* MLD: queries, reports, done (mld.c) */
+        mld_input(d, pkt, pktlen, uoff);
+        return;
+    default:
         return;
     }
 error:

@@ -13,6 +13,7 @@
 #include "tcowdt.h"
 #include "linux.h"
 #include "pollq.h"
+#include "pagecache.h"
 
 extern void syscall_entry(void);
 void machine_poweroff(void);
@@ -163,7 +164,7 @@ static long sys_setabi(TrapFrame *tf) {
 /* alarm(seconds): SIGALRM once, that many seconds from now (0 cancels the alarm); the result is what was left of the previous alarm, in whole seconds rounded up. */
 static long sys_alarm(TrapFrame *tf) {
     Process *p = me();
-    u64 now = uptime_ms(), secs = A0(tf);
+    u64 now = uptime_ms_ceil(), secs = A0(tf);          /* (rounded up: the alarm never comes early, kernel/drivers/timer.c) */
     u64 f = irq_save();
     u64 prev = p->alarm_at;
     long left = prev ? (long)(((prev > now ? prev - now : 0) + 999) / 1000) : 0;
@@ -258,15 +259,9 @@ static long sys_nanosleep(TrapFrame *tf) {
 
 static long sys_clock_gettime(TrapFrame *tf) {
     struct gtimespec ts;
-    if (A0(tf) == CLOCK_MONOTONIC) {
-        u64 ms = uptime_ms();
-        ts.tv_sec = (s64)(ms / 1000);
-        ts.tv_nsec = (s64)(ms % 1000) * 1000000;
-    } else {
-        u64 ms = time_now_ms();
-        ts.tv_sec = (s64)(ms / 1000);
-        ts.tv_nsec = (s64)(ms % 1000) * 1000000;
-    }
+    u64 ns = A0(tf) == CLOCK_MONOTONIC ? uptime_ns() : time_now_ns();          /* (to the nanosecond since the uptime counts the TSC) */
+    ts.tv_sec = (s64)(ns / 1000000000ULL);
+    ts.tv_nsec = (s64)(ns % 1000000000ULL);
     return copy_to_user((void *)A1(tf), &ts, sizeof ts);
 }
 
@@ -364,9 +359,14 @@ static long sys_write(TrapFrame *tf) {
     return rc;
 }
 
+/* Every call that uses the File of a descriptor holds a reference for as long as it does (fd_get_ref ... file_put): the kernel is preemptive, and a sibling thread
+ * that closes the descriptor meanwhile would otherwise free the File under the call (docs/HARDENING.md, third round, "Descriptor references"). */
 static long sys_lseek(TrapFrame *tf) {
-    File *f = fd_get(me(), (int)A0(tf));
-    return f ? vfs_lseek(f, (s64)A1(tf), (int)A2(tf)) : -EBADF;
+    File *f = fd_get_ref(me(), (int)A0(tf));
+    if (!f) return -EBADF;
+    long rc = vfs_lseek(f, (s64)A1(tf), (int)A2(tf));
+    file_put(f);
+    return rc;
 }
 
 static void file_stat(File *f, struct gstat *st) {
@@ -389,26 +389,30 @@ static long sys_stat(TrapFrame *tf) { return do_stat(tf, 0); }
 static long sys_lstat(TrapFrame *tf) { return do_stat(tf, LOOKUP_NOFOLLOW); }
 
 static long sys_fstat(TrapFrame *tf) {
-    File *f = fd_get(me(), (int)A0(tf));
+    File *f = fd_get_ref(me(), (int)A0(tf));
     if (!f) return -EBADF;
     struct gstat st;
     file_stat(f, &st);
+    file_put(f);
     return copy_to_user((void *)A1(tf), &st, sizeof st);
 }
 
 static long sys_readdir(TrapFrame *tf) {
-    File *f = fd_get(me(), (int)A0(tf));
+    File *f = fd_get_ref(me(), (int)A0(tf));
     if (!f) return -EBADF;
     size_t count = A2(tf), done = 0;
     struct gdirent de;
+    long rc = 0;
     while (done < count) {
-        int rc = vfs_readdir(f, &de);
-        if (rc < 0) return done ? (long)done : rc;
-        if (rc == 0) break;
-        if (copy_to_user((struct gdirent *)A1(tf) + done, &de, sizeof de)) return -EFAULT;
+        int r = vfs_readdir(f, &de);
+        if (r < 0) { rc = done ? (long)done : r; break; }
+        if (r == 0) { rc = (long)done; break; }
+        if (copy_to_user((struct gdirent *)A1(tf) + done, &de, sizeof de)) { rc = -EFAULT; break; }
         done++;
+        rc = (long)done;
     }
-    return (long)done;
+    file_put(f);
+    return rc;
 }
 
 #define PATH_CALL(name, expr)                                  \
@@ -566,9 +570,10 @@ static long sys_pipe(TrapFrame *tf) {
     fds[0] = fd_install(me(), r, 0, 0);
     fds[1] = fds[0] >= 0 ? fd_install(me(), w, 0, 0) : -EMFILE;
     if (fds[0] < 0 || fds[1] < 0) {
+        int err = fds[0] < 0 ? fds[0] : fds[1];                     /* EMFILE at the limit, ENOMEM when the table could not grow (it said EMFILE for both) */
         if (fds[0] >= 0) fd_close(me(), fds[0]); else file_put(r);
         file_put(w);
-        return -EMFILE;
+        return err;
     }
     if (copy_to_user((void *)A0(tf), fds, sizeof fds)) {
         fd_close(me(), fds[0]);
@@ -601,18 +606,22 @@ static long sys_fcntl(TrapFrame *tf) {
 }
 
 static long sys_ftruncate(TrapFrame *tf) {
-    File *f = fd_get(me(), (int)A0(tf));
-    return f ? vfs_ftruncate(f, A1(tf)) : -EBADF;
+    File *f = fd_get_ref(me(), (int)A0(tf));
+    if (!f) return -EBADF;
+    long rc = vfs_ftruncate(f, A1(tf));
+    file_put(f);
+    return rc;
 }
 
 static long sys_ioctl(TrapFrame *tf) {
-    File *f = fd_get(me(), (int)A0(tf));
+    File *f = fd_get_ref(me(), (int)A0(tf));
     if (!f) return -EBADF;
     u8 buf[256];
     memset(buf, 0, sizeof buf);
-    if (A2(tf) && user_range_ok((void *)A2(tf), sizeof buf) == false) return -EFAULT;
+    if (A2(tf) && user_range_ok((void *)A2(tf), sizeof buf) == false) { file_put(f); return -EFAULT; }
     if (A2(tf)) copy_from_user(buf, (void *)A2(tf), sizeof buf);       /* best effort: short mappings just read less */
     long rc = vfs_ioctl(f, A1(tf), buf);
+    file_put(f);
     if (rc >= 0 && A2(tf)) copy_to_user((void *)A2(tf), buf, sizeof buf);
     return rc;
 }
@@ -625,7 +634,7 @@ static long sys_poll(TrapFrame *tf) {
     struct gpollfd pfd[64];
     if (copy_from_user(pfd, (void *)A0(tf), nfds * sizeof(struct gpollfd))) return -EFAULT;
     long timeout = (long)A2(tf);
-    u64 nowms = uptime_ms();
+    u64 nowms = uptime_ms_ceil();                                       /* (rounded up: never early, kernel/drivers/timer.c) */
     u64 deadline = timeout < 0 || (u64)timeout >= ~0ULL - nowms ? ~0ULL : nowms + (u64)timeout;
     long ready = pollq_poll(pfd, nfds, deadline, 0);
     if (ready >= 0) copy_to_user((void *)A0(tf), pfd, nfds * sizeof(struct gpollfd));
@@ -656,9 +665,9 @@ static long do_mmap(TrapFrame *tf) {
     u64 off = A5(tf);
     if (!len) return -EINVAL;
     len = ALIGN_UP(len, PAGE_SIZE);
-    File *f = NULL;
+    File *f FILE_REF = NULL;                                /* held for the whole call and put on every return (FILE_REF, vfs.h): the copy below reads it and may sleep */
     if (!(flags & MAP_ANONYMOUS)) {                         /* what can be refused is refused before anything already mapped at a fixed address is replaced */
-        f = fd_get(me(), fd);
+        f = fd_get_ref(me(), fd);
         if (!f || !f->vn) return -EBADF;
         if (!(flags & MAP_SHARED) && (f->flags & O_ACCMODE) == O_WRONLY) return -EACCES;       /* a private mapping reads the file */
         if (off & (PAGE_SIZE - 1)) return -EINVAL;
@@ -696,9 +705,16 @@ static long do_mmap(TrapFrame *tf) {
                 return -ENOMEM;
             }
         }
+        if (S_ISREG(v->mode)) uvm_attach_file(as, addr, f, off, addr);  /* the mapping keeps its file (and a writer's write access: execve gives ETXTBSY meanwhile, as on Linux); no page comes from the cache (file_vend = start) */
         return (long)addr;
     }
     if (!S_ISREG(v->mode)) return -ENODEV;
+    if (pagecache_enabled() && pagecache_lazy_ok(v)) {      /* the page cache (docs/PAGECACHE.md): nothing is read now; each page is the file's shared page until this mapping writes it */
+        int rc = uvm_map(as, addr, len, prot, VMA_FILE);
+        if (!rc) uvm_set_file(as, addr, len, f->path, false, v->mount ? v->mount->id : 0, v->ino, off);
+        if (!rc) uvm_attach_file(as, addr, f, off, addr + len);
+        return rc ? rc : (long)addr;
+    }
     int rc = uvm_map(as, addr, len, prot | PROT_WRITE, VMA_FILE);   /* private copy: fill now, then drop write if not requested */
     if (!rc) uvm_set_file(as, addr, len, f->path, false, v->mount ? v->mount->id : 0, v->ino, off);        /* what /proc/<pid>/maps names the mapping */
     if (!rc) rc = uvm_populate(as, addr, len);

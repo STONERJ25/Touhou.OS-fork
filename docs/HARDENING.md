@@ -18,6 +18,10 @@ checks now, what was found and fixed, how the tools that find such things work (
 | SMAP, `stac`/`clac`, crash tests for SMEP and SMAP | done, tested in QEMU, not yet tried on the Dell (second round: "SMAP and SMEP") |
 | Soft-lockup detector and `panic_on_lockup` | done, tested in QEMU; a hard lockup is the TCO watchdog's (second round: "The lockup detector") |
 | Panic screens that always appear | main has the part that mattered (the panic path switches the console back on, `fbcon_force_on`); the nested-panic and escape-sequence cases are not started ("How to resume", item 5) |
+| Descriptor references in every call that uses a `File`, the `fdrace=N` knob | done, tested in QEMU, deterministic (third round, 2026-11-29: "Descriptor references"); the socket calls of `linux-net-2`'s files are listed there, not changed |
+| Allocation failures on purpose (`failalloc=`, `/proc/failalloc`, `allocfail`) | done, tested in QEMU; found and fixed one leak (third round: "Allocation failures on purpose") |
+| `RLIMIT_NPROC` counts threads; per-user limit on the memory of pipes and `AF_UNIX` sockets | done, tested in QEMU against what Linux does (third round: "Limits") |
+| Hard-lockup detector (a performance-counter NMI) | designed, not built: QEMU's TCG has no performance counters (third round: "The hard-lockup detector") |
 
 ## Warnings and counters
 
@@ -148,7 +152,7 @@ copies them, `execve` keeps them, so the shell's `ulimit` reaches everything it 
 | Resource | Default (soft / hard) | Enforced |
 |----------|----------------------|----------|
 | `RLIMIT_NOFILE` | 1024 / 4096 | `fd_install` (open, pipe, socket, accept, `dup`, `F_DUPFD`) gives `EMFILE`, `dup2` beyond it `EBADF`, `F_DUPFD` from beyond it `EINVAL`, a Linux `poll` with more entries `EINVAL`; the table starts with 64 slots and grows on demand up to 4096 (`FD_HARD_MAX`), so no hard limit above 4096 (`EPERM`, root too). Until 2026-11-24 both values were 64 (docs/COMPAT.md, "Descriptors, FIFOs, signalfd and pidfd") |
-| `RLIMIT_NPROC` | 128 / 128 | `fork` gives `EAGAIN` when the *real user* already has that many processes (zombies count until collected); root is exempt. Half of the 256-slot process table: one user cannot fill it. Threads are not counted: they are limited per process (256) and in all (1024) |
+| `RLIMIT_NPROC` | 128 / 128 | `fork` and thread creation (`SYS_thread_create`, Linux `clone(CLONE_THREAD)`) give `EAGAIN` when the *real user* already has that many tasks: threads count, as on Linux (third round, "Limits"; before it only processes counted), zombies count one until collected; root is exempt. Half of the 256-slot process table: one user cannot fill it, nor take more than an eighth of the 1024 threads. Threads are also limited per process (256) and in all (1024) |
 | `RLIMIT_AS` | unlimited | every `mmap`, `brk` and other `uvm_map` of the running process fails with `ENOMEM` beyond the sum of its mappings (the 8 MiB stack counts at its initial 64 KiB) |
 | `RLIMIT_DATA` | unlimited | the same call, for writable private mappings (heap, anonymous maps, the program's data and bss) |
 | `RLIMIT_STACK` | 8 MiB / unlimited | the page fault handler refuses a stack page deeper than the limit: `SIGSEGV`. The stack region itself is 8 MiB, so a higher limit buys nothing |
@@ -223,7 +227,7 @@ scans and repairs at run time (a stick plugged in later). A user process spinnin
 
 **Not covered: a hard lockup**, a CPU that runs with interrupts off for good. The timer interrupt does not come either, and QEMU has no NMI source to break in with. Today the TCO hardware watchdog ends it
 (the machine restarts when nobody feeds it; the next start's record says "ended without a shutdown or a panic" with the last sign of life, but not why). The next step would be a performance-counter
-NMI (a PC has one; QEMU's TCG does not emulate it) whose handler looks at the same counter and prints where the CPU is. Tests: `hardening2_lockup_is_reported`, `hardening2_lockup_panics_with_panic_on_lockup`,
+NMI (a PC has one; QEMU's TCG does not emulate it) whose handler looks at the same counter and prints where the CPU is: the design is written down in the third round, "The hard-lockup detector". Tests: `hardening2_lockup_is_reported`, `hardening2_lockup_panics_with_panic_on_lockup`,
 `hardening2_lockup_off`, `hardening2_lockup_detector_stays_quiet` (the long legitimate jobs with a 3 s threshold and `panic_on_lockup`).
 
 ## Second round on real hardware: what to try on the Dell
@@ -298,7 +302,9 @@ It prints `SYSFUZZ PASS` or `SYSFUZZ FAIL` and exits 0 or 1 (2 if it could not s
 
 ### What it does not do
 
-* It cannot make kernel allocations fail, so the `ENOMEM` paths are only exercised by accident (see "How to resume": failure injection).
+* It does not make kernel allocations fail by itself. Since the third round the kernel can ("Allocation failures on purpose"): the fuzzer's workers are user 5000, so
+  `python tools/fuzz.py --extra "failalloc=every:50,uid:5000 oom=off" 1` runs a campaign in which every 50th kernel allocation of a worker fails. Not run yet: expect the
+  leak tolerances to need a look, since a worker killed in the middle of a failing call is the case nothing else exercises.
 * There is one CPU, so races are between preempted tasks and threads, never between CPUs.
 * Nothing that needs hardware: block devices, sound and USB device files are not in its path list (only a root run opens `/dev/fb0` and the input device), and nothing arrives from the network except
   what its own sockets send over loopback.
@@ -342,12 +348,12 @@ Known and not fixed. The first four are the ones to do first.
    this seed were vnode miscounts caused by the harness, since fixed. The seed's call sequence changed with that fix, so it may be a different path now. Run
    `python tools/fuzz.py --secs 30 --extra heapdebug 105` first thing: on a failure the tool prints the last `worker N seed S starts` lines, `--only N` replays one of those workers alone with a trace, and
    `build/fuzz-qemu.log` says whether the guest reset itself (the harness runs QEMU with `-d guest_errors,cpu_reset`). If it does hang, that is the case for the lockup detector (below) to catch.
-2. **Borrowed file pointers.** `fd_get` returns a pointer without a reference, and `lseek`, `fstat`, `readdir`, `dup`, `dup2` (which is also racy), `fcntl`, `ftruncate`, `ioctl`, `poll` and `mmap`
-   use it across calls that can sleep, so a thread that closes the descriptor at the wrong moment leaves them with a freed `File`. `fd_get_ref` and `file_put` exist (the sockets use them).
+2. ~~**Borrowed file pointers.**~~ Fixed in the third round ("Descriptor references"): every call in the files of that round holds a reference while it uses the `File`, and `fdrace=N` proves it.
+   Left: the six native socket calls of kernel/net/sockcall.c and `accept4` in kernel/linux/net.c (`linux-net-2`'s files; listed there).
 3. **Range arithmetic in the address space.** `uvm_unmap`, `uvm_protect` and `uvm_populate` add address and length without a wrap check; `do_mmap` populates file mappings eagerly and without a bound
    (a 4 GiB map of a file reads all of it), does not check the file offset for overflow and does not hold a reference to the descriptor. The `exec` loader does not look at a huge `p_memsz` before it starts mapping.
 4. **Other leaks and races on rare paths.** `process_fork`, when it fails late, unlinks the child as if it were at the head of the process list; opening the slave of a pty races with the release of the
-   master; `sys_ptyopen` leaks a vnode when an allocation fails; `sys_pipe` and other `ENOMEM` paths have never run (failure injection would show them).
+   master. (`sys_ptyopen`'s vnode leak was found by the failure injection and fixed in the third round; `sys_pipe` and the other `ENOMEM` paths of the `allocfail` mix now run, see there.)
 5. `vnode_put` still panics on a negative reference count (it could warn). The other `panic()` calls are boot-time failures, the deliberate crash tests, the exit of init, a zombie being scheduled and
    `virt_to_phys` of a pointer that is neither in the direct map nor in the kernel image (a driver bug).
 6. The privilege checks of `SYS_netctl` (interface, route and ARP changes) were not reviewed.
@@ -416,6 +422,152 @@ and gcc, ext4, a word-wise `memcpy`) and `98823c2` (the IPv6 stack). Each was au
   pages afterwards were exactly the 22759 from before; with a slow hog and a worker that needs 64 KiB of fresh memory per round, the worker ran 63131 rounds with no wrong answer; a tmpfs filler got 34 MiB in before `ENOSPC`
   (half of RAM, the 24 MiB initrd included); a 16 MiB process forking 24 children had children ended 4398 pages at a time while the parent got all 24; the lockup report named the task and `spin_forever+0x12` within the 3 s threshold.
 
+## Third round (2026-11-29): descriptor references, allocation failures on purpose, per-user limits
+
+*Branch `agent/hardening-3`.* Everything below runs in QEMU only; nothing of it has run on the Dell.
+
+### Descriptor references
+
+**The rule.** A system call that uses the `File` behind a descriptor holds a reference for as long as it uses it: `fd_get_ref` takes the reference under the table lock, `file_put` drops it
+on every way out. `fd_get` hands out the table's own pointer and nothing else keeps the `File` alive, and the kernel is preemptive (the timer switches tasks in kernel code too), so the window
+is not only "across a sleep": at any instruction between the lookup and the last use a sibling thread can run `close`, whose `file_put` frees the `File`. The old rule (one reference per
+descriptor, calls borrow it) was safe only for single-threaded processes.
+
+**Changed in this round** (docs/FDS_REVIEW.md, finding 3): the native `lseek`, `fstat`, `readdir`, `ftruncate`, `ioctl` and `mmap` (for the whole call: the copy of a private file mapping
+reads the file; `FILE_REF` in vfs.h, a cleanup attribute, puts the reference on each of `do_mmap`'s many returns, so the function's body, which the page-cache work also changes, kept its
+lines), which the Linux personality reaches too (its `lseek` for `SEEK_SET`/`CUR`/`END`, `ftruncate`, the `ioctl` requests it does not handle itself, `mmap`), and in the Linux personality
+`fcntl(F_GETPIPE_SZ/F_SETPIPE_SZ)`, `ioctl(FIONBIO)`, the open of `/dev/ptmx` (`lnx_open_ptmx`) and `pipe2`. **Right before this round**: `read`, `write`, `dup`, `dup2`, the native `fcntl`,
+`poll`, `select` and `epoll` (`pollq` takes a reference per entry), the socket calls of kernel/fs/socket.c (`socket_ref`), every `*at` call (`at_base`), `pread`/`pwrite` and the vectored
+forms, `getdents64`, the Linux `fstat`, `fallocate`, `copy_file_range`, `splice`, `sendfile`, signalfd, pidfd, timerfd, eventfd. **What still calls `fd_get`, and why that is right**: checks
+that a descriptor is open and never touch the `File` (`select`'s first pass, `close_range`, the Linux `fcntl` record locks and seals), and `pidfd_getfd`, which looks into another process's
+table with interrupts off and takes its reference there. **Not changed (`linux-net-2`'s files)**: kernel/net/sockcall.c `sys_sendto` and `sys_recvfrom` (they block: the widest window),
+`sys_getsockname`, `sys_getpeername`, `sys_setsockopt`, `sys_getsockopt`, and kernel/linux/net.c `lnx_accept4` (`nf->flags |= O_NONBLOCK` on a borrowed pointer). Each is the same change.
+
+**The test knob.** `fdrace=N` on the command line (off by default; kernel/sys/process.c): a lookup of descriptor N by a process with more than one thread stops after it has found the
+`File` and before it hands it to its caller, and waits in 1 ms steps (at most 2 s) until another thread has closed the descriptor. Then it logs what it saw and, through the new
+`heap_object_freed` (kernel/mm/heap.c: the object's free marker is in place), warns when the `File` it is about to hand out has been freed: the use after free is reported before it happens.
+`fdrace=N,borrow` makes `fd_get_ref` drop its reference for the window, as the calls did before this round, and refuse the freed `File` afterwards (`EBADF`) instead of using it: the control.
+`user/test/fdrace.c` (kerneltest) makes ten calls on descriptor 100 while its second thread closes it inside the window: the six changed ones and `read`, `write`, `fcntl`, `dup`.
+
+| Test | What it shows |
+|------|---------------|
+| `hardening3_fd_race` | `fdrace=100 heapdebug`: all ten calls give the answer they give without the race (the offset, the size, four directory entries, the cut file, `ENOTTY`, the mapping's bytes, ...); ten windows, each closed by the sibling after 70 to 110 ms with the `File` alive; no lookup without a reference; no warning |
+| `hardening3_fd_race_control` | `fdrace=100,borrow heapdebug`: all ten windows end with the `File` FREED and a warning, and every call answers `EBADF`: without the reference the same interleaving is a use after free in every one of them |
+
+**Mutation check** (once, by hand): with `sys_fstat` back on a borrowed pointer (`fd_get`, no `file_put`), `hardening3_fd_race` fails the way the old kernel would: the window says
+`(borrowed)` and `FREED`, the warning names it, and `fstat` goes on into `vnode_stat` through the freed `File` and takes a #GP with `rax=6b6b6b6b6b6b6b6b` (heapdebug's fill): a kernel panic.
+The closer of `fdrace` waits until the main thread is about to call and then until it is seen asleep in the window (at most 100 ms more), so a host that stalls the guest cannot make it
+close before the lookup.
+
+### Allocation failures on purpose
+
+`failalloc=every:N[,after:M][,count:K][,uid:U]` (kernel/mm/failalloc.c; hooks in `kmalloc` and in the page allocator's `alloc_keep`, so `kzalloc`, `krealloc`, slab refills, `pmm_alloc*`
+and the user class `pmm_alloc_user*` all count). Of the allocations that qualify, the first M succeed, then every Nth fails, K times at most (0: no end). An allocation qualifies when it is
+made with interrupts on (a system call or a kernel thread; never an interrupt handler or a page fault, which run with interrupts off and have no error to give anybody), by a task of a user
+process other than init, with `uid:U` only of a process whose real user id is U, and after the kernel has started (an initcall arms it). The first 8 failures are logged with the caller
+(`[Hardening] failalloc: allocation 35 fails on purpose (failure 7), pid 86 'allocfail', from tmp_create+0xaa`). **`/proc/failalloc`** shows the rule and the counts (`seen`, `failed`), and
+root may write a new rule to it (the counts start again; a text that is not a rule is refused with `EINVAL` and changes nothing) or `off`. The rule, its counts and the switch change
+together with interrupts off, and the hook reads them the same way (a rule half written under a preempted hook would have been a division by zero). With the OOM killer on, a user page that fails on purpose asks the killer for room, so runs that want plain `ENOMEM`
+answers add `oom=off`. Off unless the word is there or root writes a rule: the hooks cost a test of one byte.
+
+**`allocfail`** (`user/test/allocfail.c`, kerneltest) is the mix. A root supervisor runs one round with nothing failing first (what is made once and stays, `/dev/pts`, is then there for both
+looks at `/proc/kstats`), then for each rate R of 2, 3, 5, 7, 11, 17, 31, 67 writes `every:R,uid:5000` to `/proc/failalloc` and starts two workers that become user 5000 and run 12 rounds of:
+fork, `execve` of `/bin/true` in a child, a thread, a pipe and 300 bytes through it, `AF_UNIX` stream and datagram pairs and a message each, an `AF_INET` socket, a file (create, 8 KiB,
+`lseek`, read back, `fstat`, a private mapping, `ftruncate`, unlink), an anonymous mapping, `dup2` to descriptor 300 (the table must grow), `opendir`/`readdir`, a bound `AF_UNIX` server (bind,
+listen, connect, accept, a message each way), a pty pair (`ptyopen`, open the slave, a line through it, `poll`), and tmpfs names (`mkdir`, `link`, `symlink`, `readlink`, `rename`, `rmdir`).
+Every call must work and do its job, or fail with `ENOMEM` (`EAGAIN` for fork and thread creation, `ENOBUFS` for sockets, `ENOSPC` for a tmpfs write: what their manual pages name for no
+memory); an `execve` child may also die of `SIGKILL`/`SIGSEGV` (past the point of no return). The counts per kind of call go to a shared page and are printed. Afterwards files, vnodes, pipes,
+`AF_UNIX` sockets, processes, user threads, kernel stacks, tasks and warnings must equal the first look, the free pages may be 64 short of it (beyond the slabs, which keep their pages, and
+tmpfs) and the heap 64 KiB. Configuration: `rates:2/3/...`, `rounds:N`, `workers:W`, `ops:fork/pty/...` (only these), `verbose`.
+
+**What it found**
+
+| Where | What it did | Fix |
+|-------|-------------|-----|
+| kernel/drivers/pty.c `sys_ptyopen` | when `vnode_alloc` worked and `file_new` did not, the master's vnode was never put: 12 vnodes per run (Open, item 4 had it from reading) | `vnode_put` on that path (one line; the file is not this brief's, nobody else changes it) |
+| user/test/allocfail.c itself | its first versions counted the vnode of its own statistics file and the directory of the round that runs first | the looks are taken with the same files present |
+
+Nothing else: on the final tree no panic, no warning, no wrong answer and no other leak in 18,464 allocations of the workers of which 1,779 failed on purpose (one run; the counts are
+deterministic for the program). Per kind (worked / said no memory): fork 6/189, exec 74/155, thread 117/75, pipe 73/119, stream pair 42/150, datagram pair 90/102, `AF_INET` socket 114/78,
+create 142/192, anonymous map 144/48, table growth 143/49, bound server: socket 165/103, bind 76/43, connect 10/36, accept 10/0; pty 110/82, slave open 87/23; names: mkdir 142/50, link 48/24,
+symlink 57/15, rename 48/24. Read by the way and fixed: `pipe` answered `EMFILE` when the descriptor table could not grow for want of memory (it said `EMFILE` for every failure of
+`fd_install`); it passes the real error on now.
+
+**Not covered**: page faults (a demand-zero or copy-on-write page that fails ends the process with `SIGSEGV`, which is the right answer and needs no test of its own here); interrupt handlers
+and the network stack's receive path; kernel threads (`uid:` and init's exemption keep them out by default); the Linux personality's own calls (the mix is native; most of them end in the
+same code); the fuzzer under failures (see "What it does not do").
+
+### Limits
+
+**`RLIMIT_NPROC` counts threads**, as Linux does. The oracle: a program run in WSL's Linux 6.18 inside a fresh user namespace (`unshare -U -r`, where the count of tasks of the
+(namespace, user) pair starts empty) with the limit at 5 prints "threads created besides the main one: 4, then Resource temporarily unavailable", "fork with 5 tasks alive: Resource
+temporarily unavailable", "after the threads are gone: 4 children forked, then Resource temporarily unavailable"; `limits3` prints the same three lines here. A live process counts its
+threads, a zombie one task until it is collected, a process that `fork` is still making one. `fork`, `SYS_thread_create` and the Linux `clone(CLONE_THREAD)` check it (`EAGAIN`); root is
+exempt; the default stays 128 (kernel/sys/rlimit.c).
+
+**The memory that pipes and `AF_UNIX` sockets hold, per user.** A pipe (its 16 KiB ring lives in a structure the heap serves from a 32 KiB block), a stream connection (two 32 KiB queues and
+the `Conn`: 65,920 bytes) and a datagram that waits in a receive queue (its heap block: a 16 KiB datagram costs 32 KiB) are kernel memory that a program makes by asking, outside its address
+space, so neither `RLIMIT_AS` nor the OOM killer's badness sees it, and a user with 128 processes of 1024 descriptors could pin gigabytes. Each is charged to the real user of the process that
+makes it (the pipe's or the connection's maker, the datagram's sender) and given back when it is freed (`usermem_charge`/`usermem_uncharge`; the charge is recorded in the object, so what goes
+back is what was taken). **The default: 1/16 of the RAM, at least 4 MiB, at most 64 MiB** per user other than root (Linux's `pipe-user-pages-soft` is 64 MiB): 8 MiB in a 128 MiB guest
+(256 pipes, or 127 stream pairs), 32 MiB in 512 MiB, 64 MiB from 1 GiB on; `usermem=KIB` on the command line sets another value. Over the limit `pipe` and `pipe2` fail with `ENFILE` (Linux's
+answer at `pipe-user-pages-hard`), the first open of a FIFO with `ENOMEM` (an open that finds the FIFO's pipe made works), `socketpair` and `connect` of a stream and a datagram's send with
+`ENOBUFS`. Root (real or effective user id 0) and the kernel's own threads are exempt, as for `RLIMIT_NPROC`. The table holds 32 users at a time; the next one is refused until one of them holds
+nothing. `/proc/usermem` shows the limit and what each user holds.
+
+`hardening3_limits` (`user/test/limits3.c`, `kerneltest=limits3 usermem=1024`): the three lines above for user 5000 and none of the limits for root (16 threads, 8 children); with 1 MiB, 32
+pipes then `ENFILE` (the user holds exactly 1 MiB), 15 stream pairs then `ENOBUFS`, 32 datagrams of 16 KiB in 3 pairs nobody reads then `ENOBUFS`; every close gives everything back (0 bytes
+held) and a pipe works again; root makes 100 pipes beyond the limit.
+
+**Stricter than Linux's defaults**: past `pipe-user-pages-soft` Linux makes new pipes smaller (a page or two) instead of refusing them, and its `pipe-user-pages-hard` is 0 (off) unless
+an administrator sets it; here a pipe has one size, so the limit refuses. A user needs more than 2048 pipes at once (on the Dell) to meet it, which takes several processes, since one has
+1024 descriptors by default. Linux has no per-user limit on socket memory either (its limits are per socket and system-wide).
+
+**Not covered**: `AF_INET` socket buffers (kernel/net, `linux-net-2`'s), descriptors in flight in `SCM_RIGHTS` messages, ptys (a ring each, and there are 64 at most in all), epoll, eventfd,
+signalfd and timerfd objects (small and bounded by `RLIMIT_NOFILE`), and kernel memory behind other descriptors. tmpfs is limited as a whole (second round). The 32 KiB block a pipe takes for
+16 KiB of ring is an allocator effect worth a look: a ring in a page of its own and a small header would halve it.
+
+### The hard-lockup detector (design; not built)
+
+A **hard lockup** is a CPU that runs with interrupts off for good: a loop inside an `irq_save` section, a handler that never returns, a wait with interrupts off for something only an interrupt
+could bring. The timer interrupt does not come, so the soft-lockup detector, which runs from the tick, never looks; today the TCO watchdog restarts the machine without saying where it was.
+The way to look anyway is an interrupt that interrupts-off cannot block: an **NMI from the local APIC's performance-monitoring interrupt**. Written from the Intel SDM (vol. 3B, chapters 20
+"Performance Monitoring" and 11 "APIC": the LVT Performance Monitoring Counters register) and to be built in kernel/sched/watchdog.c (the counting), kernel/arch/x86_64/lapic.c (the LVT entry)
+and trap.c (vector 2, which today only logs "NMI received").
+
+1. **Is there a counter?** CPUID leaf 0AH: architectural performance monitoring version (EAX[7:0]) at least 1, at least one general-purpose counter (EAX[15:8]), and the event "unhalted core
+   cycles" available (EBX bit 0 clear). Then a probe: start the counter, spin 1 ms, read it; a counter that stays 0 is a hypervisor that does not pass it through (QEMU's TCG; KVM without a
+   PMU). Without one the detector says so in one line and stays off, and nothing else changes.
+2. **Arm it.** `IA32_PERFEVTSEL0` = event 0x3C, umask 0x00 (unhalted core cycles), USR and OS (bits 16, 17), INT (bit 20), EN (bit 22); `IA32_PMC0` = minus one period (the counter is 48 bits
+   wide on the i5-7500: write the full width through `IA32_A_PMC0` when `IA32_PERF_CAPABILITIES` bit 13 says so, else the 32-bit write sign-extends); `IA32_PERF_GLOBAL_CTRL` bit 0; the APIC's
+   LVT performance counter entry (offset 0x340) with delivery mode NMI (100b), not masked. Unhalted cycles do not run while the idle loop sits in `hlt`, so an idle CPU raises no NMIs at all and
+   a busy one about one per period: 1 s worth of cycles at the TSC frequency is the period.
+3. **The heartbeat.** The tick already counts (`timer_ticks()`); the NMI handler keeps the value it saw at the previous NMI. The same value for `hardlockup.thresh` NMIs in a row (default 10, so
+   about 10 s of a busy CPU on which no tick ran) is a hard lockup.
+4. **The handler.** First the source: `IA32_PERF_GLOBAL_STATUS` bit 0 says PMC0 overflowed; anything else (the chipset's NMI, a parity error) goes to the old line. It must not take a lock,
+   allocate or sleep: it runs on its own IST stack (the double fault has one; an NMI that arrives on a broken stack must not fault again), re-arms (PMC0 again, the overflow bit cleared
+   through `IA32_PERF_GLOBAL_OVF_CTRL`, and the LVT entry unmasked: the CPU masks it when it delivers a PMI). On a lockup it reports like the soft detector (`[Momiji] hard lockup: ...`, the
+   interrupted registers from the NMI's frame, the backtrace through `kprobe_read64`) through the panic path's output (serial, the framebuffer console after `fbcon_force_on`; not the
+   netconsole, whose driver may be the code that locked up) and then panics: `panic_on_hardlockup` is the default, because a CPU that never takes another interrupt will not get better. The
+   panic record and `panic=SECONDS` restart it.
+5. **The other watchdogs.** The TCO timeout must stay longer than the threshold, so the report is written before the restart. The soft detector is unchanged (they look at different things:
+   a task that never yields, a CPU that never takes an interrupt).
+6. **Words**: `hardlockup=off`, `hardlockup.thresh=SECONDS`. **Testing** cannot happen here (no counter in TCG, and QEMU on this PC has no PMU to pass through); on the Dell, a new crash kind
+   (`crash=hardlock`: `cli` and a loop) with `hardlockup.thresh=5` must give the report within about 5 s, then the panic screen and the restart.
+
+### Tests of the third round
+
+`python tools/qemu-slot.py --slots 3 -- python tests/run_all.py hardening3_` (`tests/case_hardening3.py`, five tests, about a minute in all): `hardening3_fd_race`, `hardening3_fd_race_control`,
+`hardening3_allocfail`, `hardening3_allocfail_word` (the word alone arms the rule; `/proc/failalloc` shows it; an ordinary user cannot switch it off), `hardening3_limits`. Passed with
+the round's changes (2026-11-29/30, QEMU): the five `hardening3_` tests, `hardening_exec`, the 19 `hardening2_` tests, `selftest`, all 8 `cow_` tests and `linux_fds_many`. Not run: the other five
+`linux_fds_` tests (`_fifo`, `_signalfd`, `_pidfd`, `_review`, `_native_mkfifo`): WSL, which builds their Linux programs, stopped answering during the run.
+
+**On the Dell** (nothing of this round has run there): `cat /proc/usermem` must say `limit 67108864` (64 MiB: the RAM is more than 1 GiB) and `cat /proc/failalloc` `state: off`. The
+change that a user can feel is `RLIMIT_NPROC`: a session's processes **and threads** together are limited to 128 now (root exempt). In a desktop session as the ordinary user, with the
+usual programs and a threaded one (Python with a thread pool), `ps` and `/proc/<pid>/status` (`Threads:`) give the count; a thread or a fork that fails with "Resource temporarily
+unavailable" is this limit (`ulimit -u` shows it; root can raise it, or `NPROC_DEFAULT` in kernel/sys/rlimit.c is the default to change). `kerneltest=allocfail failalloc=every:7,uid:5000
+oom=off` runs the mix once and powers the machine off with its verdict; not needed there.
+
 ## State when paused
 
 **Merged into main on 2026-11-03** (`integration/2026-11-03p`). Reconciled with main: `kill(-pgid)` and `kill(-1)` use this branch's
@@ -443,7 +595,7 @@ and `oom.c` and `watchdog.c` only hold the counters that `/proc/kstats` shows.
   * ~~Resource exhaustion~~, ~~SMAP~~, ~~the soft-lockup detector~~: done.
   * Panic screens: see below; no code has been written.
   * A test that an ordinary user cannot take init down (`kill(1)`, `kill(-1)`, `setpgid` into init's group, `TIOCSPGRP` of a pty to group 1); the random calls no longer try these.
-  * Failure injection for allocations (a `failalloc=N` command line word), so the fuzzer can reach the `ENOMEM` paths.
+  * ~~Failure injection for allocations (a `failalloc=N` command line word), so the fuzzer can reach the `ENOMEM` paths.~~ Done in the third round (2026-11-29).
 * **Tests run**, all on this machine (`PASS` unless said):
   * after the `execve` work: `hardening_exec`, `shell`, `utest`, `jobctl`, `jobctl_tools`, `apps_cli`, `manual`, `threads_utest`, `pager`;
   * after the groundwork commit: `selftest`, `utest`, `kshell_serial`, `kshell_keyboard`, `desktop_boots`, `jobctl`, `jobctl_tools`, `net_loopback`, `threads_utest`, `threads_selftest`;
@@ -474,7 +626,7 @@ and `oom.c` and `watchdog.c` only hold the counters that `/proc/kstats` shows.
      pixels of the banner colour with the harness's `screendump`, see `tests/debug_pixels.py`), `escape` (panic in the middle of an escape sequence), `nested` (a fault inside the panic text), `badframe`
      (a backtrace from a garbage frame pointer: exercises `__kprobe_fault`), `stack` (kernel stack overflow into the guard page: arrives as a double fault on its own stack), `heapheld` (panic with the heap in a half-updated state).
    * (SMAP, resource exhaustion with the OOM killer and the soft-lockup detector were done in the second round, 2026-11-17: the sections above say how they work and what they do not cover.)
-6. Failure injection: a `failalloc=N` command line word that makes every Nth `kmalloc` and page allocation fail, and a `sysfuzz` option that uses it; this is the way to reach the `ENOMEM` paths (Open, 4).
+6. ~~Failure injection~~: done in the third round (`failalloc=`, `/proc/failalloc`, `allocfail`; "Allocation failures on purpose"). Still to do: a fuzzer campaign with it (`tools/fuzz.py --extra "failalloc=every:50,uid:5000 oom=off"`).
 7. Where things are: `kernel/warn.c`, `kernel/mm/{heap,pmm,vmm,oom}.c`, `kernel/sched/watchdog.c`, `kernel/arch/x86_64/{backtrace.c,kprobe.asm,trap.c,cpu.c}`, `kernel/panic.c`, `kernel/printk.c`,
    `kernel/gfx/fbcon.c`, `kernel/drivers/fbdev.c`, `kernel/sys/{syscalls,exec,signal,uaccess,futex,thread,process}.c`, `kernel/fs/{tmpfs,vfs,pipe,socket}.c`, `kernel/drivers/{tty,pty}.c`, `user/test/*`,
    `user/sbin/init.c` (the `kerneltest=` block), `tools/fuzz.py`, `tests/case_hardening.py`.

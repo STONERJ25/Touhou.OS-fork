@@ -17,6 +17,7 @@ enum { A6_FREE = 0, A6_TENTATIVE, A6_PREFERRED, A6_DEPRECATED, A6_DUPLICATE };
 #define A6F_PERMANENT    0x01               /* set by hand, or the loopback's: no lifetime */
 #define A6F_LINKLOCAL    0x02               /* the link-local address of the card, made from its MAC address */
 #define A6F_SLAAC        0x04               /* made from a prefix of a router advertisement */
+#define A6F_DHCP6        0x08               /* leased by a DHCPv6 server (dhcp6.c), a /128 */
 
 typedef struct Addr6 {
     In6  addr;

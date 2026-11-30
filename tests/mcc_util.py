@@ -49,7 +49,8 @@ def build_host(force=False):
         return exe
     if not have_wsl():
         raise RuntimeError("the host build of mcc needs WSL with gcc (tools/mcc_host.sh)")
-    r = subprocess.run(["wsl.exe", "-e", "bash", wsl_path(ROOT / "tools" / "mcc_host.sh")], capture_output=True, text=True, cwd=ROOT)
+    import wslcap                                           # (a capped scope, one heavy WSL job at a time: tools/wslcap.py)
+    r = wslcap.run(["bash", wsl_path(ROOT / "tools" / "mcc_host.sh")], capture_output=True, text=True, cwd=ROOT)
     if r.returncode != 0:
         raise RuntimeError("host build of mcc failed:\n" + r.stdout + r.stderr)
     return exe
@@ -58,7 +59,8 @@ def build_host(force=False):
 def host(tool, args, cwd=ROOT, input=None, timeout=120):
     """Runs a host tool (mcc, mld, mar) through WSL.  Returns (returncode, stdout, stderr)."""
     env_root = wsl_path(SYSROOT)
-    cmd = ["wsl.exe", "-e", "env", f"MCC_ROOT={env_root}", wsl_path(HOST / tool)] + [str(a) for a in args]
+    import wslcap                                           # (one short run: the cap without the lock)
+    cmd = wslcap.wsl_argv(["env", f"MCC_ROOT={env_root}", wsl_path(HOST / tool)] + [str(a) for a in args])
     r = subprocess.run(cmd, capture_output=True, cwd=cwd, input=input, timeout=timeout)
     return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 

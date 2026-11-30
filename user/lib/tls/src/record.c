@@ -279,7 +279,10 @@ int rec_next(TlsConn *c, int *type, u8 **data, size_t *len) {
             return tls_fail(c, TLS_E_IO, -1, "reading from the socket failed (the server reset the connection?)");
         }
         if (n == 0) c->eof = 1;
-        else c->in_end += (size_t)n;
+        else {
+            c->in_end += (size_t)n;
+            c->wire_in += (unsigned long long)n;
+        }
     }
 }
 

@@ -31,10 +31,10 @@ def build_inputs():
     if sys.platform == "win32":
         p = ORACLE.resolve()
         path = "/mnt/" + p.drive[0].lower() + "/" + "/".join(p.parts[1:])         # C:\Users\x\y -> /mnt/c/Users/x/y (WSL's default mount point)
-        cmd = ["wsl.exe", "-e", "python3", path, "--inputs"]
+        import wslcap                                       # (a capped scope, one heavy WSL job at a time: tools/wslcap.py)
+        r = wslcap.run(["python3", path, "--inputs"], capture_output=True, text=True)
     else:
-        cmd = [sys.executable, str(ORACLE), "--inputs"]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+        r = subprocess.run([sys.executable, str(ORACLE), "--inputs"], capture_output=True, text=True)
     assert r.returncode == 0, f"building the test programs failed:\n{r.stdout}\n{r.stderr}"
 
 

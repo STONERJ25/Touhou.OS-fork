@@ -32,6 +32,7 @@
 #define ENFILE 23
 #define EMFILE 24
 #define ENOTTY 25
+#define ETXTBSY 26                  /* a running program's file opened for writing or truncated, or a file open for writing executed (docs/PAGECACHE.md) */
 #define EFBIG 27
 #define ENOSPC 28
 #define ESPIPE 29

@@ -35,6 +35,20 @@ SOURCE = {"reloc_low": "reloc"}
 CRT = Path("tests/win/crt")
 CRT_SRC = Path("tests/win/crtsrc")
 CRT_PROGRAMS = ["fizzbuzz", "sort", "strings", "deep", "checksum", "teb", "fsops", "threads", "sysfiles"]
+# W4: programs with more than the mini C runtime: name -> (extra objects of tests/win/crt, extra import libraries)
+W4_PROGRAMS = {
+    "tls": (["tlssup"], []),
+    "seh": ([], ["ntdll"]),
+    "dlltest": (["tlssup"], ["helper"]),
+}
+# W4: the test DLLs (tests/win/dllsrc, freestanding, DllMain is the entry): name -> (base, extra objects of tests/win/crt, more lld-link options). All at
+# one base: whichever is loaded second has to be moved. lld-link writes the import library NAME.lib next to NAME.dll.
+DLL_SRC = Path("tests/win/dllsrc")
+DLLS = {
+    "helper": (0x180000000, ["tlssup"], ["/export:helper_secret,@7,NONAME"]),
+    "dynamic": (0x180000000, ["tlssup"], ["/export:dynamic_ordinal,@3,NONAME"]),
+    "fail": (0x180000000, [], []),
+}
 
 
 def tool(name):
@@ -67,7 +81,7 @@ def stale(out, deps):
 def main():
     clang, lld, dlltool = tool("clang"), tool("lld-link"), tool("llvm-dlltool")
     (ROOT / OUT / "obj").mkdir(parents=True, exist_ok=True)
-    for lib in ("kernel32", "user32"):
+    for lib in ("kernel32", "user32", "ntdll"):
         d, l = Path("tests/win") / f"{lib}.def", OUT / f"{lib}.lib"
         if stale(l, [d]):
             run([dlltool, "-m", "i386:x86-64", "-d", d.as_posix(), "-l", l.as_posix()])
@@ -82,20 +96,45 @@ def main():
             run([lld, "/nologo", "/nodefaultlib", "/entry:start", "/subsystem:console", f"/base:{base:#x}", "/fixed:no", "/dynamicbase",
                  f"/out:{exe.as_posix()}", obj.as_posix(), (OUT / "kernel32.lib").as_posix(), *[(OUT / f"{l}.lib").as_posix() for l in libs]])
         print(ROOT / exe)
-    # W2: C programs with main(argc, argv) on the mini C runtime (tests/win/crt): the compiler's stack probes stay on (__chkstk is the runtime's)
+    # W2: C programs with main(argc, argv) on the mini C runtime (tests/win/crt): the compiler's stack probes stay on (__chkstk is the runtime's).
+    # W4: -fasynchronous-unwind-tables, because -ffreestanding turns clang's unwind tables off: without it only the functions with a __try get .pdata,
+    # and every other frame looks like a leaf to an unwinder (Windows' own crashed in the seh test program that way). Every real x64 program has them.
     crt_obj = OUT / "obj" / "crt.obj"
-    flags = ["--target=x86_64-pc-windows-msvc", "-ffreestanding", "-nostdinc", "-fno-builtin", "-fno-stack-protector", "-O1", "-Wall", "-Werror", "-I", CRT.as_posix()]
+    flags = ["--target=x86_64-pc-windows-msvc", "-ffreestanding", "-nostdinc", "-fno-builtin", "-fno-stack-protector", "-fasynchronous-unwind-tables", "-O1",
+             "-Wall", "-Werror", "-I", CRT.as_posix()]
     if stale(crt_obj, [CRT / "crt.c", CRT / "crt.h", Path("tools/make-winprogs.py")]):
         run([clang, *flags, "-c", (CRT / "crt.c").as_posix(), "-o", crt_obj.as_posix()])
-    for name in CRT_PROGRAMS:
+
+    def crt_extra(e):
+        eo = OUT / "obj" / f"crt_{e}.obj"
+        if stale(eo, [CRT / f"{e}.c", CRT / "crt.h", Path("tools/make-winprogs.py")]):
+            run([clang, *flags, "-c", (CRT / f"{e}.c").as_posix(), "-o", eo.as_posix()])
+        return eo
+
+    for name, (base, extra, opts) in DLLS.items():
+        src = DLL_SRC / f"{name}.c"
+        obj = OUT / "obj" / f"dll_{name}.obj"
+        dll = OUT / f"{name}.dll"
+        extra_objs = [crt_extra(e) for e in extra]
+        if stale(obj, [src, DLL_SRC / "dll.h", Path("tools/make-winprogs.py")]):
+            run([clang, *flags, "-I", DLL_SRC.as_posix(), "-c", src.as_posix(), "-o", obj.as_posix()])
+        if stale(dll, [obj, *extra_objs, OUT / "kernel32.lib"]):
+            run([lld, "/nologo", "/nodefaultlib", "/dll", "/entry:DllMain", f"/base:{base:#x}", "/dynamicbase", *opts, f"/out:{dll.as_posix()}",
+                 obj.as_posix(), *[o.as_posix() for o in extra_objs], (OUT / "kernel32.lib").as_posix()])
+        print(ROOT / dll)
+
+    for name in CRT_PROGRAMS + list(W4_PROGRAMS):
+        extra, libs = W4_PROGRAMS.get(name, ([], []))
         src = CRT_SRC / f"{name}.c"
         obj = OUT / "obj" / f"crt_{name}.obj"
         exe = OUT / f"{name}.exe"
+        extra_objs = [crt_extra(e) for e in extra]
         if stale(obj, [src, CRT / "crt.h", Path("tools/make-winprogs.py")]):
             run([clang, *flags, "-c", src.as_posix(), "-o", obj.as_posix()])
-        if stale(exe, [obj, crt_obj, OUT / "kernel32.lib"]):
+        libfiles = [OUT / "kernel32.lib", *[OUT / f"{l}.lib" for l in libs]]
+        if stale(exe, [obj, crt_obj, *extra_objs, *libfiles]):
             run([lld, "/nologo", "/nodefaultlib", "/entry:mainCRTStartup", "/subsystem:console", "/base:0x140000000", "/dynamicbase",
-                 f"/out:{exe.as_posix()}", obj.as_posix(), crt_obj.as_posix(), (OUT / "kernel32.lib").as_posix()])
+                 f"/out:{exe.as_posix()}", obj.as_posix(), crt_obj.as_posix(), *[o.as_posix() for o in extra_objs], *[l.as_posix() for l in libfiles]])
         print(ROOT / exe)
     return 0
 

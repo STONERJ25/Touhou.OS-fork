@@ -410,7 +410,10 @@ static void t_modes(void) {
     gid_t gid = st.st_gid;
     CHECK(chmod(P("mode.txt"), cur) == 0, "chmod to the current mode succeeds");
     if (getuid() != 0) {
-        CHECK(chown(P("mode.txt"), uid, gid) < 0 && errno == EPERM, "only root may chown");
+        /* the owner may "chown" to itself and to its own group, as on Linux (vfs_chown_allowed since 2026-11-29); giving the file away takes root */
+        CHECK(chown(P("mode.txt"), uid, gid) == 0, "the owner may chown to its own uid and group");
+        errno = 0;
+        CHECK(chown(P("mode.txt"), uid == 0 ? 1 : 0, gid) < 0 && errno == EPERM, "only root may give a file to another user");
     } else {
         CHECK(chown(P("mode.txt"), uid, gid) == 0, "chown to the current owner succeeds");
         CHECK(chown(P("mode.txt"), (uid_t)-1, (gid_t)-1) == 0, "chown -1 -1 succeeds");

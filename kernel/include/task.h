@@ -87,7 +87,7 @@ extern Task *g_current;
 
 void  sched_init(void);
 void  sched_start_idle(void);                       /* turns the boot context into the idle task */
-void  sched_tick(void);                             /* from the timer interrupt */
+void  sched_tick(u32 charge);                       /* from the timer interrupt; charge: ticks of CPU time it stands for (timer.c) */
 void  schedule(void);
 void  task_on_trap_return(TrapFrame *tf);
 void  task_print_current(void);

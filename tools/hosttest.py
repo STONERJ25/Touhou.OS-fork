@@ -30,7 +30,12 @@ def main(argv):
     wsl_root = f"/mnt/{drive}/" + str(ROOT)[3:].replace("\\", "/")
     quoted = " ".join("'" + a.replace("'", "'\\''") + "'" for a in args)
     script = f"cd '{wsl_root}' && TOUHOU_NASM=\"$PWD/tests/host/nasm-wsl.sh\" PYTHONUNBUFFERED=1 python3 -m unittest {quoted}"
-    return subprocess.call([wsl, "-d", os.environ.get("TOUHOU_WSL_DISTRO", "Ubuntu"), "-e", "sh", "-c", script])
+    import wslcap                                           # (a capped scope, one heavy WSL job at a time, enough free memory: tools/wslcap.py)
+    try:
+        return wslcap.call(["sh", "-c", script], distro=os.environ.get("TOUHOU_WSL_DISTRO", "Ubuntu"))
+    except RuntimeError as e:
+        print(f"hosttest: {e}", file=sys.stderr)
+        return 75
 
 
 if __name__ == "__main__":

@@ -188,13 +188,32 @@ _Static_assert(sizeof(struct lnx_rt_sigframe) == 440, "rt_sigframe");
 #define MXCSR_MASK   0xFFBFu
 
 /* An interrupted system call is started again after the handler (the frame is built so that sigreturn lands on the syscall instruction with the number back
- * in rax) when the handler asked for SA_RESTART and the call is one that sleeps for something that may still come. The others fail with EINTR, as in Linux
- * (signal(7): nanosleep, poll, futex, sigtimedwait and the like are never restarted). */
-static bool restartable(u64 nr) {
-    switch (nr) {
-    case LNX_read: case LNX_write: case LNX_readv: case LNX_writev: case LNX_pread64: case LNX_pwrite64:
-    case LNX_wait4: case LNX_waitid: case LNX_open: case LNX_openat:
+ * in rax) when the handler asked for SA_RESTART and the call is one of those signal(7) lists under "Interruption of system calls and library functions by
+ * signal handlers" as restarted -- the calls for which Linux's code says ERESTARTSYS:
+ *   read, readv, write, writev and their positioned forms on a slow file (a pipe, FIFO, socket, terminal, eventfd, timerfd, signalfd: a disk never sleeps
+ *   here, so it is never interrupted); open of a FIFO; wait4 and waitid; ioctl; getrandom; the socket calls accept, accept4, connect, recvfrom, recvmsg,
+ *   recvmmsg, sendto, sendmsg and sendmmsg; futex FUTEX_WAIT and FUTEX_WAIT_BITSET without a time limit (with one Linux keeps a restart block, which a
+ *   handler turns into EINTR: ERESTART_RESTARTBLOCK).
+ * A socket that has a time limit for the direction the call waits in (SO_RCVTIMEO for the receiving calls and accept, SO_SNDTIMEO for the sending ones and
+ * connect) is the exception: Linux's sock_intr_errno gives EINTR then, and so does a read or write of such a socket. Everything else -- poll, ppoll, select,
+ * pselect6, epoll_wait and epoll_pwait, nanosleep and clock_nanosleep, pause, rt_sigsuspend, rt_sigtimedwait -- fails with EINTR whatever the handler asked
+ * for, as on Linux (ERESTARTNOHAND, ERESTART_RESTARTBLOCK, or a plain EINTR). The arguments are still in the frame (nothing on the way changed them), so the
+ * descriptor and the futex operation can be looked at here. */
+static bool restartable(const TrapFrame *tf) {
+    int fd = (int)A0(tf);
+    switch (tf->error) {
+    case LNX_read: case LNX_readv: case LNX_pread64: case LNX_preadv: case LNX_preadv2:
+    case LNX_recvfrom: case LNX_recvmsg: case LNX_recvmmsg: case LNX_accept: case LNX_accept4:
+        return !lnx_sock_timed(fd, false);
+    case LNX_write: case LNX_writev: case LNX_pwrite64: case LNX_pwritev: case LNX_pwritev2:
+    case LNX_sendto: case LNX_sendmsg: case LNX_sendmmsg: case LNX_connect:
+        return !lnx_sock_timed(fd, true);
+    case LNX_wait4: case LNX_waitid: case LNX_open: case LNX_openat: case LNX_creat: case LNX_ioctl: case LNX_getrandom:
         return true;
+    case LNX_futex: {
+        int cmd = (int)A1(tf) & LNX_FUTEX_CMD_MASK;
+        return (cmd == LNX_FUTEX_WAIT || cmd == LNX_FUTEX_WAIT_BITSET) && !A3(tf);
+    }
     default:
         return false;
     }
@@ -212,7 +231,7 @@ int linux_signal_frame(TrapFrame *tf, int sig, struct gsigaction *act, u64 oldma
     Task *t = current;
     if (!(act->flags & LNX_SA_RESTORER) || !act->restorer) return -EFAULT;        /* x86-64 needs the restorer; the C library always supplies it */
 
-    if (tf->vector == 0x80 && (long)tf->rax == -EINTR && (act->flags & LNX_SA_RESTART) && restartable(tf->error)) {
+    if (tf->vector == 0x80 && (long)tf->rax == -EINTR && (act->flags & LNX_SA_RESTART) && restartable(tf)) {
         tf->rip -= 2;                                   /* the syscall instruction */
         tf->rax = tf->error;                            /* its number, saved by the dispatcher */
     }

@@ -352,6 +352,9 @@ APPLET(free) {
     else printf("%-8s %10s %10lu\n", "Kernel:", "", heap / div);
     if (human) printf("%-8s %10s %10s\n", "Tmpfs:", "", kb_format_size(tmp * 1024ull, a, sizeof a));
     else printf("%-8s %10s %10lu\n", "Tmpfs:", "", tmp / div);
+    unsigned long cache = meminfo("Cached");                    /* the page cache of files on disks (docs/PAGECACHE.md): mostly given back when memory runs short */
+    if (human) printf("%-8s %10s %10s\n", "Cache:", "", kb_format_size(cache * 1024ull, a, sizeof a));
+    else printf("%-8s %10s %10lu\n", "Cache:", "", cache / div);
     return 0;
 }
 

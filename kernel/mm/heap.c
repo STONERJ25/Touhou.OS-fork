@@ -62,6 +62,7 @@ static bool refill(int c) {
 void *kmalloc(size_t n) {
     if (n == 0) n = 1;
     if (n > KMALLOC_MAX) return NULL;
+    if (failalloc_hit(__builtin_return_address(0))) return NULL;        /* failalloc= on the command line (kernel/mm/failalloc.c): this one fails on purpose */
     if (n <= 2048) {
         int c = class_for(n);
         u64 f = irq_save();
@@ -179,3 +180,15 @@ void *krealloc(void *ptr, size_t n) {
 
 u64 heap_bytes_in_use(void) { return g_in_use; }
 u64 heap_slab_pages(void) { return g_slab_pages; }
+
+/* True when p is a heap object that is free at this moment: a small object whose free marker is in place, or a large block that is no longer marked large. For the checks
+ * of the kind "has this been freed under me" (the fdrace knob, kernel/sys/process.c); it reads, it never changes anything. */
+bool heap_object_freed(const void *p) {
+    if (!p || (u64)p < g_hhdm) return false;
+    Page *pg = pmm_page(virt_to_phys_hhdm((void *)p));
+    if (!pg) return false;
+    u64 f = irq_save();
+    bool freed = (pg->flags & PG_SLAB) ? ((void *const *)p)[1] == (void *)free_mark(p) : !(pg->flags & PG_LARGE);
+    irq_restore(f);
+    return freed;
+}

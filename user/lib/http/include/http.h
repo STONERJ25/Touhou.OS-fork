@@ -144,6 +144,9 @@ typedef struct HttpOptions {
     int header_timeout_ms;      /* from the connection to the end of the response header, the TLS handshake and the request included,
                                    in total: 0: 30 s. The body is then limited by timeout_ms of silence and by the caller. */
     size_t max_header_bytes;    /* status line and header fields together: 0: 64 KiB (HTTP_E_TOO_BIG beyond it) */
+    int handshake_timeout_ms;   /* the TLS handshake alone, in total (TlsConfig.handshake_timeout_ms): 0: what is left of header_timeout_ms
+                                   when it starts (the handshake is part of the header's deadline); a shorter value of tls->handshake_timeout_ms
+                                   wins. A late handshake is HTTP_E_TLS with tls_error TLS_E_TIMEOUT. */
 } HttpOptions;
 
 struct HttpResult {

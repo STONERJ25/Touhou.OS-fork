@@ -6,6 +6,7 @@
 #include "arch.h"
 #include "initcall.h"
 #include "process.h"
+#include "pagecache.h"
 
 const Cred g_root_cred = { 0, 0 };
 
@@ -63,6 +64,7 @@ void vnode_put(VNode *v) {
     irq_restore(f);
     if (r > 0) return;
     if (r < 0) panic("vnode_put: refcount underflow (ino %lu)", (unsigned long)v->ino);
+    if (v->pcache) pagecache_release(v);                                /* the cached pages of the file (kernel/mm/pagecache.c) */
     if (v->ops && v->ops->release) v->ops->release(v);
     __atomic_fetch_sub(&g_nvnodes, 1, __ATOMIC_RELAXED);
     u64 lf = irq_save();
@@ -427,6 +429,37 @@ File *file_new(VNode *v, int flags, const FileOps *fops, void *priv) {
     return f;
 }
 
+/* Write access and running programs, the rule of open(2), truncate(2) and execve(2) (ETXTBSY): VNode.writecount > 0 counts the open files that may write the file (and
+ * the shared writable mappings that keep one of them), < 0 the address spaces that run it as their program (AddrSpace.exe_deny, kernel/sys/exec.c). With the page cache a
+ * running program's pages come from its file as they are touched (docs/PAGECACHE.md), so the file must not change under it. */
+int vfs_get_write_access(VNode *v) {
+    u64 fl = irq_save();
+    int rc = v->writecount < 0 ? -ETXTBSY : 0;
+    if (!rc) v->writecount++;
+    irq_restore(fl);
+    return rc;
+}
+
+void vfs_put_write_access(VNode *v) {
+    u64 fl = irq_save();
+    if (v->writecount > 0) v->writecount--;
+    irq_restore(fl);
+}
+
+int vfs_deny_write_access(VNode *v) {
+    u64 fl = irq_save();
+    int rc = v->writecount > 0 ? -ETXTBSY : 0;
+    if (!rc) v->writecount--;
+    irq_restore(fl);
+    return rc;
+}
+
+void vfs_allow_write_access(VNode *v) {
+    u64 fl = irq_save();
+    if (v->writecount < 0) v->writecount++;
+    irq_restore(fl);
+}
+
 void file_get(File *f) {
     u64 fl = irq_save();
     f->refs++;
@@ -442,6 +475,7 @@ void file_put(File *f) {
     if (f->poll_watch) pollq_file_released(f);                       /* an epoll set watching this file lets go of it before it goes */
     if (f->fops && f->fops->close) f->fops->close(f);
     else if (f->vn && f->vn->ops && f->vn->ops->closed) f->vn->ops->closed(f->vn, f);
+    if (f->writer && f->vn) vfs_put_write_access(f->vn);
     if (f->vn) vnode_put(f->vn);
     kfree(f->path);
     __atomic_fetch_sub(&g_nfiles, 1, __ATOMIC_RELAXED);
@@ -464,6 +498,41 @@ int vfs_open(const char *path, int flags, u32 mode, const Cred *c, VNode *cwd, F
     return vfs_open_root(NULL, path, flags, mode, c, cwd, out);
 }
 
+/* open(2): O_CREAT without O_EXCL through a symbolic link whose target does not exist creates the file the link names (`ln -s missing link; touch link` makes
+ * `missing`). When the last component of path is such a link, *out gets the path to create: the link's text, a relative one taken from the link's directory,
+ * through at most 8 links in a row. -ENOENT when the last component is no symbolic link (the ordinary create), -ELOOP after 8. The ShrineC session found the
+ * old EEXIST on 2026-11-30. */
+static int dangling_target(VNode *root, const char *path, VNode *cwd, const Cred *c, char *out, size_t cap) {
+    char cur[PATH_MAX];
+    if (strlcpy(cur, path, sizeof cur) >= sizeof cur) return -ENAMETOOLONG;
+    for (int hops = 0; ; hops++) {
+        VNode *l = NULL;
+        if (vfs_lookup_root(root, cur, cwd, c, LOOKUP_NOFOLLOW, &l) != 0) break;      /* the last name is not there: create it under this path */
+        if (!S_ISLNK(l->mode)) { vnode_put(l); if (!hops) return -ENOENT; break; }       /* (the name exists: the create below says EEXIST) */
+        if (hops >= 8) { vnode_put(l); return -ELOOP; }
+        char target[PATH_MAX];
+        ssize_t n = l->ops->readlink ? l->ops->readlink(l, target, sizeof target - 1) : -EINVAL;
+        vnode_put(l);
+        if (n <= 0) return n < 0 ? (int)n : -ENOENT;
+        target[n] = 0;
+        char next[PATH_MAX] = "";
+        if (target[0] != '/') {                                         /* relative to the directory that holds the link */
+            char *slash = strrchr(cur, '/');
+            if (slash) {
+                size_t dn = (size_t)(slash - cur) + 1;
+                if (dn >= sizeof next) return -ENAMETOOLONG;
+                memcpy(next, cur, dn);
+                next[dn] = 0;
+            }
+        }
+        if (strlcat(next, target, sizeof next) >= sizeof next) return -ENAMETOOLONG;
+        strcpy(cur, next);
+        if (hops == 0 && strcmp(cur, path) == 0) return -ELOOP;
+    }
+    if (strlcpy(out, cur, cap) >= cap) return -ENAMETOOLONG;
+    return strcmp(cur, path) == 0 ? -ENOENT : 0;
+}
+
 int vfs_open_root(VNode *root, const char *path, int flags, u32 mode, const Cred *c, VNode *cwd, File **out) {
     VNode *v = NULL;
     int rc = vfs_lookup_root(root, path, cwd, c, (flags & O_NOFOLLOW) ? LOOKUP_NOFOLLOW : 0, &v);
@@ -471,7 +540,14 @@ int vfs_open_root(VNode *root, const char *path, int flags, u32 mode, const Cred
     if (rc == -ENOENT && (flags & O_CREAT)) {
         VNode *dir;
         char name[GNAME_MAX + 1];
-        rc = lookup_parent_root(root, path, cwd, c, &dir, name);
+        char made[PATH_MAX];
+        const char *where = path;
+        if (!(flags & (O_EXCL | O_NOFOLLOW))) {                       /* a dangling symbolic link: create the file it names (O_EXCL keeps EEXIST, O_NOFOLLOW ELOOP) */
+            int d = dangling_target(root, path, cwd, c, made, sizeof made);
+            if (d == 0) where = made;
+            else if (d != -ENOENT) return d;
+        }
+        rc = lookup_parent_root(root, where, cwd, c, &dir, name);
         if (rc) return rc;
         rc = vfs_access(dir, c, W_OK | X_OK);
         if (rc == 0 && !dir->ops->create) rc = -EPERM;
@@ -494,11 +570,15 @@ int vfs_open_root(VNode *root, const char *path, int flags, u32 mode, const Cred
     if (S_ISDIR(v->mode) && (flags & O_ACCMODE) != O_RDONLY) { vnode_put(v); return -EISDIR; }
     if ((flags & O_DIRECTORY) && !S_ISDIR(v->mode)) { vnode_put(v); return -ENOTDIR; }
     if (S_ISLNK(v->mode)) { vnode_put(v); return -ELOOP; }
-    if ((flags & O_TRUNC) && S_ISREG(v->mode) && v->ops->truncate) v->ops->truncate(v, 0);
+    bool writer = S_ISREG(v->mode) && (flags & O_ACCMODE) != O_RDONLY;   /* write access is held for the file's life; for O_TRUNC alone only during the truncation */
+    if ((writer || ((flags & O_TRUNC) && S_ISREG(v->mode))) && vfs_get_write_access(v)) { vnode_put(v); return -ETXTBSY; }     /* a running program's file */
+    if ((flags & O_TRUNC) && S_ISREG(v->mode) && v->ops->truncate && !v->ops->truncate(v, 0)) pagecache_truncated(v, 0);
+    if (!writer && (flags & O_TRUNC) && S_ISREG(v->mode)) vfs_put_write_access(v);
 
     if (S_ISFIFO(v->mode)) return fifo_open(v, flags, out);           /* a named pipe: its opens meet in one pipe (kernel/fs/pipe.c) */
     File *f = file_new(v, flags, NULL, NULL);
-    if (!f) { vnode_put(v); return -ENOMEM; }
+    if (!f) { if (writer) vfs_put_write_access(v); vnode_put(v); return -ENOMEM; }
+    f->writer = writer;
     if (v->ops->opened) v->ops->opened(v, f);
     *out = f;
     return 0;
@@ -522,7 +602,9 @@ ssize_t vfs_write(File *f, const void *buf, size_t n) {
     if (S_ISDIR(v->mode)) return -EISDIR;
     if (!v->ops->write) return -EINVAL;
     if ((f->flags & O_APPEND) && S_ISREG(v->mode)) f->off = v->size;
-    ssize_t r = v->ops->write(v, f, buf, n, f->off);
+    u64 at = f->off;
+    ssize_t r = v->ops->write(v, f, buf, n, at);
+    if (r > 0 && v->pcache) pagecache_wrote(v, at, buf, (size_t)r);    /* mapped pages of the file show the new bytes (kernel/mm/pagecache.c) */
     if (r > 0 && (S_ISREG(v->mode) || S_ISBLK(v->mode))) f->off += (u64)r;
     return r;
 }
@@ -564,7 +646,9 @@ WaitQueue *vfs_pollwq(File *f) {
 int vfs_ftruncate(File *f, u64 size) {
     if ((f->flags & O_ACCMODE) == O_RDONLY) return -EBADF;
     if (!S_ISREG(f->vn->mode) || !f->vn->ops->truncate) return -EINVAL;
-    return f->vn->ops->truncate(f->vn, size);
+    int rc = f->vn->ops->truncate(f->vn, size);
+    if (!rc) pagecache_truncated(f->vn, size);
+    return rc;
 }
 
 int vfs_readdir(File *f, struct gdirent *out) {
@@ -762,7 +846,12 @@ int vfs_truncate(const char *path, u64 size, const Cred *c, VNode *cwd) {
     if (rc) return rc;
     if (S_ISDIR(v->mode)) rc = -EISDIR;
     else if (vfs_access(v, c, W_OK)) rc = -EACCES;
-    else rc = v->ops->truncate ? v->ops->truncate(v, size) : -EINVAL;
+    else if (vfs_get_write_access(v)) rc = -ETXTBSY;                  /* truncate(2): a running program's file */
+    else {
+        rc = v->ops->truncate ? v->ops->truncate(v, size) : -EINVAL;
+        vfs_put_write_access(v);
+    }
+    if (!rc) pagecache_truncated(v, size);
     vnode_put(v);
     return rc;
 }

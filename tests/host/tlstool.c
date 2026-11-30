@@ -485,6 +485,7 @@ static void do_connect(void) {
     if ((v = opt("noaesni")) && atoi(v)) cfg.flags |= TLS_NO_AESNI;
     if ((v = opt("requireclock")) && atoi(v)) cfg.flags |= TLS_REQUIRE_CLOCK;
     if ((v = opt("timeout"))) cfg.timeout_ms = atoi(v);
+    if ((v = opt("hstimeout"))) cfg.handshake_timeout_ms = atoi(v);
     if ((v = opt("seed"))) { seed = strtoull(v, NULL, 10) | 1; cfg.random = det_random; cfg.random_ctx = &seed; }
     tls_set_time((v = opt("time")) ? strtoll(v, NULL, 10) : 0);
     int fd = tcp_connect(host, port);
@@ -748,6 +749,8 @@ static void http_commands(void) {
             else if (!strncmp(a, "timeout=", 8)) o.timeout_ms = atoi(a + 8);
             else if (!strncmp(a, "ctimeout=", 9)) o.connect_timeout_ms = atoi(a + 9);
             else if (!strncmp(a, "htimeout=", 9)) o.header_timeout_ms = atoi(a + 9);
+            else if (!strncmp(a, "hstimeout=", 10)) o.handshake_timeout_ms = atoi(a + 10);
+            else if (!strncmp(a, "tlshstimeout=", 13)) tc.handshake_timeout_ms = atoi(a + 13);
             else if (!strncmp(a, "maxheader=", 10)) o.max_header_bytes = (size_t)atoi(a + 10);
             else if (!strcmp(a, "nodecode=1")) o.no_decode = 1;
             else if (!strncmp(a, "time=", 5)) tls_set_time(strtoll(a + 5, NULL, 10));

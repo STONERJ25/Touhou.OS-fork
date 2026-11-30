@@ -12,6 +12,7 @@
 #include "cmdline.h"
 #include "process.h"
 #include "linux.h"
+#include "pagecache.h"
 
 typedef size_t (*GenFn)(char *buf, size_t cap);
 
@@ -43,9 +44,10 @@ static size_t gen_meminfo(char *b, size_t cap) {
     u64 tmp;
     tmpfs_stats(&tmp);
     return (size_t)snprintf(b, cap,
-        "MemTotal:     %8lu kB\nMemFree:      %8lu kB\nMemUsed:      %8lu kB\nHeapInUse:    %8lu kB\nTmpfs:        %8lu kB\n",
+        "MemTotal:     %8lu kB\nMemFree:      %8lu kB\nMemUsed:      %8lu kB\nHeapInUse:    %8lu kB\nTmpfs:        %8lu kB\nCached:       %8lu kB\nReclaimable:  %8lu kB\n",
         (unsigned long)total, (unsigned long)free, (unsigned long)(total - free),
-        (unsigned long)(heap_bytes_in_use() >> 10), (unsigned long)(tmp * 4));
+        (unsigned long)(heap_bytes_in_use() >> 10), (unsigned long)(tmp * 4),
+        (unsigned long)(pagecache_pages() * 4), (unsigned long)(pagecache_unmapped_pages() * 4));     /* the page cache of the disks' files (docs/PAGECACHE.md); tmpfs is its own cache */
 }
 
 static size_t gen_cpuinfo(char *b, size_t cap) {

@@ -7,6 +7,8 @@
 void rtc_init(void);
 u64  time_now_sec(void);                /* Unix time, UTC */
 u64  time_now_ms(void);
+u64  time_now_ns(void);                 /* the same in nanoseconds (the uptime counts the TSC, so the digits below a millisecond are real) */
+u64  time_base_ms(void);                /* the wall clock at uptime 0: changes only when somebody sets the clock */
 void time_set_ms(u64 ms);               /* set the kernel's wall clock (the clock chip is untouched) */
 u64  rtc_read_raw(void);                /* the clock chip's calendar fields, read as if they were UTC */
 void rtc_write_raw(u64 epoch);          /* store the calendar fields of epoch in the clock chip */

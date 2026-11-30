@@ -50,7 +50,10 @@ def shell(cmd, **kw):
     if not wsl:
         raise RuntimeError("no wsl.exe: install WSL with a distribution that has gcc, or run the tests on Linux")
     quoted = " ".join("'" + a.replace("'", "'\\''") + "'" for a in cmd)
-    return subprocess.run([wsl, "-d", os.environ.get("TOUHOU_WSL_DISTRO", "Ubuntu"), "-e", "sh", "-c", quoted], **kw)
+    if str(REPO / "tools") not in sys.path:
+        sys.path.insert(0, str(REPO / "tools"))
+    import wslcap                                           # (a capped scope, one heavy WSL job at a time: tools/wslcap.py)
+    return wslcap.run(["sh", "-c", quoted], distro=os.environ.get("TOUHOU_WSL_DISTRO", "Ubuntu"), **kw)
 
 
 def tool_sources():

@@ -32,6 +32,7 @@ long lnx_fchownat(TrapFrame *tf);
 long lnx_utimensat(TrapFrame *tf);
 long lnx_linkat(TrapFrame *tf);
 long lnx_noxattr(TrapFrame *tf);
+long lnx_getxattr(TrapFrame *tf), lnx_lgetxattr(TrapFrame *tf), lnx_fgetxattr(TrapFrame *tf), lnx_listxattr(TrapFrame *tf), lnx_llistxattr(TrapFrame *tf), lnx_flistxattr(TrapFrame *tf);
 long lnx_hint(TrapFrame *tf);
 long lnx_getpgrp(TrapFrame *tf);
 long lnx_getsid(TrapFrame *tf);
@@ -58,6 +59,7 @@ long lnx_recvmsg(TrapFrame *tf);
 long lnx_sendmmsg(TrapFrame *tf);
 long lnx_recvmmsg(TrapFrame *tf);
 long lnx_sendfile(TrapFrame *tf);
+bool lnx_sock_timed(int fd, bool sending);  /* a socket with SO_SNDTIMEO (sending) or SO_RCVTIMEO set: its calls are never restarted after a handler (signal.c) */
 
 /* kernel/linux/epoll.c: the calls that wait for events, on the readiness interface of kernel/include/pollq.h */
 long lnx_poll(TrapFrame *tf);

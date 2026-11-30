@@ -97,6 +97,8 @@ HOSTED_PROGRAMS.update({                            # descriptors beyond 64, FIF
     "fds_stress": ([], {}),                         # threads growing one descriptor table while they fork
 })
 HOSTED_PROGRAMS.update({"cow_mem": ([], {}), "cow_threads": ([], {}), "cow_vfork": ([], {})})      # what a fork shares (docs/COW.md, tests/case_cow.py)
+HOSTED_PROGRAMS.update({"pc_map": ([], {}), "pc_txtbsy": ([], {})})     # the page cache, the zero page, ETXTBSY (docs/PAGECACHE.md, tests/case_pagecache.py)
+HOSTED_PROGRAMS.update({"net2_seqpacket": ([], {}), "net2_cmsg": ([], {}), "net2_restart": ([], {})})      # SOCK_SEQPACKET, control messages, SA_RESTART (tests/case_linux_net2.py)
 HOSTED_PROGRAMS.update({                            # the Linux view of /proc as facts about its formats, static and dynamic (tests/case_linux_proc.py)
     "proc_probe": (["alpha", "beta"], {"FOO": "bar"}),
     "dyn_proc_probe": (["alpha", "beta"], {"FOO": "bar"}),

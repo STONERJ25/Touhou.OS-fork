@@ -19,6 +19,7 @@ import re
 import shutil
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -41,11 +42,12 @@ def wsl_path(p):
 def linux(cmd, root=False, check=True, **kw):
     """Runs a shell command line in Linux: directly on Linux, in WSL's Ubuntu on Windows."""
     if os.name == "nt":
-        wsl = shutil.which("wsl.exe") or "wsl.exe"
-        argv = [wsl, "-d", os.environ.get("TOUHOU_WSL_DISTRO", "Ubuntu"), *(["-u", "root"] if root else []), "-e", "sh", "-c", cmd]
-    else:
-        argv = ["sh", "-c", cmd]
-    return subprocess.run(argv, check=check, **kw)
+        if str(HERE.parent.parent / "tools") not in sys.path:
+            sys.path.insert(0, str(HERE.parent.parent / "tools"))
+        import wslcap                                       # (a capped scope, one heavy WSL job at a time, enough free memory: tools/wslcap.py)
+        with wslcap.heavy():
+            return subprocess.run(wslcap.wsl_argv(["sh", "-c", cmd], os.environ.get("TOUHOU_WSL_DISTRO", "Ubuntu"), "root" if root else None), check=check, **kw)
+    return subprocess.run(["sh", "-c", cmd], check=check, **kw)
 
 
 def have_tools():
@@ -142,10 +144,16 @@ class Ctx:
         self.cmds = []
         self.over = {}                                   # path -> fields that replace the source tree's
         self.add = {}                                    # path -> entries the source tree does not have
+        self.xattrs = {}                                 # path -> {name: value hex} set by debugfs after mke2fs
 
     def sif(self, path, field, value, **expect):
         self.cmds.append(f"set_inode_field {path} {field} {value}")
         self.over.setdefault(path, {}).update(expect)
+
+    def ea(self, path, name, value):
+        """An attribute the source tree cannot carry (trusted.*, security.*): set by debugfs, and added to the manifest's attributes of the path."""
+        self.cmds.append(f"ea_set {path} {name} {value.decode()}")
+        self.xattrs.setdefault(path, {})[name] = value.hex()
 
     def mknod(self, path, kind, major, minor, mode):
         d, name = path.rsplit("/", 1)
@@ -327,6 +335,70 @@ def tree_many_small(root, rnd, ctx):
     tree_many(root, rnd, ctx, 6000)                      # 6000 names of about 30 bytes: a directory of more than 128 KiB, where the name index of the parser starts
 
 
+def tree_many_100k(root, rnd, ctx):
+    tree_many(root, rnd, ctx, 100_000)                   # the measurement of a lookup in a directory of 100 000 entries (docs/EXT4.md, "Speed")
+
+
+HASH_NAMES = ["a", "ab", "abc", "abcd", "abcde", "x" * 16, "y" * 17, "z" * 31, "w" * 32, "v" * 33, "u" * 255, "é", "éé" * 20, "フ" * 40, "ﾌｧｲﾙ", "\x7f\x01", "Ünïcødé-ñame",
+              "UPPER", "MiXeD.CaSe", "dot.", ".dotfirst", "with space", "€" * 70, "a" * 254 + "é"[:1]]
+
+
+def tree_hashed(root, rnd, ctx):
+    """A directory of 3000 names for the hash tree: lengths 1 to 255, ASCII and UTF-8 (bytes above 0x7f hash differently when read as signed or unsigned numbers), names that share
+    long prefixes; with 1 KiB blocks it needs an index of two levels. And a small directory next to it (one block: no tree)."""
+    d = Path(root) / "h"
+    d.mkdir()
+    names = set()
+    for n in HASH_NAMES:
+        names.add(n[:255] if len(n.encode()) <= 255 else n[:60])
+    alphabet = "abcdefghijklmnopqrstuvwxyz0123456789-_.éüフ€"
+    while len(names) < 3000:
+        k = rnd.choice((1, 2, 3, 5, 8, 13, 20, 31, 32, 33, 47, 64, 100, 200))
+        s = "".join(rnd.choice(alphabet) for _ in range(k))
+        if s in (".", "..") or len(s.encode()) > 255:
+            continue
+        names.add(s)
+    for i, n in enumerate(sorted(names)):
+        (d / n).write_bytes(b"%d\n" % i if i % 7 == 0 else b"")
+    put(root, "/small/one", b"1\n")
+    put(root, "/small/two", b"2\n")
+
+
+def tree_xattr(root, rnd, ctx):
+    """Extended attributes as Linux sets them on the source tree (user.* by the owner, ACLs through system.posix_acl_*), which mke2fs -d copies: small values in the inode, a value too
+    big for the inode (in the attribute block), many attributes on one file, attributes on a directory; trusted.* and security.* (only root may set them on the source) are made with
+    debugfs's ea_set after mke2fs, and the manifest is told."""
+    put(root, "/plain", b"no attributes\n")
+    p = put(root, "/small", b"small attributes\n")
+    os.setxattr(p, "user.colour", b"red")
+    os.setxattr(p, "user.empty", b"")
+    small_blocks = ctx.bsize < 4096                                # everything of one file must fit in one attribute block
+    p = put(root, "/big", b"a big attribute\n")
+    os.setxattr(p, "user.big", bytes(range(256)) * (2 if small_blocks else 12))     # 512 or 3072 bytes: not in a 256-byte inode
+    os.setxattr(p, "user.small", b"s")
+    p = put(root, "/many", b"many attributes\n")
+    for i in range(10 if small_blocks else 40):
+        os.setxattr(p, f"user.attr{i:02d}", (b"value-%d-" % i) * (1 + i % 5))
+    d = Path(root) / "adir"
+    d.mkdir()
+    os.setxattr(d, "user.dir", b"on a directory")
+    p = put(root, "/acl", b"a file with an access ACL\n", 0o640)
+    # POSIX ACL, the attribute format (version 2; entries tag, perm, id): user::rw-, user:1234:r--, group::r--, group:2345:rw-, mask::rw-, other::---
+    acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", t, perm, i) for t, perm, i in
+                                         ((1, 6, 0xFFFFFFFF), (2, 4, 1234), (4, 4, 0xFFFFFFFF), (8, 6, 2345), (0x10, 6, 0xFFFFFFFF), (0x20, 0, 0xFFFFFFFF)))
+    os.setxattr(p, "system.posix_acl_access", acl)
+    d = Path(root) / "acldir"
+    d.mkdir()
+    dacl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", t, perm, i) for t, perm, i in ((1, 7, 0xFFFFFFFF), (4, 5, 0xFFFFFFFF), (0x20, 5, 0xFFFFFFFF)))
+    os.setxattr(d, "system.posix_acl_default", dacl)
+    put(root, "/acldir/inherits", b"made in a directory with a default ACL\n")
+    os.symlink("plain", Path(root) / "link")
+    put(root, "/secured", b"security and trusted attributes\n")
+    ctx.ea("/secured", "security.label", b"system_u:object_r:etc_t")
+    ctx.ea("/secured", "trusted.note", b"for-roots-eyes")
+    ctx.ea("/plain", "trusted.other", b"t")
+
+
 # ---------------------------------------------------------------------------------------------- profiles
 
 # name: size, mke2fs arguments (everything except -d, the image and the size), source trees, post-processing (debugfs commands: a function of nothing)
@@ -369,11 +441,24 @@ PROFILES = {
     "ext2_nosparse": dict(size=40 * MIB, mkfs=["-t", "ext2", "-b", "1024", "-O", "^sparse_super,^resize_inode", "-L", "nosparse", "-N", "512"], trees=["basic"]),
     "ext4_sparse2": dict(size=32 * MIB, mkfs=["-t", "ext4", "-b", "2048", "-O", "sparse_super2,^resize_inode,^has_journal", "-L", "sparse2", "-N", "512"], trees=["basic"]),
     "ext4_isize1024": dict(size=32 * MIB, mkfs=["-t", "ext4", "-b", "4096", "-I", "1024", "-O", "^has_journal", "-L", "isize1024", "-N", "512"], trees=["basic"]),
+    # the hash tree with each of the six hash functions: mke2fs -d makes the tree, then the superblock's default hash and its signedness flag are set and e2fsck -D builds every
+    # index again with them (`rehash`); 1 KiB blocks, so that 3000 names need an index of two levels
+    "hash_legacy": dict(size=24 * MIB, mkfs=["-t", "ext4", "-b", "1024", "-O", "^has_journal", "-L", "hash-legacy", "-N", "4000"], trees=["hashed"], rehash=("legacy", False)),
+    "hash_halfmd4": dict(size=24 * MIB, mkfs=["-t", "ext4", "-b", "1024", "-O", "^has_journal", "-L", "hash-halfmd4", "-N", "4000"], trees=["hashed"], rehash=("half_md4", False)),
+    "hash_tea": dict(size=24 * MIB, mkfs=["-t", "ext4", "-b", "1024", "-O", "^has_journal", "-L", "hash-tea", "-N", "4000"], trees=["hashed"], rehash=("tea", False)),
+    "hash_legacy_u": dict(size=24 * MIB, mkfs=["-t", "ext4", "-b", "1024", "-O", "^has_journal", "-L", "hash-legacy-u", "-N", "4000"], trees=["hashed"], rehash=("legacy", True)),
+    "hash_halfmd4_u": dict(size=24 * MIB, mkfs=["-t", "ext4", "-b", "1024", "-O", "^has_journal", "-L", "hash-halfmd4-u", "-N", "4000"], trees=["hashed"], rehash=("half_md4", True)),
+    "hash_tea_u": dict(size=24 * MIB, mkfs=["-t", "ext4", "-b", "1024", "-O", "^has_journal", "-L", "hash-tea-u", "-N", "4000"], trees=["hashed"], rehash=("tea", True)),
+    # one directory of 100 000 entries (the lookup measurement of docs/EXT4.md)
+    "ext4_dir100k": dict(size=192 * MIB, mkfs=["-t", "ext4", "-b", "4096", "-O", "^has_journal", "-N", "110000", "-L", "dir100k"], trees=["many_100k"]),
+    # extended attributes and ACLs: in 256-byte inodes and in blocks, and with 128-byte inodes (no room in the inode: everything in blocks)
+    "ext4_xattr": dict(size=16 * MIB, mkfs=["-t", "ext4", "-b", "4096", "-O", "^has_journal", "-I", "256", "-L", "xattr", "-N", "512"], trees=["xattr"]),
+    "ext4_xattr_128": dict(size=16 * MIB, mkfs=["-t", "ext4", "-b", "1024", "-O", "^has_journal,^metadata_csum", "-I", "128", "-L", "xattr128", "-N", "512"], trees=["xattr"]),
     "ext4_featuremix": dict(size=32 * MIB, mkfs=["-t", "ext4", "-b", "4096", "-O", "mmp,large_dir,ea_inode,metadata_csum_seed,casefold,orphan_file,fast_commit,stable_inodes,verity",
                                                  "-L", "featuremix", "-N", "512"], extended="encoding=utf8", trees=["basic"]),
 }
 
-TREES = {"many_small": tree_many_small, "speed": tree_speed,"basic": tree_basic, "indirect": tree_indirect, "names": tree_names, "types": tree_types, "many": tree_many, "big": tree_big, "fragmented": tree_fragmented, "inline": tree_inline}
+TREES = {"many_100k": tree_many_100k, "hashed": tree_hashed, "xattr": tree_xattr, "many_small": tree_many_small, "speed": tree_speed,"basic": tree_basic, "indirect": tree_indirect, "names": tree_names, "types": tree_types, "many": tree_many, "big": tree_big, "fragmented": tree_fragmented, "inline": tree_inline}
 
 
 def kind_of(mode):
@@ -408,6 +493,12 @@ def manifest_of(src):
                 e["size"] = None
             else:
                 e["size"] = 0
+            try:                                         # extended attributes (ACLs in the attribute format, version 2), as Linux hands them out for the source tree
+                names = os.listxattr(p, follow_symlinks=False)
+            except OSError:
+                names = []
+            if names:
+                e["xattrs"] = {n: os.getxattr(p, n, follow_symlinks=False).hex() for n in sorted(names)}
             files[rel] = e
     return files
 
@@ -476,14 +567,79 @@ def build_in(profile, outdir):
         shutil.rmtree(work, ignore_errors=True)
     if ctx.cmds:
         debugfs_commands(img, ctx.cmds)
+    if spec.get("rehash"):                               # every directory index made again with another hash function (and signedness)
+        alg, unsigned = spec["rehash"]
+        debugfs_commands(img, [f"ssv def_hash_version {alg}", f"ssv flags {2 if unsigned else 1}"])
+        r = subprocess.run(["e2fsck", "-fyD", str(img)], capture_output=True, text=True)
+        if r.returncode > 2:
+            raise RuntimeError(f"e2fsck -D failed for {profile}: {r.stdout}{r.stderr}")
     for path, fields in ctx.over.items():
         files[path].update(fields)
+    for path, attrs in ctx.xattrs.items():
+        files[path].setdefault("xattrs", {}).update(attrs)
+        files[path]["xattrs"] = dict(sorted(files[path]["xattrs"].items()))
     files.update(ctx.add)
     fsck = subprocess.run(["e2fsck", "-fn", str(img)], capture_output=True, text=True)
     manifest = dict(profile=profile, files=files, fsck_status=fsck.returncode, fsck_output=fsck.stdout + fsck.stderr, uuid=UUID, size=spec["size"], mkfs=spec["mkfs"])
     (outdir / f"{profile}.json").write_text(json.dumps(manifest, indent=0))
     (outdir / f"{profile}.gen").write_text(profile_hash(profile))
     return manifest
+
+
+def lpath(p):
+    """A path as the Linux side sees it."""
+    return wsl_path(p) if os.name == "nt" else str(p)
+
+
+JBD_MAGIC = bytes.fromhex("c03b3998")
+
+
+def add_transactions(img, csum="v3", tag="j"):
+    """Puts four transactions into the journal of the volume `img` with debugfs's journal writer (e2fsprogs' own jbd2 code), and marks the volume as needing recovery:
+    T1 (committed) gives the first block of /hello.txt a new content that starts with the journal's magic number (stored escaped), T2 (committed) changes the first block of
+    /text.txt, T3 (committed) revokes that block again, T4 changes /dir/f05.txt and is never committed. csum: "none", "v2" or "v3" (the journal's checksums). Returns the three
+    contents {path: bytes of the block}."""
+    img = Path(img)
+    bs = None
+    r = linux(f"dumpe2fs -h {sh_quote(lpath(img))} 2>/dev/null | grep '^Block size:'", check=False, capture_output=True, text=True)
+    bs = int(r.stdout.split()[-1])
+
+    def bmap(path):
+        r = linux(f"debugfs -R {sh_quote(f'bmap {path} 0')} {sh_quote(lpath(img))} 2>/dev/null", check=False, capture_output=True, text=True)
+        return int(r.stdout.split()[-1])
+
+    b1, b2, b3 = bmap("/hello.txt"), bmap("/text.txt"), bmap("/dir/f05.txt")
+    contents = {"/hello.txt": (JBD_MAGIC + b" hello from the journal, transaction one\n").ljust(bs, b"\x01"),
+                "/text.txt": b"text from transaction two, revoked by three\n".ljust(bs, b"\x02"),
+                "/dir/f05.txt": b"never committed\n".ljust(bs, b"\x03")}
+    files = {}
+    for k, (path, data) in enumerate(contents.items()):
+        f = img.parent / f"{img.stem}-{tag}-{k}.bin"
+        f.write_bytes(data)
+        files[path] = lpath(f)
+    jo = "jo" + {"none": "", "v2": " -c -v 2", "v3": " -c -v 3"}[csum]
+    cmds = [jo, f"jw -b {b1} {files['/hello.txt']}", f"jw -b {b2} {files['/text.txt']}", f"jw -r {b2} {files['/text.txt']}", f"jw -b {b3} -c {files['/dir/f05.txt']}", "jc"]
+    cf = img.parent / f"{img.stem}-{tag}.cmd"
+    cf.write_text("\n".join(cmds) + "\n")
+    r = linux(f"debugfs -w -f {sh_quote(lpath(cf))} {sh_quote(lpath(img))}", check=False, capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError(f"debugfs journal writes failed: {r.stdout}{r.stderr}")
+    r = linux(f"dumpe2fs -h {sh_quote(lpath(img))} 2>/dev/null", check=False, capture_output=True, text=True)
+    if "needs_recovery" not in r.stdout:
+        linux(f"debugfs -w -R 'feature needs_recovery' {sh_quote(lpath(img))}", check=False, capture_output=True, text=True)
+    return contents
+
+
+def build_probe(outdir):
+    """outdir/xattrprobe: tests/host/xattrprobe.c as a static Linux program (gcc -static in Linux), made again when the source is newer."""
+    src, out = HERE / "xattrprobe.c", Path(outdir) / "xattrprobe"
+    if out.exists() and out.stat().st_mtime >= src.stat().st_mtime:
+        return out
+    Path(outdir).mkdir(parents=True, exist_ok=True)
+    r = linux(f"gcc -static -O1 -o {sh_quote(lpath(out))} {sh_quote(lpath(src))}", check=False, capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError(f"cannot build xattrprobe: {r.stdout}{r.stderr}")
+    return out
 
 
 def ensure(outdir, profiles):

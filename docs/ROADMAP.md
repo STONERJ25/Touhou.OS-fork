@@ -63,4 +63,6 @@ since 2026-11-03; see the project notes.)
 - [ ] SMP (the other cores are idle), IOAPIC/MSI instead of polling
 - [ ] Japanese text (a double-width bitmap font for kana and common kanji)
 - [ ] self-hosting toolchain: userland rebuilt by `make` + `mcc` + `mas` inside the OS is done; the kernel (needs named sections, a no-SSE mode and a kernel layout in `mld`) and the libraries other than libgap are not ([SELFHOST.md](SELFHOST.md))
-- [ ] PC-98 emulator for the user's own game copies (see ASSETS.md)
+- [x] PC-98 emulator for the user's own game copies (see ASSETS.md): the five games run on its 386 model, TH01's first stage plays, and it is a desktop application ([PC98](PC98.md), [PC98_APP](PC98_APP.md)); next: the games played through on real hardware
+- [ ] Linux programs, next: a page cache that outlives the last close for disk files, the remaining calls of [COMPAT](COMPAT.md)
+- [ ] Windows programs, next: C++ exceptions and Microsoft's static C runtime, then graphical programs ([WINDOWS](WINDOWS.md))

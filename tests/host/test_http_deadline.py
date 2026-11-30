@@ -2,7 +2,8 @@
 """Host tests for libhttp's whole-request limits (docs/UPDATE_PULL_REVIEW.md, finding 7): the silence timeout starts again with
 every byte, so a server that sends its response header one byte at a time kept a fetch alive for as long as it liked. http_get
 now has a deadline for the whole header (HttpOptions.header_timeout_ms, 30 s by default) and a limit for its size
-(max_header_bytes, 64 KiB by default); the tests make both small so that nothing waits a minute.
+(max_header_bytes, 64 KiB by default); the tests make both small so that nothing waits a minute. The same holds one level down for the TLS
+handshake (class HandshakeDeadline): libtls's TlsConfig.handshake_timeout_ms limits the whole handshake, and libhttp passes it.
 
     python tools/hosttest.py discover -s tests/host -p "test_http_deadline.py" -v
 
@@ -132,6 +133,127 @@ class HttpDeadline(unittest.TestCase):
     def test_the_deadline_does_not_cut_a_body(self):
         r, took, _ = self.fetch(slow_body, timeout=10000, htimeout=600)
         self.assertEqual((r["rc"], r["status"], r["body_len"]), (0, 200, 5), r)
+
+
+class TrickleTls(threading.Thread):
+    """A 'TLS server' that reads the ClientHello, announces a 16 KiB handshake record and then sends its contents one byte every
+    100 ms: every byte is well inside the client's silence timeout, and the record would take 27 minutes. `limit` bytes, then it
+    closes (so that a test of the client without a deadline still ends)."""
+
+    def __init__(self, limit=None):
+        super().__init__(daemon=True)
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(2)
+        self.sock.settimeout(10)
+        self.port = self.sock.getsockname()[1]
+        self.stop = threading.Event()
+        self.sent, self.limit = 0, limit
+        self.start()
+
+    def run(self):
+        try:
+            c, _ = self.sock.accept()
+        except OSError:
+            return
+        try:
+            c.settimeout(5)
+            c.recv(4096)                                                # the ClientHello (or most of it)
+            c.sendall(bytes([22, 3, 3, 0x40, 0x00]))                    # handshake record, TLS 1.2 framing, 16384 bytes
+            self.sent = 5
+            while not self.stop.is_set() and (self.limit is None or self.sent < self.limit):
+                c.sendall(b"\x02" if self.sent == 5 else b"\x00")
+                self.sent += 1
+                time.sleep(0.1)
+        except OSError:
+            pass
+        finally:
+            c.close()
+
+    def close(self):
+        self.stop.set()
+        self.join(5)
+        self.sock.close()
+
+
+class HandshakeDeadline(unittest.TestCase):
+    """libtls's TlsConfig.handshake_timeout_ms: the whole handshake in total, whatever the silence timeout says (2026-11-29). Before,
+    each wait of the handshake was limited, the sum of them was not: a server that trickled its flight held the client for ever."""
+
+    @classmethod
+    def setUpClass(cls):
+        tv.build_tool()
+
+    def trickle(self, fn, limit=None):
+        srv = TrickleTls(limit)
+        try:
+            t0 = time.monotonic()
+            r = fn(srv.port)
+            return r, time.monotonic() - t0, srv
+        finally:
+            srv.close()
+
+    def test_a_trickled_handshake_is_given_up_at_its_deadline(self):
+        for nb in (0, 1):
+            with self.subTest(nonblock=nb):
+                r, took, srv = self.trickle(lambda p: tv.connect(p, insecure=1, timeout=10000, hstimeout=1500, nonblock=nb))
+                self.assertEqual(r["err"], "TIMEOUT", r["lines"])
+                self.assertIn("the handshake did not finish within 1.5 s", r["message"])
+                self.assertGreater(took, 1.4)
+                self.assertLess(took, 3.5, "the handshake outlived its deadline")
+                self.assertGreater(srv.sent, 10)                         # bytes came all the time: silence was not the reason
+                print(f"     nonblock={nb}: a handshake byte every 100 ms against a 1.5 s deadline: given up after {took:.2f} s, "
+                      f"{srv.sent} bytes had come")
+
+    def test_without_a_deadline_the_silence_timeout_never_fires(self):
+        """What the deadline is for: with none (-1) and a 1 s silence timeout, the client stays as long as the server likes (here: until
+        it closes after 3 s, which the client sees as the end of the connection, not as a timeout)."""
+        r, took, srv = self.trickle(lambda p: tv.connect(p, insecure=1, timeout=1000, hstimeout=-1), limit=35)
+        self.assertIn(r["err"], ("EOF", "TRUNCATED"), r["lines"])
+        self.assertGreater(took, 2.8)
+
+    def test_the_default_deadline_follows_a_longer_silence_timeout(self):
+        """0 is 60 s, or the silence timeout when that is longer: a 1 s silence timeout keeps the 60 s default, so a 3 s trickle
+        is not cut (the server closes first)."""
+        r, took, _ = self.trickle(lambda p: tv.connect(p, insecure=1, timeout=1000), limit=35)
+        self.assertIn(r["err"], ("EOF", "TRUNCATED"), r["lines"])
+
+    def test_http_get_gives_the_handshake_its_own_deadline(self):
+        r, took, _ = self.trickle(lambda p: tv.http_get(f"https://127.0.0.1:{p}/", insecure=1, timeout=10000, htimeout=20000, hstimeout=1500))
+        self.assertEqual((r["rc"], r["tls_error"]), (-103, -13), r)    # HTTP_E_TLS, TLS_E_TIMEOUT
+        self.assertIn("the handshake did not finish within 1.5 s", r["error"])
+        self.assertLess(took, 3.5)
+
+    def test_http_gets_header_deadline_covers_the_handshake(self):
+        """Without hstimeout the handshake ends where the header's deadline does: 1.5 s in all, not 1.5 s per wait."""
+        r, took, _ = self.trickle(lambda p: tv.http_get(f"https://127.0.0.1:{p}/", insecure=1, timeout=10000, htimeout=1500))
+        self.assertEqual((r["rc"], r["tls_error"]), (-103, -13), r)
+        self.assertIn("the handshake did not finish within 1.", r["error"])
+        self.assertGreater(took, 1.3)
+        self.assertLess(took, 3.5)
+
+    def test_a_shorter_tls_config_value_wins(self):
+        r, took, _ = self.trickle(lambda p: tv.http_get(f"https://127.0.0.1:{p}/", insecure=1, timeout=10000, htimeout=20000,
+                                                         hstimeout=5000, tlshstimeout=1000))
+        self.assertEqual(r["tls_error"], -13, r)
+        self.assertIn("within 1.0 s", r["error"])
+        self.assertLess(took, 3)
+
+    @unittest.skipUnless(tv.HAVE_CRYPTO, "needs cryptography")
+    def test_a_real_handshake_fits_a_short_deadline(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            pki = tv.Pki(d)
+
+            def handler(s):
+                s.recv(100)
+                s.sendall(b"deadline ok\n")
+                s.unwrap()
+            srv = tv.PySslServer(*pki.files("ec"), handler)
+            r = tv.connect(srv.port, ca=pki.ca, time=tv.NOW_TS, send=tv.GET, readall=1, timeout=10000, hstimeout=3000)
+            srv.join(30)
+            self.assertEqual(r["rc"], 0, r["lines"])
+            self.assertTrue(r["read"].startswith("12 "), r["lines"])
 
 
 if __name__ == "__main__":

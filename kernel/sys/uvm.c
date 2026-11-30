@@ -5,6 +5,7 @@
 #include "cpuinfo.h"
 #include "fb.h"
 #include "cmdline.h"
+#include "pagecache.h"
 
 u64 pte_flags_for(u32 prot, u32 vflags) {
     u64 f = (prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) ? PTE_U : 0;       /* PROT_NONE: a page that is there but that user code may not touch (a guard page that was already in use) */
@@ -41,14 +42,30 @@ static void vmafile_put(VmaFile *f) {
 
 static void vma_free(Vma *v) {
     vmafile_put(v->file);
+    if (v->mfile) file_put(v->mfile);
     kfree(v);
 }
 
+/* Also the page cache's side (docs/PAGECACHE.md): the piece fills its pages from the same file, up to the same virtual address (pieces keep their addresses; mremap moves
+ * file_vend itself). */
 void uvm_copy_file(Vma *to, const Vma *from) {
     to->file = from->file;
-    if (!to->file) return;
-    __atomic_add_fetch(&to->file->refs, 1, __ATOMIC_RELAXED);
+    to->mfile = from->mfile;
+    to->file_vend = from->file_vend;
+    if (to->mfile) file_get(to->mfile);
+    if (!to->file && !to->mfile) return;
+    if (to->file) __atomic_add_fetch(&to->file->refs, 1, __ATOMIC_RELAXED);
     to->file_off = from->file_off + (to->start - from->start);
+}
+
+void uvm_attach_file(AddrSpace *as, u64 addr, File *f, u64 off, u64 vend) {
+    Vma *v = vma_find(as, addr);
+    if (!v || v->start != addr || !f) return;
+    file_get(f);
+    if (v->mfile) file_put(v->mfile);
+    v->mfile = f;
+    v->file_off = off;
+    v->file_vend = MIN(vend, v->end);
 }
 
 void uvm_set_file(AddrSpace *as, u64 addr, u64 len, const char *path, bool canonical, u64 dev, u64 ino, u64 off) {
@@ -239,6 +256,10 @@ int uvm_clone(AddrSpace *dst, const AddrSpace *src) {
     dst->brk_start = src->brk_start;
     dst->brk = src->brk;
     dst->mmap_next = src->mmap_next;
+    if (src->exe_deny && !vfs_deny_write_access(src->exe_deny)) {        /* the child runs the same program: its file stays closed to writers (cannot fail: src denies already) */
+        vnode_get(src->exe_deny);
+        dst->exe_deny = src->exe_deny;
+    }
     bool can_sleep = (read_rflags() & RFLAGS_IF) != 0;
     bool cow = uvm_cow_enabled();
     for (Vma *v = src->vmas; v; v = v->next) {
@@ -260,7 +281,9 @@ int uvm_clone(AddrSpace *dst, const AddrSpace *src) {
             /* Shared, read-only and marked in both address spaces. Also a page of a read-only mapping (the program text): nothing is copied for it either, and a later
              * mprotect(PROT_WRITE) finds the mark. The exception is a page some thread sleeps on in a futex: the wait list knows the word by its physical address, so
              * that page must stay the parent's own (kernel/sys/futex.c); the child gets a copy at once, as every page did before. */
-            if (cow && pmm_page_managed(sp) && !futex_page_has_waiters(sp)) {
+            /* A page that is marked already (a page of the page cache, the zero page, a page an earlier fork shares) is shared with cow=off too: its owners copy it at
+             * their first write whatever the switch says (docs/PAGECACHE.md). */
+            if ((cow || (fl & PTE_COW)) && pmm_page_managed(sp) && !futex_page_has_waiters(sp)) {
                 u64 nfl = (fl & ~(PTE_W | PTE_A | PTE_D)) | PTE_COW;
                 if (vmm_map(dst->pml4, va, sp, nfl)) return -ENOMEM;
                 pmm_get_page(sp);
@@ -278,7 +301,12 @@ int uvm_clone(AddrSpace *dst, const AddrSpace *src) {
 }
 
 void uvm_destroy(AddrSpace *as) {
-    if (!as->pml4) return;
+    if (!as->pml4) return;                                  /* (also a vfork child's copy once the parent has its address space back: the parent still runs the program) */
+    if (as->exe_deny) {                                     /* the program is no longer run by this address space: writers may open its file again */
+        vfs_allow_write_access(as->exe_deny);
+        vnode_put(as->exe_deny);
+        as->exe_deny = NULL;
+    }
     for (Vma *v = as->vmas; v; ) {
         Vma *next = v->next;
         if (v->flags & VMA_IO)
@@ -333,7 +361,48 @@ static bool uvm_fault_locked(AddrSpace *as, TrapFrame *tf, u64 addr) {
     if ((err & 16) && !(v->prot & PROT_EXEC)) return false;
     if (!(v->prot & (PROT_READ | PROT_WRITE | PROT_EXEC))) return false;
     if ((v->flags & VMA_STACK) && !rlimit_stack_ok(as, addr)) return false;     /* deeper than RLIMIT_STACK: the program gets SIGSEGV */
-    paddr_t p = oom_alloc_user_page(true, (tf->rflags & RFLAGS_IF) != 0);       /* the reserve and the OOM killer (kernel/mm/oom.c); a handler that interrupted code with interrupts off cannot wait */
+    bool can_sleep = (tf->rflags & RFLAGS_IF) != 0;
+    u64 va = addr & ~(u64)(PAGE_SIZE - 1);
+    u64 pteflags = pte_flags_for(v->prot, v->flags);
+    if (v->mfile && va < v->file_vend) {                    /* a page of a file (docs/PAGECACHE.md): the cache's page, shared read-only, or at a write a copy of it */
+        if (!can_sleep) return false;                       /* the file system's read may sleep: code that runs with interrupts off gets EFAULT */
+        paddr_t pg = 0;
+        sti();                                              /* as->lock is held: the mapping cannot change while the file is read */
+        int rc = pagecache_get(v->mfile, (v->file_off + (va - v->start)) >> PAGE_SHIFT, &pg);
+        cli();
+        if (rc) {
+            if (rc == -ENOMEM && (tf->cs & 3) == 3 && oom_current_is_dying()) return true;
+            klog("Yuyuko", "page %#lx of a file mapping could not be read (%d)", (unsigned long)addr, rc);
+            return false;
+        }
+        if (pg && !(err & 2)) {
+            if (vmm_map(as->pml4, va, pg, (pteflags & ~PTE_W) | PTE_COW)) { pmm_free_page(pg); return false; }    /* the page's reference is the entry's now */
+            return true;
+        }
+        if (pg) {                                           /* a write to a page nobody has touched yet: the copy at once, no second fault */
+            paddr_t np = oom_alloc_user_page(false, can_sleep);
+            if (!np) {
+                pmm_free_page(pg);
+                if ((tf->cs & 3) == 3 && oom_current_is_dying()) return true;
+                klog("Yuyuko", "out of memory while copying page %#lx of a file: Yuyuko is hungry", (unsigned long)addr);
+                return false;
+            }
+            memcpy(phys_to_virt(np), phys_to_virt(pg), PAGE_SIZE);
+            pmm_free_page(pg);
+            if (vmm_map(as->pml4, va, np, pteflags)) { pmm_free_page(np); return false; }
+            return true;
+        }
+        /* beyond the end of the file: zeros, as anonymous memory has them (Linux sends SIGBUS) */
+    }
+    if (!(err & 2) && zeropage_enabled()) {                 /* a read of untouched memory: the shared zero page, read-only and copy-on-write; the first write gets a page of its own */
+        paddr_t z = zero_page();
+        if (z) {
+            pmm_get_page(z);
+            if (vmm_map(as->pml4, va, z, (pteflags & ~PTE_W) | PTE_COW)) { pmm_free_page(z); return false; }
+            return true;
+        }
+    }
+    paddr_t p = oom_alloc_user_page(true, can_sleep);       /* the reserve and the OOM killer (kernel/mm/oom.c); a handler that interrupted code with interrupts off cannot wait */
     if (!p) {
         if ((tf->cs & 3) == 3 && oom_current_is_dying()) return true;           /* this process was the victim: the SIGKILL ends the thread on the way out of the fault, before the instruction runs again */
         klog("Yuyuko", "out of memory while mapping page %#lx: Yuyuko is hungry", (unsigned long)addr);

@@ -40,9 +40,14 @@ extern const struct in6_addr in6addr_loopback;       /* ::1 */
 #define IN6ADDR_ANY_INIT      { { { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } } }
 #define IN6ADDR_LOOPBACK_INIT { { { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } } }
 
-struct ipv6_mreq {                                   /* declared for programs that name it; joining a group is not supported (setsockopt answers ENOPROTOOPT) */
+struct ipv6_mreq {                                   /* IPV6_JOIN_GROUP / IPV6_LEAVE_GROUP (RFC 3493 section 5.2) */
     struct in6_addr ipv6mr_multiaddr;
-    unsigned int    ipv6mr_interface;
+    unsigned int    ipv6mr_interface;                /* if_nametoindex(), 0: the card the route to the group takes */
+};
+
+struct group_req {                                   /* MCAST_JOIN_GROUP / MCAST_LEAVE_GROUP (RFC 3678 section 5.1), 136 bytes as on Linux */
+    uint32_t                gr_interface;
+    struct sockaddr_storage gr_group;                /* a sockaddr_in6 */
 };
 
 static inline uint16_t htons(uint16_t v) { return __builtin_bswap16(v); }

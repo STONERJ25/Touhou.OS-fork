@@ -176,9 +176,12 @@ the last command in front when it was not zero).
 - **Ready-made aliases** (from `/etc/profile`): `ll`, `la`, `l`, `..`, `cls`, `shutdown` (= `poweroff`), `exorcise` (= `kill -9`),
   `spellcards` (= `ps`), `netherworld` (= `ls /Netherworld`), `desktop` and `startx` (start the desktop from a text console).
 - **Your own settings**: `~/.gaprc` is read by every interactive shell.
-- **Background jobs**: `command &` runs it in the background, `jobs` lists the running ones, `fg` waits for one in the foreground.
-  **Do not press Ctrl+Z**: it stops the foreground program, but the shell does not take the prompt back yet, so the terminal freezes (close the
-  window, or use the Spell Manager on the stopped program).
+- **Jobs**: `command &` runs it in the background; **Ctrl+Z** stops the foreground job and gives you the prompt back; `jobs` lists them, `fg`
+  brings one to the foreground, `bg` lets a stopped one go on in the background, `kill %N` ends one ([JOBCONTROL.md](JOBCONTROL.md)).
+- **Other systems' programs**: an x86-64 Linux program runs by its name, like a native one (the official jq release, for example:
+  `fetch -O /tmp/jq https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64`, `chmod +x /tmp/jq`, `/tmp/jq --version`);
+  one that uses shared libraries needs a Linux root you supply, and `linux PROGRAM` runs a program the system cannot place as a Linux one
+  ([COMPAT.md](COMPAT.md)). `winrun PROGRAM.EXE` (or `./PROGRAM.EXE`) runs a 64-bit Windows console program ([WINDOWS.md](WINDOWS.md)).
 - **Editors in the terminal**: `pnote FILE` (Ctrl+S save, Ctrl+X exit, Ctrl+G help), `vi FILE` (a first version: the basics work).
   `less` / `more` page through text.
 - Small pleasures: `omikuji` (today's fortune slip), `fortune`, `saisen` (the offering box), `reimusay`, `kappasay`.
@@ -308,12 +311,14 @@ if the file is missing the loader uses the same two words.
 | `nonet`, `noaudio`, `usbstorage=off`, `usb=off` | leave the network cards, the sound card, USB sticks, or all of USB alone |
 | `netconf.wait=SECONDS` | how long the DHCP client waits for `netconf` when the kept `network.conf` has a static line (20 by default, counted from the start of init; 0: do not wait; `man netconf`) |
 | `ahci=off`, `nvme=off` | leave the SATA controllers, or the NVMe drives, alone |
+| `update.pull=URL` | fetch signed updates from this address by itself, a minute and a half after every start and every six hours ([UPDATE.md](UPDATE.md), "The automatic mode") |
+| `dhcp6=auto`, `off`, `info`, `managed` | DHCPv6: as the router's advertisement asks (the default), never, only for name servers, or for an address too ([NETWORK.md](NETWORK.md)) |
+| `cow=off`, `vfork=off`, `pagecache=off`, `zeropage=off`, `clock=ticks` | the older behaviour, for comparison or to rule something out: copy every page at `fork`, a plain `fork` for `vfork`, read file mappings in full, no shared zero page, the tick count as the uptime ([COW.md](COW.md), [PAGECACHE.md](PAGECACHE.md), [POWER_AND_TIME.md](POWER_AND_TIME.md)) |
 
 More words, for diagnosing a PC that does not boot, are in [REAL_HARDWARE.md](REAL_HARDWARE.md) (section 4) and [HARDWARE_AUDIT.md](HARDWARE_AUDIT.md).
 
 ## Limits and known problems
 
-- **Ctrl+Z in a terminal freezes it** (see [the shell](#the-terminal-and-the-shell)); the shell's job control is not finished.
 - Without a HUMANVILLAGE volume, settings in `/etc` (passwords, new accounts) are forgotten at every restart. With one, only the files listed
   in [PERSISTENT_ETC.md](PERSISTENT_ETC.md) are kept; `sudoers` and the rest come from the boot image each time.
 - On a large monitor (2560x1440 or more) the desktop is drawn twice as large by itself (`ui.scale=` in [Boot options](#boot-options)); interface text is set in Gensokyo Sans at twice the size (real detail, not enlarged dots); the terminal, text areas and games keep the 8x16 bitmap font with every dot doubled. Danmaku, Snake, Minesweeper, the Sketchbook and the Gallery are enlarged as a whole, so
@@ -326,8 +331,9 @@ More words, for diagnosing a PC that does not boot, are in [REAL_HARDWARE.md](RE
 - The desktop panel's clock is always 24-hour; the 12/24 hour setting only applies to the Pocket Watch.
 - A HUMANVILLAGE volume that was not shut down cleanly is gone through before it is mounted: when nothing is out of place it is mounted as
   usual; otherwise it stays read-only, and the log says what to do (`fsck`, see [REAL_HARDWARE.md](REAL_HARDWARE.md)).
-- On real hardware only the owner's Dell has been tried: its screen, USB keyboard and mouse, the boot stick and sound worked; its network card
-  has not had a link yet, and its internal disks are hidden by the firmware's RAID mode. **Tried it on your own PC? Run `hwreport -o` and send the file**
+- On real hardware only the owner's Dell has been tried: its screen, USB keyboard and mouse, sound and its network card work, TouhouOS is installed
+  on its NVMe disk next to Windows and updates itself there, and an on-device check of 87 items passes; its SATA disks are hidden by the firmware's
+  RAID mode. **Tried it on your own PC? Run `hwreport -o` and send the file**
   (it leaves out serial numbers and the end of MAC addresses): [HARDWARE_DB.md](HARDWARE_DB.md) says how and keeps the list of machines.
 
 ## Not there yet

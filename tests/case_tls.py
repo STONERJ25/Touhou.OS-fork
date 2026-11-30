@@ -51,7 +51,8 @@ def wsl_path(p):
 
 def openssl(*args, cwd=None):
     """the openssl command: in WSL on Windows (as the brief asks), the local one elsewhere"""
-    cmd = ([WSL, "-d", os.environ.get("TOUHOU_WSL_DISTRO", "Ubuntu"), "-e", "openssl"] if os.name == "nt" else ["openssl"]) + list(args)
+    import wslcap                                           # (the cap of tools/wslcap.py: short commands, no lock)
+    cmd = wslcap.wsl_argv(["openssl", *args], os.environ.get("TOUHOU_WSL_DISTRO", "Ubuntu")) if os.name == "nt" else ["openssl", *args]
     return subprocess.run(cmd, capture_output=True, text=True, cwd=cwd)
 
 
@@ -152,7 +153,8 @@ class SServer:
         d = wsl_path(pki.dir)
         cmd = ["s_server", "-accept", f"0.0.0.0:{self.port}" if os.name == "nt" else f"127.0.0.1:{self.port}", "-www",
                "-cert", f"{d}/{cert}.pem", "-key", f"{d}/{cert}.key", *args]
-        full = ([WSL, "-d", os.environ.get("TOUHOU_WSL_DISTRO", "Ubuntu"), "-e", "openssl"] if os.name == "nt" else ["openssl"]) + cmd
+        import wslcap                                       # (the cap of tools/wslcap.py; a server that runs for the whole test takes no lock)
+        full = wslcap.wsl_argv(["openssl", *cmd], os.environ.get("TOUHOU_WSL_DISTRO", "Ubuntu")) if os.name == "nt" else ["openssl"] + cmd
         self.p = subprocess.Popen(full, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         deadline = time.time() + 20
         while time.time() < deadline:                                # ready when Windows can connect to the port

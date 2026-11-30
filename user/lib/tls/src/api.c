@@ -266,11 +266,31 @@ int check_handshake_signature(TlsConn *c, unsigned scheme, int tls13, const u8 *
 
 /* ---------------------------------------------------------------------------------------------------- the driver */
 
-/* One step of waiting: in non-blocking mode the TLS_WANT_* goes back, otherwise poll() until the socket is ready. */
+/* The handshake's deadline (TlsConfig.handshake_timeout_ms). The silence timeout alone does not end a handshake that a server sends
+ * a byte at a time: every byte starts it again. The deadline is a point in time, so nothing the server does moves it. */
+static int handshaking(const TlsConn *c) { return c->state != ST_CONNECTED && c->state != ST_FAILED && c->hs_deadline; }
+
+static int handshake_late(TlsConn *c) {
+    return tls_fail(c, TLS_E_TIMEOUT, -1, "the handshake did not finish within %d.%d s (%llu bytes came from the server in that time)",
+                    c->hs_timeout_ms / 1000, c->hs_timeout_ms % 1000 / 100, c->wire_in);
+}
+
+/* One step of waiting: in non-blocking mode the TLS_WANT_* goes back, otherwise poll() until the socket is ready, at most the silence
+ * timeout and never past the handshake's deadline. */
 static int wait_for(TlsConn *c, int want) {
     c->want = want;
     if (c->flags & TLS_NONBLOCK) return want;
-    int rc = tls_os_wait(c->fd, want, c->timeout_ms);
+    int t = c->timeout_ms, by_deadline = 0;
+    if (handshaking(c)) {
+        int64_t left = c->hs_deadline - tls_os_monotonic_ms();
+        if (left <= 0) return handshake_late(c);
+        if (t < 0 || left < t) {
+            t = (int)left;
+            by_deadline = 1;
+        }
+    }
+    int rc = tls_os_wait(c->fd, want, t);
+    if (rc == TLS_E_TIMEOUT && by_deadline) return handshake_late(c);
     if (rc == TLS_E_TIMEOUT)
         return tls_fail(c, TLS_E_TIMEOUT, -1, "the server %s for %d s", want == TLS_WANT_READ ? "sent nothing" : "took nothing", c->timeout_ms / 1000);
     if (rc) return tls_fail(c, TLS_E_IO, -1, "waiting for the socket failed");
@@ -285,6 +305,7 @@ static int drive(TlsConn *c) {
         if (rc) return rc;
         if (c->state == ST_CONNECTED) return 0;
         if (c->state == ST_NEW) {
+            if (c->hs_timeout_ms >= 0 && !c->hs_deadline) c->hs_deadline = tls_os_monotonic_ms() + c->hs_timeout_ms;   /* it starts with the ClientHello */
             if ((rc = hello_send(c))) return rc;
             c->state = ST_WAIT_SH;
             continue;
@@ -336,6 +357,7 @@ int tls_handshake(TlsConn *c) {
     if (!c) return TLS_E_ARG;
     for (;;) {
         int was_connected = c->state == ST_CONNECTED;
+        if (handshaking(c) && tls_os_monotonic_ms() >= c->hs_deadline) return handshake_late(c);   /* also each non-blocking call */
         int rc = drive(c);
         if (rc == 0) {
             if (!was_connected) handshake_done(c);
@@ -579,6 +601,9 @@ TlsConn *tls_new(int fd, const char *host, const TlsConfig *cfg) {
     c->fd = fd;
     c->flags = cfg->flags;
     c->timeout_ms = cfg->timeout_ms == 0 ? TLS_DEFAULT_TIMEOUT_MS : cfg->timeout_ms;
+    if (cfg->handshake_timeout_ms != 0) c->hs_timeout_ms = cfg->handshake_timeout_ms < 0 ? -1 : cfg->handshake_timeout_ms;
+    else if (c->timeout_ms < 0) c->hs_timeout_ms = -1;                /* the caller allows a silence for ever: then no total either */
+    else c->hs_timeout_ms = c->timeout_ms > TLS_DEFAULT_HANDSHAKE_MS ? c->timeout_ms : TLS_DEFAULT_HANDSHAKE_MS;
     c->suites_mask = cfg->suites;
     c->random = cfg->random;
     c->random_ctx = cfg->random_ctx;

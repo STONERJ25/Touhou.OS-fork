@@ -269,7 +269,7 @@ static long sys_ptyopen(TrapFrame *tf) {
 
     VNode *v = vnode_alloc(&anon_ops, NULL, S_IFCHR | 0600);
     File *m = v ? file_new(v, O_RDWR, &master_fops, p) : NULL;
-    if (!m) { devfs_unregister(p->path); kfree(p->buf); p->buf = NULL; p->in_use = false; return -ENOMEM; }
+    if (!m) { if (v) vnode_put(v); devfs_unregister(p->path); kfree(p->buf); p->buf = NULL; p->in_use = false; return -ENOMEM; }    /* the vnode leaked when only file_new failed (failalloc, docs/HARDENING.md) */
     long fd = fd_install(current->proc, m, 0, 0);
     if (fd < 0) { file_put(m); return fd; }
 

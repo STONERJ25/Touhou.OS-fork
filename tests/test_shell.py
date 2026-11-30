@@ -48,6 +48,8 @@ CHECKS = [
     ("cp /tmp/a /tmp/b && mv /tmp/b /tmp/c && cat /tmp/c", "one", 0),
     ("rm /tmp/c; ls /tmp/c", "No such file", None),
     ("ln -s /tmp/a /tmp/lnk && readlink /tmp/lnk", "/tmp/a", 0),
+    # open(2): O_CREAT through a dangling symbolic link creates the file it names (a relative target from the link's directory); EEXIST before 2026-11-30
+    ("ln -s dangled /tmp/dlnk && echo through > /tmp/dlnk && cat /tmp/dangled && cat /tmp/dlnk", "through\nthrough", 0),
     ("ls /", "Hakurei", 0),
     ("ls -l /Hakurei/etc | grep passwd", "passwd", 0),
     ("touch /tmp/x1 /tmp/x2; ls /tmp/x*", "/tmp/x1", 0),

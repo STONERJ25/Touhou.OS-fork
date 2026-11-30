@@ -12,6 +12,7 @@ this finds.
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -188,7 +189,7 @@ class Walk(Base):
                     assert_matches(self, ms[name], parse_walk(out))
 
     def test_a_directory_of_twenty_thousand_files(self):
-        """One hashed directory read block by block, and every name looked up again (the walk does that for each entry)."""
+        """One directory of 20000 entries (linear: mke2fs -d makes no hash tree; the trees are the Hashed group's) read block by block, and every name looked up again (the walk does that for each entry)."""
         m = images("ext4_bigdir")["ext4_bigdir"]
         self.assertGreater(len(m["files"]), 20000)
         import time
@@ -701,6 +702,255 @@ class Hostile(Base):
                     self.assertIn(rc, (0, 1))
 
 
+HASH_PROFILES = {"hash_legacy": (0, False), "hash_halfmd4": (1, False), "hash_tea": (2, False), "hash_legacy_u": (0, True), "hash_halfmd4_u": (1, True), "hash_tea_u": (2, True)}
+HASH_ALGS = ["legacy", "half_md4", "tea", "legacy_unsigned", "half_md4_unsigned", "tea_unsigned"]
+
+
+def lookups(image, d, seed=7):
+    rc, out, err = tool(image, "lookups", d, seed)
+    assert rc == 0, (out, err)
+    return {k: int(v) for k, v in re.findall(r"(\w+)=(-?\d+)", out.decode())}, err
+
+
+class Hashed(Base):
+    """The hash tree of big directories (dir_index): the six hash functions against `debugfs dx_hash`, lookups through trees made with each of them (e2fsck -D rebuilds the index with
+    the superblock's default hash and signedness), the fallback to a scan when a tree is damaged, and what a lookup in 100 000 entries costs."""
+
+    def test_the_hash_functions_against_debugfs(self):
+        rnd = __import__("random").Random(5)
+        names = [n.encode() for n in ext4img.HASH_NAMES if " " not in n and '"' not in n]
+        for _ in range(150):
+            k = rnd.choice((1, 2, 3, 4, 5, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 200, 255))
+            names.append(bytes(rnd.choice(b"abcxyz0189-_.\x80\xa9\xc3\xe3\xff\x7f") for _ in range(k)))
+        names = [n for n in dict.fromkeys(names) if n not in (b".", b"..") and b'"' not in n and b" " not in n and not n.startswith(b"-")]     # (debugfs would read "-x" as an option)
+        for seed in (ext4img.UUID, "00000000-0000-0000-0000-000000000000", "deadbeef-0123-4567-89ab-cdef01234567"):
+            for v, alg in enumerate(HASH_ALGS):
+                with self.subTest(seed=seed, alg=alg):
+                    with tempfile.NamedTemporaryFile("wb", suffix=".cmd", delete=False) as t:
+                        t.write(b"".join(b'dx_hash -h %d -s %s "%s"\n' % (v, seed.encode(), n) for n in names))     # by number: debugfs has names for 0..2 only
+                    try:
+                        r = subprocess.run(["debugfs", "-f", t.name], capture_output=True)
+                    finally:
+                        os.unlink(t.name)
+                    theirs = [(int(a, 16), int(b, 16)) for a, b in re.findall(rb"Hash of .*? is 0x([0-9a-f]+) \(minor 0x([0-9a-f]+)\)", r.stdout)]
+                    self.assertEqual(len(theirs), len(names), r.stdout[-500:] + r.stderr[-500:])
+                    out = subprocess.run([str(TOOL), "-", "dxhash", str(v), seed, *names], capture_output=True, env=ENV).stdout
+                    mine = [(int(line.split()[0], 16), int(line.split()[1], 16)) for line in out.splitlines()]
+                    for n, a, b in zip(names, mine, theirs):
+                        self.assertEqual(a[0], b[0], f"{alg} {seed} {n!r}: hash {a[0]:08x} against {b[0]:08x}")
+                        if v % 3:                                               # the legacy hash has no minor hash (debugfs prints 0)
+                            self.assertEqual(a[1], b[1], f"{alg} {seed} {n!r}: minor {a[1]:08x} against {b[1]:08x}")
+
+    def test_lookups_through_trees_of_every_hash(self):
+        """Each image: the directory's root says which hash (and the superblock which signedness); every name of the source tree is found through the tree (the walk looks each one up,
+        `lookups` once more in a random order) with no fallback; names that are not there are not found."""
+        for name, (version, unsigned) in HASH_PROFILES.items():
+            with self.subTest(image=name):
+                m = images(name)[name]
+                self.assertEqual(m["fsck_status"], 0, m["fsck_output"][-800:])
+                rc, out, err = tool(image_path(name), "dxinfo", "/h")
+                self.assertIn(f"dx=0 version={version} levels=1 unsigned={int(unsigned)}", out.decode())
+                rc, out, err = tool(image_path(name), "walk")
+                self.assertEqual(rc, 0, err)
+                assert_matches(self, m, parse_walk(out))
+                st, err = lookups(image_path(name), "/h")
+                self.assertEqual(st["names"], 3000)
+                self.assertEqual(st["found"], 3000, st)
+                self.assertGreaterEqual(st["dx"], 3001, st)
+                self.assertEqual(st["dx_fallback"], 0, err)
+                self.assertNotIn("hash tree", err)
+                present = sorted(p for p in m["files"] if p.startswith("/h/"))
+                for bad in (present[0] + "x", present[5][:-1] or "q", "/h/" + "n" * 255, "/h/zzzzzzzz-not-there", "/h/" + "é" * 3):
+                    if bad in m["files"]:
+                        continue
+                    rc, out, err = tool(image_path(name), "stat", bad)
+                    self.assertIn("error -2", out.decode(), bad)
+
+    def test_a_damaged_tree_falls_back_to_the_scan(self):
+        """The root's info length, its count, its depth, an interior node's limit, a child out of the directory: the tree is given up with one log line, and every name is still found
+        by reading the blocks."""
+        name = "hash_halfmd4"
+        m = images(name)[name]
+        rc, out, err = tool(image_path(name), "map", "/h")
+        rows = [line.split() for line in out.decode().splitlines()]
+        bs = 1024
+        first = int(rows[0][2])                                            # the directory's block 0 (the root of the tree) and, from the root, the first interior node
+        data = image_path(name).read_bytes()
+        root = data[first * bs:(first + 1) * bs]
+        node_l = struct.unpack_from("<I", root, 0x24)[0]
+        lmap = {}
+        for l, kind, pb, run in rows:
+            for k in range(int(run)):
+                lmap[int(l) + k] = int(pb) + k
+        node = lmap[node_l]
+        for case, off, val in (("info-length", first * bs + 0x1D, b"\x07"), ("count-0", first * bs + 0x22, b"\0\0"), ("levels-3", first * bs + 0x1E, b"\x03"),
+                               ("node-limit", node * bs + 8, b"\x05\x00"), ("child-far", first * bs + 0x24, struct.pack("<I", 999999))):
+            with self.subTest(case=case):
+                d = bytearray(data)
+                d[off:off + len(val)] = val
+                p = WORK / f"dx-{case}.img"
+                p.write_bytes(d)
+                st, err = lookups(p, "/h")
+                self.assertEqual(st["found"], 3000, (st, err))
+                self.assertEqual(st["dx_fallback"], 1, (st, err))
+                self.assertEqual(err.count("hash tree is damaged"), 1, err)
+
+    def test_a_lookup_in_a_directory_of_100000_entries(self):
+        """The measurement of docs/EXT4.md: the first lookup in a directory opened afresh (nothing in the cache), and all 100 000 names in a random order, through the tree, against
+        the same directory without one (mke2fs -d makes it linear: the scan and the name index, what the driver did before for every directory). The tree is made on a copy by
+        `e2fsck -fyD`. Printed; the tree's first lookup must read at most 6 blocks, the scan's reads the whole directory."""
+        name = "ext4_dir100k"
+        images(name)
+        tree = WORK / "dir100k-tree.img"
+        shutil.copyfile(image_path(name), tree)
+        subprocess.run(["e2fsck", "-fyD", str(tree)], capture_output=True)
+        self.assertEqual(subprocess.run(["e2fsck", "-fn", str(tree)], capture_output=True).returncode, 0)
+        rc, out, err = tool(tree, "dxinfo", "/many")
+        self.assertIn("dx=0 version=1 levels=1", out.decode())
+        st, err = lookups(tree, "/many")
+        self.assertEqual(st["found"], 100000, st)
+        self.assertLessEqual(st["first_reads"], 6, st)
+        self.assertEqual(st["dx_fallback"], 0, err)
+        st2, err3 = lookups(image_path(name), "/many")
+        self.assertEqual(st2["found"], 100000, st2)
+        self.assertGreater(st2["first_reads"], 1000, st2)
+        print(f"\n  100 000 entries (sanitizer build): first lookup {st['first_us']} us, {st['first_reads']} reads with the tree; {st2['first_us']} us, {st2['first_reads']} reads "
+              f"without it; all names: {st['ms']} ms / {st2['ms']} ms", file=sys.stderr)
+        tree.unlink()
+
+
+JBD_MAGIC = ext4img.JBD_MAGIC
+
+
+class Journal(Base):
+    """Journal replay in memory. debugfs's journal commands (e2fsprogs' own jbd2 writer) put transactions into the journal of a copy of an image: a committed one that changes the first
+    block of /hello.txt (its new content starts with the journal's magic number, so the copy is stored escaped), a committed one that changes /text.txt and a later one that revokes
+    that block (so it must not be replayed), and one that is never committed (/dir/f05.txt: not replayed either). Then the parser's view of the volume, replayed in memory, must be
+    e2fsck's: a second copy that `e2fsck -fy` recovered (the reference implementation writes the transactions to their places) is walked without any journal, and the two walks must be
+    the same; with --noreplay the walk is the volume as it was before the journal was written. 32-bit tags (ext3, no 64bit) and 64-bit tags, without checksums and with checksums v2 and
+    v3 (the tag sizes 8, 10, 12, 14 and 16 bytes)."""
+
+    def journaled(self, profile, csum, tag):
+        images(profile)
+        base = image_path(profile)
+        bs = int(info(base)["block_size"])
+        img = WORK / f"jr-{profile}-{tag}.img"
+        shutil.copyfile(base, img)
+        ext4img.add_transactions(img, csum, tag)
+        h = subprocess.run(["dumpe2fs", "-h", str(img)], capture_output=True, text=True).stdout
+        ref = WORK / f"jr-{profile}-{tag}-recovered.img"
+        shutil.copyfile(img, ref)
+        r = subprocess.run(["e2fsck", "-fy", str(ref)], capture_output=True, text=True)
+        self.assertLessEqual(r.returncode, 1, r.stdout + r.stderr)
+        return img, ref, base, bs, h
+
+    def test_replay_equals_e2fsck(self):
+        """On ext3 (no metadata_csum) debugfs's `jo -c` makes a journal with version 1's crc32 whatever version is asked for, and the crc32 it writes into the commit block of a
+        transaction that only revokes is not the one the recovery expects: e2fsck (and this parser, which checks it the same way) end the log there, so two transactions are
+        replayed and the revoke is not. With metadata_csum the journal gets checksums v2 or v3 as asked."""
+        for profile, csum, feature, trans in (("fz_ext3", "none", "journal_incompat_revoke", 3), ("fz_ext3", "v3", "journal_checksum ", 2),
+                                              ("fz_ext4_1k", "none", "journal_64bit", 3), ("fz_ext4_1k", "v2", "journal_checksum_v2", 3), ("fz_ext4_1k", "v3", "journal_checksum_v3", 3)):
+            with self.subTest(image=profile, checksums=csum):
+                img, ref, base, bs, h = self.journaled(profile, csum, csum)
+                self.assertIn(feature, re.search(r"Journal features:(.*)", h).group(1) + " ", h)
+                rc, out, err = tool(img, "journal")
+                text = out.decode()
+                self.assertIn(f"needs_recovery=1 replayed=1 transactions={trans} ", text, text + h)
+                self.assertRegex(text, r"revoked=[1-9]" if trans == 3 else r"revoked=0", text)
+                self.assertIn("badsum=0", text)
+                self.assertIn(" escaped", text, "the copy that began with the magic number is stored escaped")
+                rc, out, err = tool(img, "cat", "/hello.txt")
+                self.assertTrue(out.startswith(JBD_MAGIC + b" hello from the journal"), out[:60])
+                mine = parse_walk(tool(img, "walk")[1])
+                theirs = parse_walk(tool(ref, "walk")[1])
+                self.assertEqual(mine, theirs, "the volume replayed in memory differs from what e2fsck recovered")
+                before = parse_walk(tool(base, "walk")[1])
+                self.assertEqual(parse_walk(tool(img, "--noreplay", "walk")[1]), before, "--noreplay shows the volume as the disk has it")
+                self.assertNotEqual(mine["/hello.txt"]["tail"], before["/hello.txt"]["tail"])
+                if trans == 3:
+                    self.assertEqual(mine["/text.txt"]["tail"], before["/text.txt"]["tail"], "a revoked block is not replayed")
+                else:
+                    self.assertNotEqual(mine["/text.txt"]["tail"], before["/text.txt"]["tail"], "the revoke's transaction is not complete: the copy is replayed")
+                self.assertEqual(mine["/dir/f05.txt"]["tail"], before["/dir/f05.txt"]["tail"], "an uncommitted transaction is not replayed")
+
+    def test_a_damaged_journal_is_left_alone(self):
+        """A journal superblock with a wrong magic number or an unknown feature: the volume is shown as on the disk, with the reason; a data block whose tag checksum is wrong is left out."""
+        img, ref, base, bs, h = self.journaled("fz_ext4_1k", "v3", "dmg")
+        rc, out, err = tool(img, "stat", "/")
+        jino = 8
+        r = subprocess.run(["debugfs", "-R", f"bmap <{jino}> 0", str(img)], capture_output=True, text=True)
+        jsb = int(r.stdout.split()[-1]) * bs
+        data = bytearray(img.read_bytes())
+        before = parse_walk(tool(base, "walk")[1])
+        for case, off, val, why in (("magic", jsb, b"\0\0\0\0", "no superblock"), ("feature", jsb + 0x28, struct.pack(">I", 0x80 | 0x10 | 0x2), "features this driver does not know"),
+                                    ("fast-commit", jsb + 0x28, struct.pack(">I", 0x20 | 0x10 | 0x2), "fast commits")):
+            with self.subTest(case=case):
+                d = bytearray(data)
+                d[off:off + len(val)] = val
+                p = WORK / f"jr-dmg-{case}.img"
+                p.write_bytes(d)
+                rc, out, err = tool(p, "journal")
+                self.assertIn("replayed=0", out.decode())
+                self.assertIn(why, out.decode())
+                self.assertEqual(parse_walk(tool(p, "walk")[1]), before)
+
+
+XATTR_PREFIX = {1: "user.", 4: "trusted.", 6: "security.", 2: "system.posix_acl_access", 3: "system.posix_acl_default"}
+
+
+def stored_xattrs(image, path):
+    """{full name: value hex} of what the parser finds stored for a path; the two ACLs as getxattr hands them out (the attribute format, version 2)."""
+    rc, out, err = tool(image, "xattrs", path)
+    assert rc == 0, (out, err)
+    found = {}
+    for line in out.decode("utf-8", "replace").splitlines():
+        idx, name, val = line.split("\t")
+        idx = int(idx)
+        if idx in (2, 3):
+            rc, o2, e2 = tool(image, "acl", path, idx)
+            val = o2.decode().strip()
+        if idx in XATTR_PREFIX:
+            found[XATTR_PREFIX[idx] + name] = val
+        else:
+            found[f"<{idx}>{name}"] = val
+    return found
+
+
+class Xattrs(Base):
+    """Extended attributes: what Linux's getxattr gave for every file of the source tree (user.* values in the inode and in the attribute block, 40 attributes on one file, a directory's,
+    the two POSIX ACLs in the attribute format) plus what debugfs set afterwards (trusted.*, security.*) is what the parser finds; 256- and 128-byte inodes (no room in the inode: all in
+    blocks). An inline-data volume's system.data is there too, and hidden from the names a program sees (the QEMU test)."""
+
+    def test_attributes_equal_the_source_tree(self):
+        for name in ("ext4_xattr", "ext4_xattr_128"):
+            with self.subTest(image=name):
+                m = images(name)[name]
+                self.assertEqual(m["fsck_status"], 0, m["fsck_output"][-800:])
+                with_attrs = [p for p, e in m["files"].items() if e.get("xattrs")]
+                self.assertGreaterEqual(len(with_attrs), 7, with_attrs)
+                for path, e in m["files"].items():
+                    self.assertEqual(stored_xattrs(image_path(name), path), e.get("xattrs", {}), path)
+                rc, out, err = tool(image_path(name), "walk")
+                assert_matches(self, m, parse_walk(out))
+
+    def test_acl_decoding(self):
+        """The ACL of /acl (user::rw-, user:1234:r--, group::r--, group:2345:rw-, mask::rw-, other::---) entry by entry, and a damaged ACL value is an error, not a crash."""
+        images("ext4_xattr")
+        rc, out, err = tool(image_path("ext4_xattr"), "acl", "/acl", 2)
+        raw = bytes.fromhex(out.decode().strip())
+        self.assertEqual(struct.unpack_from("<I", raw)[0], 2)
+        ents = [struct.unpack_from("<HHI", raw, 4 + 8 * k) for k in range((len(raw) - 4) // 8)]
+        self.assertEqual(ents, [(1, 6, 0xFFFFFFFF), (2, 4, 1234), (4, 4, 0xFFFFFFFF), (8, 6, 2345), (0x10, 6, 0xFFFFFFFF), (0x20, 0, 0xFFFFFFFF)])
+        rc, out, err = tool(image_path("ext4_xattr"), "acl", "/acldir", 3)
+        self.assertEqual(out.decode().strip(), m_acl_default_hex())
+        rc, out, err = tool(image_path("ext4_xattr"), "acl", "/plain", 2)
+        self.assertIn("error -61", out.decode(), "no ACL: ENODATA")
+
+
+def m_acl_default_hex():
+    return (struct.pack("<I", 2) + b"".join(struct.pack("<HHI", t, perm, i) for t, perm, i in ((1, 7, 0xFFFFFFFF), (4, 5, 0xFFFFFFFF), (0x20, 5, 0xFFFFFFFF)))).hex()
+
+
 class Fuzz(Base):
     """Thousands of random mutations of whole volumes: bit flips, bytes and fields set to extremes, copies of one place over another and (rarely) truncation, three quarters of them in
     the superblock, the group descriptors and the blocks the walk of the intact volume read as inode tables, directories, extent trees and indirect blocks. Each damaged volume is
@@ -724,6 +974,19 @@ class Fuzz(Base):
                 self.run_fuzz(name, 1000 + k, n, 4)
         with self.subTest(image="fz_ext4 with many mutations"):
             self.run_fuzz("fz_ext4", 99, max(n // 3, 100), 40)
+        # the second round: a hash tree of two levels, attributes in inodes and blocks with ACLs, and a journal that holds transactions (its blocks are damaged too)
+        for k, name in enumerate(("hash_halfmd4_u", "ext4_xattr", "ext4_xattr_128")):
+            with self.subTest(image=name):
+                self.run_fuzz(name, 2000 + k, n, 4)
+        with self.subTest(image="a journal with transactions"):
+            images("fz_ext4_1k")
+            img = WORK / "fuzz-journal.img"
+            shutil.copyfile(image_path("fz_ext4_1k"), img)
+            ext4img.add_transactions(img, "v3", "fz")
+            rc, out, err = tool(img, "fuzz", 3000, n, 4, timeout=3600)
+            self.assertEqual(rc, 0, err)
+            self.assertIn(f"fuzz: {n} iterations", out.decode())
+            print(f"\n  journal: {out.decode().strip()}", file=sys.stderr)
 
 
 class Source(unittest.TestCase):

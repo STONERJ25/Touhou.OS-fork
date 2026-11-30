@@ -1,0 +1,39 @@
+file made: 1
+private mapping: 1
+a[0] before any write: A
+a[8292] (after the end, in the last page) is 0: 1
+a[8192]: C
+a[0] after write() to the file (page read before): X
+a[4096] after write() to the file (page not touched before): Y
+b[0] (a mapping made after the write): X
+b[4096]: Y
+a[0] after the mapping's own write: P
+the file at 0 after the mapping's write: X
+b[0] after a's write: X
+child: a[0] (the parent's write before the fork): P
+child: a new mapping of the file at 0: X
+child: a[4096] after its own write: Q
+child status: 0
+parent: a[4096] after the child wrote its copy: Y
+the file at 4096 after the child's write: Y
+a[0] after another write() (the page is the mapping's own now): P
+b[0] after another write() (still the file's page): Z
+shared mapping: 1
+b[1] after a MAP_SHARED write: S
+the file at 1 after the MAP_SHARED write: S
+a[1] (the page a wrote before): A
+ftruncate to 4106: 1
+b[4096] after the truncation: Y
+b[4116] (after the new end) is 0: 1
+a[4116] (after the new end) is 0: 1
+an exec of this program after the parent changed its data: status: 7
+the parent keeps its own value: 43
+200 rounds of map, fork, exec and unmap: failures: 0
+64 MiB anonymous mapping: 1
+a read of every page of it: the sum: 0
+a write to one page, read back: 9
+its neighbours are still 0: 0
+a child's writes and reads: status: 13
+the parent's page after the child's write: 0
+done: 1
+exit status: 0

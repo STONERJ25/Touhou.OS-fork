@@ -460,6 +460,7 @@ char *strerror(int err) {
     case EINVAL: return "Invalid argument";
     case ENFILE: case EMFILE: return "Too many open files";
     case ENOTTY: return "Inappropriate ioctl for device";
+    case ETXTBSY: return "Text file busy";
     case EFBIG: return "File too large";
     case ENOSPC: return "No space left on device";
     case ESPIPE: return "Illegal seek";

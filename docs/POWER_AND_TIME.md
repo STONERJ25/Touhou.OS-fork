@@ -126,7 +126,21 @@ in ten, a guest `sleep 5` took 50 s of host time, NTP stepped the clock by +3 to
   interrupts off for seconds) drops that segment. Without a PM timer the TSC is used only when CPUID says it is invariant; without a measured
   rate (only the brand string) never. **`clock=ticks`** on the kernel command line keeps the old tick count. The boot log says which:
   `the uptime counts the TSC: 3689.292 MHz (PIT), watched by the ACPI PM timer`. One CPU is assumed (the fields change with interrupts off
-  and readers turn them off for a moment); a second CPU will need a sequence count.
+  and readers turn them off for a moment); a second CPU will need a sequence count. The clocks programs read come from the same place:
+  `clock_gettime` (native and Linux) and the wall clock (`time_now_ns`) carry real nanoseconds, `gettimeofday` real microseconds, and the
+  Linux `clock_getres` says 1 ns for the real-time, monotonic and boot-time clocks (one tick for the coarse and CPU-time ones, and for all
+  of them under `clock=ticks`); the NTP client reads the wall clock's base as one number (`time_base_ms`) instead of two readings.
+  **Deadlines start from the uptime rounded up** (`uptime_ms_ceil`, 2026-11-30): sleeps, timeouts and timers still count in whole milliseconds and are
+  checked against the rounded-down uptime, so a deadline taken from the rounded-down uptime ended up to a millisecond early, which the nanosecond clocks
+  showed at once (the ShrineC session measured `nanosleep(5 ms)` at 4.49 ms; POSIX says a sleep is never shorter than asked). `nanosleep` and
+  `clock_nanosleep` (native and Linux), futex time limits, `poll`/`select`/`epoll_wait`, `alarm`/`setitimer`, POSIX timers, timerfd, socket
+  `SO_RCVTIMEO`/`SO_SNDTIMEO` and the kernel's own `task_sleep_ms` take their deadline from it; a deadline now comes up to a millisecond plus a tick
+  late, never early. The time left that `getitimer`, `timer_gettime`, `timerfd_gettime`, `alarm`, `nanosleep`'s remainder and `ppoll`/`pselect` report is
+  counted from the rounded-up uptime as well, so it is never more than was set (`linux_rt_timers_match_linux`: a 2 s timer read back at once said 2.001 s). `utest` measures nine sleeps of 1, 2 and 5 ms against `CLOCK_MONOTONIC`.
+  **CPU time keeps pace too** (2026-11-30): CPU time is still charged at the tick to the task it interrupts, but a tick now charges the ticks of real time
+  since the previous one (`tick_charge`: the uptime's difference in whole ticks, the fraction carried over; one under `clock=ticks`; a gap over a second
+  counts as one). With lost ticks a thread that computed for 200 ms by `CLOCK_MONOTONIC` was charged far less (`linux_rt_timers_match_linux` saw it in
+  the whole suite); the CPU-time clocks, `times()`, `getrusage` and the virtual and profiling interval timers count the charged ticks.
 
   `/proc/clock` shows the source, the rate in use and the boot measurement, whether the TSC is invariant, the watch (segments, how much time
   was measured, the last segment's difference in ppm, dropped segments), the tick source and **ticks counted against ticks due** (a host
@@ -139,7 +153,10 @@ On real hardware the change matters less but helps too: the PIT runs at 1193182 
 and interrupts that are off for a while no longer cost time. **On the Dell (2026-11-29, build `4e3a294`, pulled by the machine itself):** the
 TSC is invariant, measured 3408.0095 MHz at boot (the brand string says 3.40 GHz: the real rate is 3408 MHz) and refined to 3407.9996 MHz;
 segments of 64 s agree to 0 ppm. In steady state the PIT loses nothing there (90 014 ticks counted of 90 015 due over 90 s), but about
-1 900 ticks went missing during the start, so the old tick clock sat about two seconds behind from the boot on. The whole on-device check
+1 900 went missing in the first three minutes, so the old tick clock sat about two seconds behind from then on. A tick goes missing when
+the kernel keeps interrupts off for more than a millisecond: during the start that is some driver's polling (not yet found; the stretch
+before `sti` is short, and the USB controllers are set up after it). `/proc/clock` now counts the ticks due from the moment interrupts come
+on and says when that was, so the next look at the Dell tells the two apart. The whole on-device check
 (`tools/dell-check.py`) passed, 82 of 82. A quick check of a host: the `[Sakuya] clock set from ...` line of a guest's
 serial log (more than a second or two at every boot means the clock is off) or the `ticks:` line of `/proc/clock`.
 

@@ -397,10 +397,11 @@ def mcc_libgap():
     """libgap compiled by mcc (every file but math.c, fpconv.c and setjmp.asm) links with utest compiled by mcc and passes the OS's own utest suite."""
     prepare()
     import case_threads
-    r = subprocess.run(["wsl.exe", "-e", "bash", U.wsl_path(ROOT / "tools" / "mcc_build_libgap.sh")], capture_output=True, text=True, cwd=ROOT)
+    import wslcap                                           # (a capped scope, one heavy WSL job at a time: tools/wslcap.py)
+    r = wslcap.run(["bash", U.wsl_path(ROOT / "tools" / "mcc_build_libgap.sh")], capture_output=True, text=True, cwd=ROOT)
     assert r.returncode == 0 and "built build/mcc-libgap/libgap.a" in r.stdout, r.stdout + r.stderr
     env_root = U.wsl_path(ROOT / "build" / "mcc-root2")
-    r = subprocess.run(["wsl.exe", "-e", "env", f"MCC_ROOT={env_root}", U.wsl_path(U.HOST / "mcc"), "user/bin/utest.c", *U.syslibs(), "-o", "build/mcc-out/utest"], capture_output=True, text=True, cwd=ROOT)
+    r = wslcap.run(["env", f"MCC_ROOT={env_root}", U.wsl_path(U.HOST / "mcc"), "user/bin/utest.c", *U.syslibs(), "-o", "build/mcc-out/utest"], capture_output=True, text=True, cwd=ROOT)
     assert r.returncode == 0, r.stdout + r.stderr
     esp = U.make_esp("t-mcc-libgap", {"bin/utest": U.OUT / "utest"})
     with Qemu(cmdline="utest", name="t-mcc-libgap", esp=esp) as vm:

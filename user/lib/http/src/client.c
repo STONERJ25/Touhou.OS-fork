@@ -212,6 +212,13 @@ static int exchange(fetch *f, int timeout_ms) {
         if (!cfg.alpn) cfg.alpn = "http/1.1";
         if (!cfg.timeout_ms) cfg.timeout_ms = timeout_ms;
         if (cfg.timeout_ms < 0 || cfg.timeout_ms > header_ms) cfg.timeout_ms = header_ms;   /* each wait of the handshake; the reads after it are cut to the deadline exactly */
+        /* The handshake as a whole ends where the header's deadline does (or earlier, when asked): without a total of its own a server
+         * that trickled its handshake records could add up waits that were each within the silence timeout. */
+        long long left = c.deadline - now_ms();
+        int hs_ms = left > 0 ? (left < 0x7fffffff ? (int)left : 0x7fffffff) : 1;
+        if (o->handshake_timeout_ms > 0 && o->handshake_timeout_ms < hs_ms) hs_ms = o->handshake_timeout_ms;
+        if (cfg.handshake_timeout_ms > 0 && cfg.handshake_timeout_ms < hs_ms) hs_ms = cfg.handshake_timeout_ms;
+        cfg.handshake_timeout_ms = hs_ms;
         cfg.flags &= ~(unsigned)TLS_NONBLOCK;
         c.tls = tls_connect(c.fd, f->url.host, &cfg);
         if (!c.tls) { conn_close(&c); return fail(r, HTTP_E_NOMEM, "out of memory for TLS"); }

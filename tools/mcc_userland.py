@@ -52,7 +52,8 @@ def run_wsl(args, **kw):
         wsl = shutil.which("wsl.exe") or shutil.which("wsl")
         if not wsl:
             sys.exit("mcc_userland: no wsl.exe: the host mcc is a Linux program (tools/mcc_host.sh)")
-        args = [wsl, "-e", *args]
+        import wslcap                                       # (a capped scope, one heavy WSL job at a time: tools/wslcap.py)
+        return wslcap.run(args, cwd=ROOT, capture_output=True, text=True, errors="replace", **kw)
     return subprocess.run(args, cwd=ROOT, capture_output=True, text=True, errors="replace", **kw)
 
 

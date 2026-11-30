@@ -504,12 +504,19 @@ int signal_send_thread_info(Task *t, int sig, const SigInfo *info) {
     return rc;
 }
 
+/* SA_NATIVE_FAULTS (a native sa_flags bit, 2026-11-29 for winrun's structured exception handling, docs/WINDOWS.md): the handler also runs for the program's own
+ * faults, and it is called with rsi = the saved TrapFrame of its frame (what sigreturn restores: the handler may change it) and rdx = the fault address (CR2 of a
+ * page fault, rip of another fault; 0 for a signal that was sent). The trap number and the error code are that TrapFrame's vector and error. */
+#define SA_NATIVE_FAULTS 0x4UL
+
 /* A synchronous fault of the calling thread: the signal is aimed at that thread, with the default action. */
 void signal_force(Process *p, int sig) {
     if (sig <= 0 || sig >= NSIG) return;
     Task *t = current;
-    /* A native program's fault always takes the default action. A Linux program keeps a handler it installed, unless the signal is blocked or ignored, as Linux does. */
-    if (p->abi != ABI_LINUX || (t->sig_blocked & sigbit(sig)) || p->sigact[sig].handler == SIG_IGN) p->sigact[sig].handler = SIG_DFL;
+    /* A native program's fault takes the default action unless it asked for SA_NATIVE_FAULTS. A Linux program keeps a handler it installed, unless the signal is
+     * blocked or ignored, as Linux does. */
+    if ((p->abi != ABI_LINUX && !(p->sigact[sig].flags & SA_NATIVE_FAULTS)) || (t->sig_blocked & sigbit(sig)) || p->sigact[sig].handler == SIG_IGN)
+        p->sigact[sig].handler = SIG_DFL;
     t->sig_blocked &= ~sigbit(sig);
     u64 f = irq_save();
     list_purge(p, &t->sigl, sigbit(sig));               /* an entry left over from before would be taken for this fault's: it has no siginfo of its own */
@@ -706,6 +713,12 @@ __attribute__((noinline)) static void signal_deliver_slow(TrapFrame *tf) {
         tf->rip = act->handler;
         tf->rdi = (u64)sig;
         tf->rsi = tf->rdx = 0;
+        if (act->flags & SA_NATIVE_FAULTS) {                /* the saved context, and the address of this thread's fault (see SA_NATIVE_FAULTS) */
+            bool fault = t->fault_code && (SYNCHRONOUS_MASK & sigbit(sig));
+            tf->rsi = sp + 8;
+            tf->rdx = fault ? t->fault_addr : 0;
+            t->fault_code = 0;
+        }
         tf->rax = 0;
         t->sig_blocked |= (u32)act->mask | sigbit(sig);
         return;

@@ -7,8 +7,11 @@
  * socket gets the ICMPv6 message without its IP header, as Linux's does.
  */
 #include "netsock.h"
+#include "mld.h"
+#include "dhcp6.h"
 #include "kernel.h"
 #include "cpu.h"
+#include "irq.h"
 #include "mm.h"
 #include "process.h"
 #include "random.h"
@@ -52,6 +55,7 @@ static void dgrams_free(Sock *s) {
 }
 
 void sock_unlink_free(Sock *s) {
+    mld_sock_closed(s);                                                       /* its multicast memberships end with it */
     if (s->prev) s->prev->next = s->next; else g_socks = s->next;
     if (s->next) s->next->prev = s->prev;
     g_nsocks--;
@@ -112,7 +116,7 @@ void sock_autobind(Sock *s, u16 port) {
 
 /* ------------------------------------------------------------------ datagram queues */
 
-static void dgram_put(Sock *s, const u8 *data, size_t n, bool v6, u32 saddr4, const In6 *saddr6, u32 scope, u16 sport) {
+static void dgram_put(Sock *s, const u8 *data, size_t n, bool v6, u32 saddr4, const In6 *saddr6, u32 scope, u16 sport, const RecvMeta *mt) {
     Dgram *g = kmalloc(sizeof *g + n);
     if (!g) return;
     g->next = NULL;
@@ -122,6 +126,7 @@ static void dgram_put(Sock *s, const u8 *data, size_t n, bool v6, u32 saddr4, co
     g->v6 = v6;
     g->scope = scope;
     if (v6) g->saddr6 = *saddr6; else in6_zero(&g->saddr6);
+    if (mt) g->meta = *mt; else memset(&g->meta, 0, sizeof g->meta);
     memcpy(g->data, data, n);
     if (s->rq_tail) s->rq_tail->next = g; else s->rq = g;
     s->rq_tail = g;
@@ -152,13 +157,19 @@ void udp_input(NetDev *d, const u8 *p, size_t len, u32 src, u32 dst) {
     if (dport == 68 && sport == 67) { dhcp_input(d, p + 8, len - 8); return; }
     bool bcast = dst == 0xFFFFFFFFu || (dst & 0xFF) == 0xFF;
     bool delivered = false;
+    RecvMeta mt;                                                                     /* for IP_PKTINFO, IP_TTL, IP_TOS: the IP header of this packet */
+    memset(&mt, 0, sizeof mt);
+    mt.dst4 = dst;
+    mt.ttl = g_net_rx_ip ? g_net_rx_ip[8] : 64;
+    mt.tos = g_net_rx_ip ? g_net_rx_ip[1] : 0;
+    mt.ifindex = (u32)d->index + 1;
     for (Sock *s = g_socks; s; s = s->next) {
         if (s->kind != SK_UDP || !s->bound || s->lport != dport) continue;
         if (!sock_match4(s, dst) && !(bcast && s->broadcast && sk_binds4(s))) continue;
         if (s->connected && (s->wire6 || s->raddr != src || s->rport != sport)) continue;
         if (s->rd_shut_user) continue;
         if (s->rq_bytes + len > 131072) { delivered = true; continue; }                  /* receive buffer full: drop */
-        dgram_put(s, p + 8, len - 8, false, src, NULL, 0, sport);
+        dgram_put(s, p + 8, len - 8, false, src, NULL, 0, sport, &mt);
         delivered = true;
         if (!bcast) break;
     }
@@ -173,17 +184,24 @@ void udp6_input(NetDev *d, const u8 *p, size_t len, const In6 *src, const In6 *d
     if (rd16(p + 6) == 0) goto bad;                                           /* RFC 8200 section 8.1: an IPv6 receiver discards a UDP datagram with a zero checksum */
     if (net_csum(p, len, net6_pseudo_csum(src, dst, IP6P_UDP, (u32)len)) != 0xFFFF) goto bad;
     u16 sport = rd16(p), dport = rd16(p + 2);
+    if (dport == D6_CLIENT_PORT && dhcp6_input(d, p + 8, len - 8, src, dst)) return;   /* the kernel's DHCPv6 client, while it runs on the card (dhcp6.c) */
     bool mcast = in6_is_mcast(dst);
     u32 scope = in6_is_linklocal(src) ? ip6_dev_scope(d) : 0;
     bool delivered = false;
+    RecvMeta mt;                                                                     /* for IPV6_PKTINFO, IPV6_HOPLIMIT, IPV6_TCLASS: the IPv6 header of this packet */
+    memset(&mt, 0, sizeof mt);
+    mt.dst6 = *dst;
+    mt.ttl = g_rx6_pkt ? g_rx6_pkt[7] : 64;
+    mt.tos = g_rx6_pkt ? (u8)(((g_rx6_pkt[0] & 0x0F) << 4) | (g_rx6_pkt[1] >> 4)) : 0;
+    mt.ifindex = ip6_dev_scope(d);
     g_ip6_stats.udp_in_datagrams++;
     for (Sock *s = g_socks; s; s = s->next) {
         if (s->kind != SK_UDP || !s->bound || s->lport != dport || !sock_match6(s, dst, d)) continue;
-        if (mcast && !in6_is_any(&s->laddr6)) continue;                       /* a group is heard by the sockets bound to :: only (sockets cannot join groups) */
+        if (mcast && !in6_is_any(&s->laddr6) && !in6_eq(&s->laddr6, dst)) continue;   /* a group is heard by the sockets bound to :: or to the group (mld.c: joining lets it in) */
         if (s->connected && (!s->wire6 || !in6_eq(&s->raddr6, src) || s->rport != sport)) continue;
         if (s->rd_shut_user) continue;
         if (s->rq_bytes + len > 131072) { delivered = true; continue; }
-        dgram_put(s, p + 8, len - 8, true, 0, src, scope, sport);
+        dgram_put(s, p + 8, len - 8, true, 0, src, scope, sport, &mt);
         delivered = true;
         if (!mcast) break;
     }
@@ -213,8 +231,11 @@ void udp6_error(const In6 *laddr, u16 lport, const In6 *raddr, u16 rport, int er
         }
 }
 
-static int udp_send(Sock *s, const u8 *data, size_t n, u32 daddr, u16 dport) {
+/* o: what a sendmsg's control messages asked of this datagram (NULL: nothing): a source address of this host (else ENETUNREACH, which is what Linux's route
+ * lookup answers for IP_PKTINFO naming another host's address; observed, tests/linux/golden/net2_cmsg.txt), a TTL, a TOS. */
+static int udp_send(Sock *s, const u8 *data, size_t n, u32 daddr, u16 dport, const SendOpts *o) {
     if (n > 65507) return -EMSGSIZE;
+    if (o && o->have_src && !net_is_local(o->src4)) return -ENETUNREACH;
     if (!daddr) daddr = INADDR_LOOPBACK;                             /* sending to 0.0.0.0 means "this host" */
     bool bcast = daddr == 0xFFFFFFFFu;
     if (!bcast) for (NetDev *d = netdev_by_index(0); d; d = netdev_by_index(d->index + 1)) if (d->bcast && d->bcast == daddr) bcast = true;
@@ -224,7 +245,8 @@ static int udp_send(Sock *s, const u8 *data, size_t n, u32 daddr, u16 dport) {
         if (!p) return -EADDRINUSE;
         sock_autobind(s, p);
     }
-    u32 src = s->laddr;
+    u8 ttl = o && o->ttl >= 0 ? (u8)o->ttl : s->ttl, tos = o && o->tos >= 0 ? (u8)o->tos : s->tos;
+    u32 src = o && o->have_src ? o->src4 : s->laddr;
     if (!src && !bcast) { src = ip_source_for(daddr); if (!src) return -ENETUNREACH; }
     size_t total = 8 + n;
     NetBuf *nb = nb_alloc();
@@ -236,7 +258,7 @@ static int udp_send(Sock *s, const u8 *data, size_t n, u32 daddr, u16 dport) {
         u16 c = (u16)~net_csum(u, total, net_pseudo_csum(psrc, daddr, IPPROTO_UDP, (u16)total));
         if (c == 0) c = 0xFFFF;
         memcpy(u + 6, &c, 2);
-        return ip_output(src, daddr, IPPROTO_UDP, s->ttl, s->tos, false, nb);
+        return ip_output(src, daddr, IPPROTO_UDP, ttl, tos, false, nb);
     }
     nb_free(nb);
     u8 *big = kmalloc(total);
@@ -247,13 +269,14 @@ static int udp_send(Sock *s, const u8 *data, size_t n, u32 daddr, u16 dport) {
     u16 c = (u16)~net_csum(big, total, net_pseudo_csum(psrc, daddr, IPPROTO_UDP, (u16)total));
     if (c == 0) c = 0xFFFF;
     memcpy(big + 6, &c, 2);
-    int rc = ip_output_buf(src, daddr, IPPROTO_UDP, s->ttl, s->tos, false, big, total);
+    int rc = ip_output_buf(src, daddr, IPPROTO_UDP, ttl, tos, false, big, total);
     kfree(big);
     return rc;
 }
 
-static int udp6_send(Sock *s, const u8 *data, size_t n, const SockAddr *to) {
+static int udp6_send(Sock *s, const u8 *data, size_t n, const SockAddr *to, const SendOpts *o) {
     if (n > IP6_MAX_PAYLOAD - 8) return -EMSGSIZE;
+    if (o && o->have_src && !ip6_is_ours(&o->src6)) return -EINVAL;     /* ip6_datagram_send_ctl: the source must be an address of this host */
     In6 dst = to->a6;
     if (in6_is_any(&dst)) { in6_zero(&dst); dst.b[15] = 1; }                 /* sending to :: means "this host" */
     if (!s->bound) {
@@ -261,7 +284,8 @@ static int udp6_send(Sock *s, const u8 *data, size_t n, const SockAddr *to) {
         if (!p) return -EADDRINUSE;
         sock_autobind(s, p);
     }
-    const In6 *hint = (s->m6 && !in6_is_any(&s->laddr6)) ? &s->laddr6 : NULL;
+    u8 hops = o && o->ttl >= 0 ? (u8)o->ttl : s->ttl, tclass = o && o->tos >= 0 ? (u8)o->tos : s->tos;
+    const In6 *hint = o && o->have_src ? &o->src6 : (s->m6 && !in6_is_any(&s->laddr6)) ? &s->laddr6 : NULL;
     u32 scope = to->scope ? to->scope : s->scope;
     Pick6 pk;
     int rc = ip6_pick(hint, &dst, scope, &pk);
@@ -285,8 +309,8 @@ static int udp6_send(Sock *s, const u8 *data, size_t n, const SockAddr *to) {
     if (c == 0) c = 0xFFFF;
     memcpy(u + 6, &c, 2);
     g_ip6_stats.udp_out_datagrams++;
-    if (nb) return ip6_send_nb(&pk, &dst, IP6P_UDP, s->ttl, s->tos, true, nb);
-    rc = ip6_send_data(&pk, &dst, IP6P_UDP, s->ttl, s->tos, true, big, total);
+    if (nb) return ip6_send_nb(&pk, &dst, IP6P_UDP, hops, tclass, true, nb);
+    rc = ip6_send_data(&pk, &dst, IP6P_UDP, hops, tclass, true, big, total);
     kfree(big);
     return rc;
 }
@@ -308,14 +332,14 @@ void icmp_sock_deliver(const u8 *ip, size_t len) {
     } else return;
     for (Sock *s = g_socks; s; s = s->next) {
         if (s->kind != SK_ICMP || s->icmp_ident != ident || s->rq_bytes + len > 65536) continue;
-        dgram_put(s, ip, len, false, rd32(ip + 12), NULL, 0, 0);
+        dgram_put(s, ip, len, false, rd32(ip + 12), NULL, 0, 0, NULL);
     }
 }
 
 void icmp6_sock_deliver(const In6 *src, u32 scope, u16 ident, const u8 *msg, size_t len) {
     for (Sock *s = g_socks; s; s = s->next) {
         if (s->kind != SK_ICMP6 || s->icmp_ident != ident || s->rq_bytes + len > 65536) continue;
-        dgram_put(s, msg, len, true, 0, src, scope, 0);
+        dgram_put(s, msg, len, true, 0, src, scope, 0, NULL);
     }
 }
 
@@ -525,7 +549,7 @@ int sk_block(Sock *s, u32 tmo, u64 *deadline) {
     u64 ms = NET_FOREVER;
     if (tmo) {
         u64 now = net_now();
-        if (!*deadline) *deadline = now + tmo;
+        if (!*deadline) *deadline = uptime_ms_ceil() + tmo;             /* (rounded up: never early, kernel/drivers/timer.c) */
         if (now >= *deadline) return -EAGAIN;
         ms = *deadline - now;
     }
@@ -550,8 +574,12 @@ ssize_t sk_recv_ex(File *f, u8 *buf, size_t n, int mflags, u32 *from_addr, u16 *
 
 /* The same, and for a datagram socket *full (if given) becomes the length of the datagram, which is more than the result when the buffer was too small and the
  * rest was thrown away: recvmsg reports that as MSG_TRUNC. For a stream it is the byte count. */
-ssize_t sk_recv_from(File *f, u8 *buf, size_t n, int mflags, SockAddr *from, size_t *full) {
+ssize_t sk_recv_from(File *f, u8 *buf, size_t n, int mflags, SockAddr *from, size_t *full) { return sk_recv_meta(f, buf, n, mflags, from, full, NULL); }
+
+/* The same, and *meta (if given) becomes what arrived with the datagram: its destination, TTL, TOS and card (zero for a stream). */
+ssize_t sk_recv_meta(File *f, u8 *buf, size_t n, int mflags, SockAddr *from, size_t *full, RecvMeta *meta) {
     Sock *s = f->priv;
+    if (meta) memset(meta, 0, sizeof *meta);
     bool nb = (f->flags & O_NONBLOCK) || (mflags & MSG_DONTWAIT);
     bool peek = (mflags & MSG_PEEK) != 0;
     u64 deadline = 0;
@@ -590,6 +618,7 @@ ssize_t sk_recv_from(File *f, u8 *buf, size_t n, int mflags, SockAddr *from, siz
                     if (g->v6) { from->fam = AF_INET6; from->a6 = g->saddr6; from->scope = g->scope; }
                     else { from->fam = AF_INET; from->a4 = g->saddr; }
                 }
+                if (meta) *meta = g->meta;
                 if (!peek) {
                     s->rq = g->next;
                     if (!s->rq) s->rq_tail = NULL;
@@ -623,7 +652,10 @@ ssize_t sk_send(File *f, const u8 *buf, size_t n, int mflags, bool have_addr, u3
     return sk_send_to(f, buf, n, mflags, have_addr ? &to : NULL);
 }
 
-ssize_t sk_send_to(File *f, const u8 *buf, size_t n, int mflags, const SockAddr *to) {
+ssize_t sk_send_to(File *f, const u8 *buf, size_t n, int mflags, const SockAddr *to) { return sk_send_opts(f, buf, n, mflags, to, NULL); }
+
+/* The same with what a sendmsg's control messages asked of the datagram (o, may be NULL; only UDP looks at it). */
+ssize_t sk_send_opts(File *f, const u8 *buf, size_t n, int mflags, const SockAddr *to, const SendOpts *o) {
     Sock *s = f->priv;
     bool nb = (f->flags & O_NONBLOCK) || (mflags & MSG_DONTWAIT);
     u64 deadline = 0;
@@ -668,10 +700,10 @@ ssize_t sk_send_to(File *f, const u8 *buf, size_t n, int mflags, const SockAddr 
         if (have) {
             if (s->err) { rc = -s->err; s->err = 0; }
             else if (s->wr_shut) { rc = -EPIPE; sigpipe = true; }
-            else if (dst.fam == AF_INET6) { int r = udp6_send(s, buf, n, &dst); rc = r ? r : (ssize_t)n; }
+            else if (dst.fam == AF_INET6) { int r = udp6_send(s, buf, n, &dst, o); rc = r ? r : (ssize_t)n; }
             else if (s->family == AF_INET6 && s->v6only) rc = -ENETUNREACH;      /* an IPv4 destination from a socket that takes no IPv4 */
             else if (s->family == AF_INET6 && s->bound && !s->m4) rc = -ENETUNREACH;
-            else { int r = udp_send(s, buf, n, dst.a4, dst.port); rc = r ? r : (ssize_t)n; }
+            else { int r = udp_send(s, buf, n, dst.a4, dst.port, o); rc = r ? r : (ssize_t)n; }
         }
     } else if (s->kind == SK_ICMP6) {
         SockAddr dst;

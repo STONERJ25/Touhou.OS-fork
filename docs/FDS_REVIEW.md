@@ -13,7 +13,7 @@ is `irq_save`, and threads of a process share one `Process` and so one table.
 |---|---------|----------|--------|
 | 1 | `fd_reserve` freed the replaced table at once; lock-free readers and writers could touch freed memory | crash (heap corruption) | fixed |
 | 2 | `fd_flags[fd] |= FD_CLOEXEC` and `F_SETFD` outside the lock can lose the flag when a sibling grows the table in the same instant | wrong result | fixed (second round) |
-| 3 | `sys_dup2`, `sys_fcntl(F_DUPFD)` and others use `fd_get` and take the reference afterwards | crash (older than this work) | fixed for `dup`, `dup2`, `fcntl` (second round); the general pattern stays |
+| 3 | `sys_dup2`, `sys_fcntl(F_DUPFD)` and others use `fd_get` and take the reference afterwards | crash (older than this work) | fixed for `dup`, `dup2`, `fcntl` (second round); **closed in the hardening third round (2026-11-29)** for every other call outside `linux-net-2`'s files, with a deterministic test (below) |
 | 4 | signalfd and pidfd had no wait queue: poll, select, epoll looked again every few ms | cosmetic (latency, CPU) | fixed |
 | 5 | `pidfd_send_signal` to an unreaped zombie answered `ESRCH`; Linux answers 0 | wrong result | fixed |
 | 6 | `kill(2)` of an unreaped zombie answers `ESRCH`; Linux answers 0 | wrong result | open (kernel/sys/signal.c, owner's call) |
@@ -57,6 +57,14 @@ sites (converted in the second round, see below) were: `sys_fcntl` `F_SETFD` (ke
 `sys_dup2` and `F_DUPFD` call `fd_get` and then `file_get`: a sibling thread that closes the descriptor in between frees the `File` first. Every system call that
 uses `fd_get` and then sleeps in the file's operation has the same exposure; `fd_get_ref` exists for it. Not new with the growing table and not changed here.
 
+**Closed in the third hardening round (2026-11-29, `agent/hardening-3`; docs/HARDENING.md, "Descriptor references").** The native `lseek`, `fstat`, `readdir`, `ftruncate`, `ioctl` and
+`mmap` (which the Linux personality reaches too) and the Linux `fcntl(F_GETPIPE_SZ/F_SETPIPE_SZ)`, `ioctl(FIONBIO)`, `/dev/ptmx` open and `pipe2` hold a reference while they use the
+`File`; the other calls did already. What still calls `fd_get` only checks that a descriptor is open (`select`'s first pass, `close_range`, the Linux record locks and seals) or runs with
+interrupts off (`pidfd_getfd`). Left for `linux-net-2`, whose files they are: kernel/net/sockcall.c `sys_sendto`, `sys_recvfrom`, `sys_getsockname`, `sys_getpeername`,
+`sys_setsockopt`, `sys_getsockopt` and kernel/linux/net.c `lnx_accept4`. **The deterministic test** is the knob `fdrace=N` (kernel/sys/process.c): a lookup of descriptor N in a threaded
+process waits until a sibling has closed it, and the kernel warns when the `File` it hands out was freed meanwhile. `hardening3_fd_race` makes ten calls through that window and all of them
+find their `File` alive; `hardening3_fd_race_control` (`fdrace=N,borrow`: the reference is dropped for the window, as before the round) finds it freed in all ten.
+
 ### Second round (the same afternoon): findings 2 and 3, and who still touches the table directly
 
 * Every writer of descriptor flags goes through `fd_setflags` (set and clear under the table lock, `-EBADF` for a descriptor that is not open): `F_SETFD`
@@ -72,11 +80,12 @@ uses `fd_get` and then sleeps in the file's operation has the same exposure; `fd
   `process_finalize` and the two undo loops of a failed fork: the last thread of the process, or a child nobody else can see yet;
   kernel/drivers/blk_unlock.c `claimable`: **unlocked**, the caller's own table, compares pointers only and dereferences none (a stale answer is a grant refused or
   given to a file the process held an instant ago; the retired-table rule keeps the read inside valid memory).
-* What stays of finding 3: `fd_get` itself (no lock, no reference) is used by most system calls that then call into the file (`read`, `write`, `ioctl`, `lseek` ...);
+* What stayed of finding 3 after this round: `fd_get` itself (no lock, no reference) was used by most system calls that then call into the file (`read`, `write`, `ioctl`, `lseek` ...);
   a sibling thread closing the descriptor during such a call can free the `File` under it. That is the kernel's rule from before the growing table (one
-  reference per descriptor, calls borrow it) and changing it means every call site; not done here.
+  reference per descriptor, calls borrow it) and changing it means every call site; not done here. (Done in the hardening third round, see finding 3 above.)
 * Not done: the kernel selftest that forces a yield inside `fd_get`'s unlocked window to prove finding 1 (it needs a test hook inside `fd_get`; left out to keep the
-  hot path as it is until somebody wants it).
+  hot path as it is until somebody wants it). The third round's `fdrace=N` hook forces a different window, a close during a call (finding 3): it waits after the lookup, and
+  reads the table afresh each time, so it does not replace a table under a reader that holds the old one.
 
 ### Things that were checked and are right
 
@@ -115,5 +124,5 @@ uses `fd_get` and then sleeps in the file's operation has the same exposure; `fd
 ## Not done
 
 * The shell test inside the **Linux root** (a real `sh` and `mkfifo` from the user-provided archive): the native shell runs the same line instead.
-* Finding 6 (the owner's decision) and the rest of finding 3 (`fd_get` borrowed by ordinary calls). `signalfd`: a signal that is in the set but not blocked is read by whoever comes first, a read or the handler (Linux: the handler).
+* Finding 6 (the owner's decision). (The rest of finding 3, `fd_get` borrowed by ordinary calls, was closed by the hardening third round, except the socket calls of `linux-net-2`'s files.) `signalfd`: a signal that is in the set but not blocked is read by whoever comes first, a read or the handler (Linux: the handler).
 * `waitid(P_PIDFD)` on a pidfd with `O_NONBLOCK` should answer `EAGAIN` instead of waiting (waitid(2)); not checked here.

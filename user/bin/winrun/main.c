@@ -8,7 +8,8 @@
  * space separates arguments, an argument with a space, a tab or a quote is quoted, backslashes are doubled only in front of a quote).
  *
  * Exit status: what the program gives ExitProcess (or returns from its entry), 126 for a file that cannot be run, 127 for a call of a function that is not
- * built in, 2 for a usage error. */
+ * built in, 2 for a usage error; W4: the exception code of an unhandled exception (seh.c; a native parent sees its low 8 bits: 0xC0000005 is 5), 0x42 when a
+ * DLL's DllMain refuses to start (STATUS_DLL_INIT_FAILED, 0xC0000142). */
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -73,10 +74,12 @@ int main(int argc, char **argv) {
     if (!file || got != len) { fprintf(stderr, "winrun: %s: read failed\n", path); return 126; }
 
     static PeImage pe;
-    char err[256];
+    char err[512];
     if (pe_parse(&pe, file, len, err, sizeof err)) { fprintf(stderr, "winrun: %s: %s\n", path, err); return 126; }
     uint64_t base = winrun_load(&pe, err, sizeof err);
     if (!base) { fprintf(stderr, "winrun: %s: %s\n", path, err); return 126; }
+    /* W4: the program is the first module (TLS, .pdata, its name), before its imports load its DLLs */
+    if (!winrun_add_module(&pe, base, path, 0, err, sizeof err)) { fprintf(stderr, "winrun: %s: %s\n", path, err); return 126; }
     if (winrun_resolve(&pe, (uint8_t *)base, err, sizeof err)) { fprintf(stderr, "winrun: %s: %s\n", path, err); return 126; }
     winrun_protect(&pe, base);
 
@@ -100,12 +103,12 @@ int main(int argc, char **argv) {
     gap_set_gsbase(teb);
     int have_gs = gap_get_gsbase() == teb;
     win32_gs_ready(have_gs);
-    void *entry = (void *)(base + pe.entry_rva);
     if (winrun_verbose) fprintf(stderr, "winrun: entry 0x%llx, TEB 0x%llx (gs %s), stack 0x%llx-0x%llx, command line [%s]\n", (unsigned long long)(base + pe.entry_rva),
                                 (unsigned long long)teb, have_gs ? "set" : "NOT set: this kernel has no SYS_gsbase", (unsigned long long)stack,
                                 (unsigned long long)stack + stack_size, cmd);
+    winrun_seh_init();                              /* W4: faults become Windows exceptions (seh.c) */
     fflush(NULL);
-    uint32_t rc = winrun_call_on_stack(entry, stack + stack_size);
+    uint32_t rc = winrun_call_on_stack((void *)winrun_process_start, stack + stack_size);     /* the TLS and DLL attach work, then the entry */
     fflush(NULL);
     _exit((int)rc);
 }

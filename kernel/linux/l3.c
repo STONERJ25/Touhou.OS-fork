@@ -410,10 +410,11 @@ long lnx_open_ptmx(int flags) {
     memset(&t, 0, sizeof t);                                  /* no buffer: the master's descriptor is all the caller gets */
     long fd = open_pair(&t);
     if (fd < 0) return fd == -ENOSPC ? -EAGAIN : fd;          /* all the pairs are in use: EAGAIN, as a system out of pseudo-terminals says */
-    File *f = fd_get(me(), (int)fd);
+    File *f = fd_get_ref(me(), (int)fd);                     /* the descriptor is already in the table: another thread may close it while file_set_path allocates */
     if (f) {
         if (flags & O_NONBLOCK) f->flags |= O_NONBLOCK;
         file_set_path(f, "/dev/ptmx");
+        file_put(f);
     }
     if (flags & O_CLOEXEC) fd_setflags(me(), (int)fd, FD_CLOEXEC, 0);
     return fd;

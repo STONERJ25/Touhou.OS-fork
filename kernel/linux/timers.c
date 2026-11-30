@@ -69,26 +69,50 @@ static void timeval_of_ms(u64 ms, struct lnx_timeval *t) { t->sec = (s64)(ms / 1
 #define CLK_BOOTTIME_ALARM      9
 #define CLK_TAI                 11
 
-/* The time of a clock in milliseconds; false when the number names no clock here. The wall clock and the tick clock are the two bases; the CPU clocks count the
- * ticks the scheduler charged. */
-static bool clock_ms(int clock, u64 *ms) {
+/* The time of a clock in nanoseconds; false when the number names no clock here. The wall clock and the uptime are the two bases, to the nanosecond since the
+ * uptime counts the TSC (kernel/drivers/timer.c; with "clock=ticks" they move in whole ticks); the coarse clocks are cut to the millisecond, as coarse as a tick;
+ * the CPU clocks count the ticks the scheduler charged. */
+static bool clock_ns(int clock, u64 *ns) {
     u64 total;
     switch (clock) {
-    case CLK_REALTIME: case CLK_REALTIME_COARSE: case CLK_REALTIME_ALARM: case CLK_TAI:
-        *ms = time_now_ms();
+    case CLK_REALTIME: case CLK_REALTIME_ALARM: case CLK_TAI:
+        *ns = time_now_ns();
         return true;
-    case CLK_MONOTONIC: case CLK_MONOTONIC_RAW: case CLK_MONOTONIC_COARSE: case CLK_BOOTTIME: case CLK_BOOTTIME_ALARM:
-        *ms = uptime_ms();
+    case CLK_REALTIME_COARSE:
+        *ns = time_now_ns() / 1000000 * 1000000;
+        return true;
+    case CLK_MONOTONIC: case CLK_MONOTONIC_RAW: case CLK_BOOTTIME: case CLK_BOOTTIME_ALARM:
+        *ns = uptime_ns();
+        return true;
+    case CLK_MONOTONIC_COARSE:
+        *ns = uptime_ns() / 1000000 * 1000000;
         return true;
     case CLK_PROCESS_CPUTIME_ID:
         process_cpu_ticks(me(), NULL, &total);
-        *ms = total * 1000 / TIMER_HZ;
+        *ns = total * (1000000000ULL / TIMER_HZ);
         return true;
     case CLK_THREAD_CPUTIME_ID:
-        *ms = current->cpu_ticks * 1000 / TIMER_HZ;
+        *ns = current->cpu_ticks * (1000000000ULL / TIMER_HZ);
         return true;
     default:
         return false;
+    }
+}
+
+static bool clock_ms(int clock, u64 *ms) {
+    u64 ns;
+    if (!clock_ns(clock, &ns)) return false;
+    *ms = ns / 1000000;
+    return true;
+}
+
+/* The resolution clock_getres reports: one nanosecond for the clocks that read the TSC, one tick for the coarse and the CPU clocks (and for every clock
+ * under "clock=ticks"). */
+static u64 clock_res_ns(int clock) {
+    if (!timer_clock_is_tsc()) return 1000000000ULL / TIMER_HZ;
+    switch (clock) {
+    case CLK_REALTIME_COARSE: case CLK_MONOTONIC_COARSE: case CLK_PROCESS_CPUTIME_ID: case CLK_THREAD_CPUTIME_ID: return 1000000000ULL / TIMER_HZ;
+    default: return 1;
     }
 }
 
@@ -144,7 +168,7 @@ static long sleep_until(u64 end, u64 urem) {
         if (signal_pending_now(me())) {
             irq_restore(f);
             if (urem) {
-                u64 now = uptime_ms(), left = end > now ? end - now : 0;
+                u64 now = uptime_ms_ceil(), left = end > now ? end - now : 0;
                 struct lnx_timespec r;
                 timespec_of_ms(left, &r);
                 if (copy_to_user((void *)urem, &r, sizeof r)) return -EFAULT;
@@ -172,7 +196,7 @@ static long timespec_ms(u64 ureq, u64 *ms) {
 long lnx_nanosleep(TrapFrame *tf) {
     u64 ms;
     long rc = timespec_ms(A0(tf), &ms);
-    return rc ? rc : sleep_until(uptime_ms() + ms, A1(tf));
+    return rc ? rc : sleep_until(uptime_ms_ceil() + ms, A1(tf));
 }
 
 #define LNX_TIMER_ABSTIME 1
@@ -191,29 +215,28 @@ long lnx_clock_nanosleep(TrapFrame *tf) {
     u64 ms;
     long rc = timespec_ms(A2(tf), &ms);
     if (rc) return rc;
-    if (!(flags & LNX_TIMER_ABSTIME)) return sleep_until(uptime_ms() + ms, A3(tf));
+    if (!(flags & LNX_TIMER_ABSTIME)) return sleep_until(uptime_ms_ceil() + ms, A3(tf));
     u64 now;
     clock_ms(clock, &now);
-    return ms <= now ? 0 : sleep_until(uptime_ms() + (ms - now), 0);
+    return ms <= now ? 0 : sleep_until(uptime_ms_ceil() + (ms - now), 0);
 }
 
 /* ------------------------------------------------------------------ clock_gettime, clock_getres */
 
 long lnx_clock_gettime(TrapFrame *tf) {
-    u64 ms;
-    if (!clock_ms((int)A0(tf), &ms)) return -EINVAL;
-    struct lnx_timespec ts;
-    timespec_of_ms(ms, &ts);
+    u64 ns;
+    if (!clock_ns((int)A0(tf), &ns)) return -EINVAL;
+    struct lnx_timespec ts = { (s64)(ns / 1000000000ULL), (s64)(ns % 1000000000ULL) };
     return copy_to_user((void *)A1(tf), &ts, sizeof ts);
 }
 
-/* clock_getres(clock, res): one tick, 1 ms, for every clock this system has; a null pointer only asks whether the clock exists. */
+/* clock_getres(clock, res): what clock_res_ns says; a null pointer only asks whether the clock exists. */
 long lnx_clock_getres(TrapFrame *tf) {
-    u64 ms;
-    if (!clock_ms((int)A0(tf), &ms)) return -EINVAL;
+    u64 ns;
+    if (!clock_ns((int)A0(tf), &ns)) return -EINVAL;
     if (!A1(tf)) return 0;
-    struct lnx_timespec ts;
-    timespec_of_ms(1000 / TIMER_HZ, &ts);
+    u64 res = clock_res_ns((int)A0(tf));
+    struct lnx_timespec ts = { (s64)(res / 1000000000ULL), (s64)(res % 1000000000ULL) };
     return copy_to_user((void *)A1(tf), &ts, sizeof ts);
 }
 
@@ -225,7 +248,7 @@ long lnx_clock_getres(TrapFrame *tf) {
 
 /* The state of one interval timer as a value/interval pair in milliseconds. */
 static void itimer_get(Process *p, int which, u64 *value, u64 *interval) {
-    u64 now = uptime_ms();
+    u64 now = uptime_ms_ceil();                     /* (time left from the rounded-up uptime: never more than was set, kernel/drivers/timer.c) */
     switch (which) {
     case ITIMER_REAL:
         *value = p->alarm_at ? (p->alarm_at > now ? p->alarm_at - now : 1) : 0;
@@ -246,7 +269,7 @@ static void itimer_set(Process *p, int which, u64 value, u64 interval) {
     switch (which) {
     case ITIMER_REAL: {
         bool had = p->alarm_at != 0;
-        p->alarm_at = value ? uptime_ms() + value : 0;
+        p->alarm_at = value ? uptime_ms_ceil() + value : 0;
         p->alarm_interval = value ? interval : 0;               /* a disarmed timer keeps no interval */
         if (!had && value) g_alarms_armed++;
         else if (had && !value) g_alarms_armed--;
@@ -300,14 +323,16 @@ long lnx_setitimer(TrapFrame *tf) {
 
 /* The scheduler charged a tick to the process: the CPU-time interval timers count down. Called from the timer interrupt (kernel/sched/task.c) while either
  * is armed. The signal is the kernel's own (SI_KERNEL); the timer reloads from its interval, or stops. */
-void ktimers_cpu_tick(Process *p, bool user) {
-    if (user && p->itimer_virt && --p->itimer_virt == 0) {
-        p->itimer_virt = p->itimer_virt_iv;
-        signal_send(p, SIGVTALRM);
+/* n ticks of CPU time went to p (usually 1; more when ticks were lost: kernel/drivers/timer.c, tick_charge). */
+void ktimers_cpu_tick(Process *p, bool user, u32 n) {
+    if (!n) return;
+    if (user && p->itimer_virt) {
+        if (p->itimer_virt <= n) { p->itimer_virt = p->itimer_virt_iv; signal_send(p, SIGVTALRM); }
+        else p->itimer_virt -= n;
     }
-    if (p->itimer_prof && --p->itimer_prof == 0) {
-        p->itimer_prof = p->itimer_prof_iv;
-        signal_send(p, SIGPROF);
+    if (p->itimer_prof) {
+        if (p->itimer_prof <= n) { p->itimer_prof = p->itimer_prof_iv; signal_send(p, SIGPROF); }
+        else p->itimer_prof -= n;
     }
 }
 
@@ -487,7 +512,7 @@ long lnx_timer_create(TrapFrame *tf) {
 
 /* The state of a timer as a value/interval pair, in ms. irq off. */
 static void timer_state(const KTimer *k, u64 *value, u64 *interval) {
-    u64 now = uptime_ms();
+    u64 now = uptime_ms_ceil();                     /* (never more left than was set) */
     *value = k->armed ? (k->expiry > now ? k->expiry - now : 1) : 0;
     *interval = k->armed ? k->interval : 0;
 }
@@ -515,7 +540,7 @@ long lnx_timer_settime(TrapFrame *tf) {
     }
     k->overrun = 0;
     if (value) {
-        k->expiry = uptime_ms() + first;
+        k->expiry = uptime_ms_ceil() + first;
         k->interval = interval;
         k->armed = true;
         armed_link(k);

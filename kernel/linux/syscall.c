@@ -565,6 +565,7 @@ static long clone_thread(TrapFrame *tf, u64 flags) {
     Process *p = me();
     if (p->vfork_parent) return -EAGAIN;            /* a vfork child lives on borrowed memory until it execs: no threads there */
     if (p->nthreads >= THREADS_PER_PROC_MAX || thread_count() >= THREADS_TOTAL_MAX) return -EAGAIN;
+    if (rlimit_nproc_exceeded(p)) return -EAGAIN;  /* RLIMIT_NPROC: the real user's tasks, threads included (kernel/sys/rlimit.c) */
     int utid = process_alloc_id();
     if ((flags & LNX_CLONE_PARENT_SETTID) && A2(tf) && copy_to_user((void *)A2(tf), &utid, sizeof utid)) return -EFAULT;
     if ((flags & LNX_CLONE_CHILD_SETTID) && A3(tf) && copy_to_user((void *)A3(tf), &utid, sizeof utid)) return -EFAULT;     /* the memory is shared: the child sees it at once */
@@ -609,13 +610,13 @@ static long futex_timeout(u64 utimeout, bool absolute, bool realtime, u64 *deadl
     if (copy_from_user(&ts, (void *)utimeout, sizeof ts)) return -EFAULT;
     if (ts.sec < 0 || ts.nsec < 0 || ts.nsec >= 1000000000) return -EINVAL;
     u64 ms = (u64)ts.sec * 1000 + (u64)ts.nsec / 1000000 + ((ts.nsec % 1000000) ? 1 : 0);
-    if (!absolute) { *deadline = uptime_ms() + ms; return 0; }
+    if (!absolute) { *deadline = uptime_ms_ceil() + ms; return 0; }
     TrapFrame none;
     memset(&none, 0, sizeof none);
     SyscallFn wall = syscall_native(SYS_gettime_ms);
     u64 now = realtime ? (u64)(wall ? wall(&none) : 0) : uptime_ms();
     if (ms <= now) return -ETIMEDOUT;
-    *deadline = uptime_ms() + (ms - now);
+    *deadline = uptime_ms_ceil() + (ms - now);
     return 0;
 }
 
@@ -655,9 +656,10 @@ static long lnx_pipe2(TrapFrame *tf) {
     if (rc || !flags) return rc;
     if (copy_from_user(fds, (void *)A0(tf), sizeof fds)) return -EFAULT;
     for (int i = 0; i < 2; i++) {
-        File *f = fd_get(me(), fds[i]);
+        File *f = fd_get_ref(me(), fds[i]);                    /* the pipe is in the table already: another thread may close an end meanwhile */
         if (!f) continue;
         if (flags & O_NONBLOCK) f->flags |= O_NONBLOCK;
+        file_put(f);
         if (flags & O_CLOEXEC) fd_setflags(me(), fds[i], FD_CLOEXEC, 0);
     }
     return 0;
@@ -688,8 +690,8 @@ static long lnx_time(TrapFrame *tf) {
 }
 
 static long lnx_gettimeofday(TrapFrame *tf) {
-    long ms = wall_ms(tf);
-    struct { s64 sec, usec; } tv = { ms / 1000, (ms % 1000) * 1000 };
+    u64 ns = time_now_ns();                                             /* (microseconds that are real since the uptime counts the TSC) */
+    struct { s64 sec, usec; } tv = { (s64)(ns / 1000000000ULL), (s64)(ns % 1000000000ULL / 1000) };
     struct { int minuteswest, dsttime; } tz = { 0, 0 };
     if (A0(tf) && copy_to_user((void *)A0(tf), &tv, sizeof tv)) return -EFAULT;
     if (A1(tf) && copy_to_user((void *)A1(tf), &tz, sizeof tz)) return -EFAULT;
@@ -767,9 +769,9 @@ static const LinuxCall g_calls[LINUX_NSYSCALLS] = {
     [LNX_statfs] = OWN(lnx_statfs), [LNX_fstatfs] = OWN(lnx_fstatfs), [LNX_fchownat] = OWN(lnx_fchownat), [LNX_linkat] = OWN(lnx_linkat),
     [LNX_fchmodat] = OWN(lnx_fchmodat), [LNX_utimensat] = OWN(lnx_utimensat),
     [LNX_mincore] = OWN(lnx_unsupported),      /* grep asks, gets ENOSYS and carries on: not worth a log line */
-    [LNX_setxattr] = OWN(lnx_noxattr), [LNX_lsetxattr] = OWN(lnx_noxattr), [LNX_fsetxattr] = OWN(lnx_noxattr), [LNX_getxattr] = OWN(lnx_noxattr),
-    [LNX_lgetxattr] = OWN(lnx_noxattr), [LNX_fgetxattr] = OWN(lnx_noxattr), [LNX_listxattr] = OWN(lnx_noxattr), [LNX_llistxattr] = OWN(lnx_noxattr),
-    [LNX_flistxattr] = OWN(lnx_noxattr), [LNX_removexattr] = OWN(lnx_noxattr), [LNX_lremovexattr] = OWN(lnx_noxattr), [LNX_fremovexattr] = OWN(lnx_noxattr),
+    [LNX_setxattr] = OWN(lnx_noxattr), [LNX_lsetxattr] = OWN(lnx_noxattr), [LNX_fsetxattr] = OWN(lnx_noxattr), [LNX_getxattr] = OWN(lnx_getxattr),
+    [LNX_lgetxattr] = OWN(lnx_lgetxattr), [LNX_fgetxattr] = OWN(lnx_fgetxattr), [LNX_listxattr] = OWN(lnx_listxattr), [LNX_llistxattr] = OWN(lnx_llistxattr),
+    [LNX_flistxattr] = OWN(lnx_flistxattr), [LNX_removexattr] = OWN(lnx_noxattr), [LNX_lremovexattr] = OWN(lnx_noxattr), [LNX_fremovexattr] = OWN(lnx_noxattr),
     /* linux-signals (docs/COMPAT.md): sending signals with a siginfo, real-time signals */
     [LNX_kill] = OWN(lnx_kill), [LNX_tkill] = OWN(lnx_tkill), [LNX_tgkill] = OWN(lnx_tgkill),
     [LNX_rt_sigqueueinfo] = OWN(lnx_rt_sigqueueinfo), [LNX_rt_tgsigqueueinfo] = OWN(lnx_rt_tgsigqueueinfo), [LNX_waitid] = OWN(lnx_waitid), [LNX_wait4] = OWN(lnx_wait4),

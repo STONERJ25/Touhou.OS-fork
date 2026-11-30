@@ -26,6 +26,8 @@ uint64_t winrun_load(const PeImage *pe, char *err, size_t errlen) {
     const char *why = NULL;
     if (want < fixed_floor()) why = "below the end of winrun's own memory";
     else if (want + size > NATIVE_MMAP_BASE) why = "inside the kernel's mmap area";
+    for (WinModule *m = winrun_modules; m && !why; m = m->next)      /* W4: a DLL whose base another image took (MAP_FIXED would replace that one) */
+        if (want < m->base + m->size && m->base < want + size) why = "taken by another image";
     if (!why) {
         void *p = mmap((void *)want, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
         if (p == (void *)want) base = want;

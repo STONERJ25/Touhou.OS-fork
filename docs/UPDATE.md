@@ -397,6 +397,12 @@ up its network, complete an HTTP exchange and verify a P-256 signature correctly
   gives up a response header that is not complete 30 s after the connection (and one larger than 64 KiB), whatever arrives: docs/TLS.md, "Deadlines and limits of a fetch".
 - Files are still fetched into memory (the kernel and the initrd, about 12 MiB together). Streaming them to `/tmp` was looked at and left: `/tmp` is tmpfs, that is memory
   too, and the install step (`update.c`, `upd_install`) takes buffers, so the gain needs an install that reads files. Redirects to another host are followed (the signature decides what is installed).
+  **Streaming them to the ESP** (looked at again on 2026-11-29, agent `net-2`, and left for want of time and because the change belongs to `espgrant.c`): `esp_update()` takes every file
+  as a buffer three times over: it stages `NAME.new` from it, compares the staged copy with it after the remount, and reads the *current* file into memory to keep it as `.old` (so an
+  install holds the new and the old set at once). A streamed pull needs `esp_update()` to accept a file the caller has staged as `NAME.new` already (an `EspFile` with no data, its size and
+  SHA-256: after the remount the staged file is hashed and compared with that, instead of with a buffer) and to copy the kept `.old` files in pieces, compared by hash. `update pull` would then
+  open the ESP session in its detached worker first, write each body into `NAME.new` through a sink that hashes as it writes (the size limit and the per-file deadline as now), remove every
+  staged file and change nothing else on a wrong size or hash, and hand the staged entries to `esp_update()`: the order of `update.iss`, `update.try`, the kept set and the renames stays as it is.
 - The self-confirmation proves the network stack, HTTP, SHA-256 and ECDSA of the new build and nothing else (a broken desktop confirms itself; the `.old` set stays for `update rollback`).
 - The files are held in memory while they are fetched (not in `/tmp`, which is RAM as well): a 24 MB set needs that much free memory.
 - HTTPS uses the image's trust store (`/etc/ssl/cacert.pem`); plain HTTP is as safe for integrity, since the signature covers everything.

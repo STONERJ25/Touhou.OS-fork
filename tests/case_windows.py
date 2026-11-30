@@ -166,6 +166,205 @@ def windows_c_runtime_programs():
         assert out == SYSFILES and rc == 0, f"{rc}\n{out}"
 
 
+def fetch(vm, port, names):
+    """Downloads the given programs (and files) into /tmp/win, retrying while the network comes up."""
+    run(vm, "mkdir -p /tmp/win")
+    deadline = time.time() + scaled(180)
+    for n in names:
+        while True:
+            out, rc = run(vm, f"fetch -q -O /tmp/win/{n} http://10.0.2.2:{port}/{n}", timeout=120)
+            if rc == 0:
+                break
+            assert time.time() < deadline, f"could not download {n}: {out!r}"
+            time.sleep(3)
+
+
+def without_kernel_log(out):
+    """The program's own lines, and the number of kernel log lines ("[Eiki]" names every fault of a user program) that shared the console with them."""
+    lines = out.splitlines(keepends=True)
+    mine = [l for l in lines if not l.startswith("[Eiki]")]
+    return "".join(mine), len(lines) - len(mine)
+
+
+class W4Guest:
+    """One boot with the W4 files downloaded into /tmp/win."""
+    def __init__(self, name, files):
+        self.name, self.files = name, files
+
+    def __enter__(self):
+        build_programs()
+        self.srv = Serve().__enter__()
+        try:
+            self.qemu = Qemu(cmdline="text", name=self.name, net="virtio-net-pci")
+            vm = self.qemu.__enter__()
+        except BaseException:
+            self.srv.__exit__(None, None, None)
+            raise
+        try:
+            vm.expect(test_shell.PROMPT, timeout=300)
+            fetch(vm, self.srv.port, self.files)
+        except BaseException as e:
+            self.__exit__(type(e), e, e.__traceback__)       # no guest and no server left behind when the boot or a download fails
+            raise
+        return vm
+
+    def __exit__(self, *exc):
+        self.qemu.__exit__(*exc)
+        self.srv.__exit__(*exc)
+
+
+@test
+def windows_tls_static():
+    """W4: static TLS: a copy of the template per thread, gs:[0x58][_tls_index], the TLS callbacks with their four reasons (DLL_PROCESS_ATTACH before
+    main, DLL_THREAD_ATTACH and DETACH in each thread, DLL_PROCESS_DETACH at ExitProcess); the expected text is what tls.exe prints on Windows 11"""
+    with W4Guest("t-windows-tls", ["tls.exe"]) as vm:
+        out, rc = run(vm, "winrun /tmp/win/tls.exe", timeout=120)
+        assert out == TLS and rc == 0, f"{rc}\n{out}"
+
+
+@test
+def windows_seh_dispatch():
+    """W4: structured exception handling: hardware exceptions (access violation, division by zero, ud2, int3) and RaiseException dispatched through
+    .pdata/.xdata to __C_specific_handler (filters, __finally on the way, RtlUnwindEx), vectored handlers, a repaired context continued, xmm6 unwound, a
+    stack walk; unhandled ones end with the exception code; the expected text is what seh.exe prints on Windows 11"""
+    with W4Guest("t-windows-seh", ["seh.exe"]) as vm:
+        # the same lines as on Windows 11 (the kernel logs each of the 15 hardware faults on the console as well)
+        out, rc = run(vm, "winrun /tmp/win/seh.exe", timeout=120)
+        out, faults = without_kernel_log(out)
+        assert out == SEH and rc == 0, f"{rc}\n{out}"
+        assert faults == 15, f"{faults} faults logged"
+        # unhandled: Windows 11 ends the process with the exception code (0xC0000005, 0xC0000005, 0xE0000042, 0); a native parent sees its low 8 bits,
+        # and winrun says on standard error what happened
+        for arg, text, code in (("unhandled", "before\nunhandled filter: code c0000005\n", 0xC0000005), ("crash", "before\n", 0xC0000005),
+                                ("raise", "before\n", 0xE0000042), ("continue", "unhandled filter: repairing rcx\nloaded 77\n", 0)):
+            out, rc = run(vm, f"winrun /tmp/win/seh.exe {arg}", timeout=120)
+            out, _ = without_kernel_log(out)
+            assert rc == code & 0xFF and out.startswith(text), f"{arg}: {rc}\n{out}"
+            if code:
+                assert out[len(text):].startswith(f"winrun: unhandled exception 0x{code:08x} ("), f"{arg}: {out}"
+            else:
+                assert out == text, f"{arg}: {out}"
+
+
+@test
+def windows_dll_loading():
+    """W4: the program's own DLLs: load-time imports (functions, data, an ordinal), LoadLibrary/FreeLibrary counted, GetProcAddress by name and ordinal,
+    DllMain's four reasons in Windows' order, a refusing DllMain, TLS in DLLs, a DLL moved and relocated; the expected text is what dlltest.exe prints on
+    Windows 11"""
+    with W4Guest("t-windows-dll", ["dlltest.exe", "helper.dll", "dynamic.dll", "fail.dll"]) as vm:
+        out, rc = run(vm, "cd /tmp/win && winrun dlltest.exe", timeout=120)
+        assert out == DLLTEST and rc == 0, f"{rc}\n{out}"
+        # with -v: the program and helper.dll sit at their bases; dynamic.dll (twice) and fail.dll, linked at helper.dll's base, are moved and relocated
+        out, rc = run(vm, "cd / && winrun -v /tmp/win/dlltest.exe 2>&1 | grep -c 'not used (taken by another image)'", timeout=120)
+        assert out.strip() == "3", f"dynamic.dll (loaded twice) and fail.dll relocated: {out!r}"
+
+
+TLS = """callback: process attach, module is the image 1, counter 7, name template
+main: counter 7, name template, zero fill 1, index 0
+main: the block is gs:[0x58][index]: 1
+callback: thread attach, counter 7, name template
+callback: thread detach, counter 8, name changed
+thread 0: returned 8, main still has 100 main
+callback: thread attach, counter 7, name template
+callback: thread detach, counter 8, name changed
+thread 1: returned 8, main still has 100 main
+worker 0: 9001
+worker 1: 9011
+worker 2: 9021
+callbacks for the workers: 5 attach, 5 detach
+main: counter 100, name main
+callback: process detach, counter 100
+"""
+
+DLLTEST = """helper: process attach (load time), tls 5
+program tls callback: process attach
+main: helper_add(1, 2) = 43, data 40, name helper, tls 5
+GetModuleHandle: helper 1, HELPER without extension 1, wide 1, program 1
+not loaded yet: 0 error 126
+GetProcAddress: by name 1, by ordinal 7 -> 4242
+missing name: 0 error 127
+missing ordinal: 0 error 182
+kernel32: handle 1, GetCurrentThreadId through it 1
+dynamic: process attach (LoadLibrary), tls 77
+LoadLibrary: 1, a different base 1
+dynamic: sum 60, relocated pointers work, through the exported pointer 60, ordinal 3 -> 333
+dynamic tls 77
+again: same handle 1, GetModuleHandle 1
+file name: dynamic.dll (length matches 1)
+helper: thread attach 5
+dynamic: thread attach 77
+program tls callback: thread attach
+thread: helper tls 5, dynamic tls 77
+dynamic: thread detach 77
+helper: thread detach 5
+program tls callback: thread detach
+thread exit code 9; main: helper tls 6, dynamic tls 78
+FreeLibrary: 1 (still loaded 1)
+dynamic: process detach (FreeLibrary)
+FreeLibrary: 1
+after: loaded 0
+missing.dll: 0 error 126
+fail: process attach
+fail: process detach
+fail.dll: 0 error 1114, loaded 0
+dynamic: process attach (LoadLibrary), tls 77
+LoadLibraryW: 1, sum 60, tls 77
+dynamic: process detach (FreeLibrary)
+LoadLibraryExA: same 1; free 1 1
+main ends
+helper: process detach (process exit)
+program tls callback: process detach
+"""
+
+SEH = """read of address 0:
+  filter: code c0000005 flags 0 params 2 [0] [0]
+  handler: code c0000005
+write to a read-only page:
+  filter: code c0000005 flags 0 params 2 [1] [image+4000]
+  handler: still 3
+  the address is the variable's
+division by zero:
+  filter: code c0000094 flags 0 params 0
+  handler
+illegal instruction:
+  handler: code c000001d
+  at the ud2
+breakpoint:
+  filter: code 80000003 flags 0 params 1 [0]
+  at the int3 1, context rip at the int3 1
+  continued: 9
+search, then an outer handler:
+  inner filter: continue search
+  outer filter: execute
+  outer handler
+finally blocks on the way:
+  filter level3 finally (abnormal) level2 finally (abnormal) handler
+  no exception: 78, level3 finally (abnormal) level2 finally (normal) 
+RaiseException:
+  filter: code e0000001 flags 128 params 3 [1] [beef] [3]
+  handler: code e0000001
+  filter: code e0000002 flags 129 params 0
+  handler: code e0000002
+  continued after RaiseException: 1
+a filter repairs the register:
+  loaded 77
+vectored handlers:
+  vectored handler: code c0000005
+  frame filter
+  frame handler
+  removed 1
+  frame handler, vectored calls 1
+  past the ud2: 7
+  removed twice 0
+in a thread:
+  exit code 1234
+xmm6 after the unwind: 3ff8000000000000
+stack walk: 5 frames: walk3 walk2 walk1 main
+RtlPcToFileHeader: the program's 1, a heap address 1
+done
+"""
+
+
 @test
 def windows_exec_runs_mz_files():
     """W3's first step: execve of a file that starts with MZ runs /bin/winrun with its path, like a #! script, so ./hello.exe works from the shell and its

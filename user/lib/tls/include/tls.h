@@ -41,7 +41,8 @@ enum {
     TLS_E_ARG = -10,                    /* bad argument, or the call does not fit the state of the connection */
     TLS_E_NOMEM = -11,
     TLS_E_IO = -12,                     /* the socket failed (connection reset, ...) */
-    TLS_E_TIMEOUT = -13,                /* the server stayed silent longer than TlsConfig.timeout_ms */
+    TLS_E_TIMEOUT = -13,                /* the server stayed silent longer than TlsConfig.timeout_ms, or the handshake took longer than
+                                           TlsConfig.handshake_timeout_ms in total */
     TLS_E_EOF = -14,                    /* the server closed the connection during the handshake */
     TLS_E_TRUNCATED = -15,              /* the connection ended without close_notify: the data may have been cut off */
     TLS_E_PROTOCOL = -16,               /* a malformed, oversized or unexpected message */
@@ -87,6 +88,7 @@ enum {
 
 #define TLS_DEFAULT_CA_FILE "/etc/ssl/cacert.pem"   /* $SSL_CERT_FILE, when set, is tried instead */
 #define TLS_DEFAULT_TIMEOUT_MS 30000
+#define TLS_DEFAULT_HANDSHAKE_MS 60000  /* the whole handshake, when TlsConfig.handshake_timeout_ms is 0 (or timeout_ms, if longer) */
 
 typedef struct TlsConn TlsConn;
 typedef struct TlsTrust TlsTrust;       /* a set of trusted root certificates */
@@ -100,6 +102,11 @@ typedef struct TlsConfig {
     int timeout_ms;                     /* blocking calls: the longest the server may stay silent; 0 = 30 s, < 0 = forever */
     void (*random)(void *ctx, void *buf, size_t n);   /* tests only: replaces the kernel's random numbers */
     void *random_ctx;
+    /* The whole handshake, from its first message to the server's Finished, in total (a server that sends its flight a byte at a
+     * time resets timeout_ms with every byte; this does not reset): 0 = 60 s, or timeout_ms when that is longer (and no limit when
+     * timeout_ms is < 0); < 0 = no limit. Blocking calls cut each wait to what is left; a non-blocking handshake is checked at
+     * every call (the caller's poll decides how long a silent server is waited for). TLS_E_TIMEOUT. */
+    int handshake_timeout_ms;
 } TlsConfig;
 
 /* ---- what is known about a connection ---- */

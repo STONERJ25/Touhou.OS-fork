@@ -164,9 +164,17 @@ u64 pmm_reserve_pages(void) {
     return r < 64 ? 64 : r > 2048 ? 2048 : r;
 }
 
+/* The page cache (kernel/mm/pagecache.c, docs/PAGECACHE.md): cached file pages that nobody maps go back to the free list when it runs low, before an allocation fails
+ * (and so before the OOM killer is asked). The callback runs with interrupts off and allocates nothing. */
+static u64 (*g_reclaim)(u64 want);
+void pmm_set_reclaim(u64 (*fn)(u64 want)) { g_reclaim = fn; }
+#define RECLAIM_BATCH 32
+
 /* keep: free pages that must remain after this allocation (0 for the kernel's own). */
 static paddr_t alloc_keep(unsigned order, u64 keep) {
     if (order > PMM_MAX_ORDER) return 0;
+    if (failalloc_hit(__builtin_return_address(0))) return 0;           /* failalloc= on the command line (kernel/mm/failalloc.c): this one fails on purpose */
+    if (g_reclaim && g_free_pages < (1UL << order) + keep + RECLAIM_BATCH) g_reclaim((1UL << order) + keep + RECLAIM_BATCH - g_free_pages);
     u64 f = irq_save();
     if (g_free_pages < (1UL << order) + keep) { irq_restore(f); return 0; }
     unsigned o = order;

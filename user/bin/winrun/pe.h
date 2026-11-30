@@ -64,8 +64,27 @@ typedef struct {
     uint32_t iat_rva;               /* where the resolved 64-bit address goes */
 } PeImport;
 
+/* The TLS directory (the specification's "The .tls Section", IMAGE_TLS_DIRECTORY64): the addresses are VAs of the loaded image (the base relocations
+ * fix them), checked against the image at the base pe_tls is given. */
+typedef struct {
+    uint64_t start, end;            /* the raw data template: [start, end) */
+    uint64_t index_va;              /* where the loader writes the module's TLS index (a 32-bit value) */
+    uint64_t callbacks_va;          /* a null-terminated array of callback VAs, or 0 */
+    uint32_t zero_fill, characteristics;
+    unsigned ncallbacks;
+} PeTls;
+#define PE_MAX_TLS_CALLBACKS 256
+
 /* Every function returns 0 on success or -1 with a one-line reason in err (no newline). */
 int pe_parse(PeImage *pe, const uint8_t *file, size_t len, char *err, size_t errlen);
+/* The same for a DLL (W4): the DLL bit set, any subsystem, an entry point of 0 allowed (a DLL without DllMain). */
+int pe_parse_dll(PeImage *pe, const uint8_t *file, size_t len, char *err, size_t errlen);
+/* The TLS directory of a built image placed at base: 1 and *tls filled, 0 when the image has none, -1 when it is damaged. */
+int pe_tls(const PeImage *pe, const uint8_t *img, uint64_t base, PeTls *tls, char *err, size_t errlen);
+/* An export of a built image (the specification's "The .edata Section"), by name (name != NULL) or by ordinal: 0 and *rva, or *forward (the "DLL.Name"
+ * or "DLL.#ordinal" string of a forwarder, inside the image) with *rva 0; 1 when there is no such export; -1 when the export directory is damaged. */
+int pe_export(const uint8_t *img, uint32_t size_of_image, uint32_t dir_rva, uint32_t dir_size, const char *name, uint32_t ordinal, uint32_t *rva,
+              const char **forward, char *err, size_t errlen);
 /* Copies the headers and the sections into img (size_of_image bytes, which the caller zeroed). */
 void pe_build(const PeImage *pe, uint8_t *img);
 /* Walks the import table of a built image. cb returns 0 to go on, nonzero to stop (that value is returned). */

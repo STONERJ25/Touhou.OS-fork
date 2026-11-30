@@ -7,7 +7,7 @@
 #include "initcall.h"
 #include "ktime.h"
 
-static u64 g_boot_ms;                  /* wall clock at uptime 0, in milliseconds since the epoch */
+static u64 g_boot_ns;                  /* wall clock at uptime 0, in nanoseconds since the epoch (the uptime counts the TSC: kernel/drivers/timer.c) */
 
 static u8 cmos(u8 reg) {
     outb(0x70, reg);
@@ -75,22 +75,33 @@ static u64 read_rtc_epoch(void) {
 }
 
 void rtc_init(void) {
-    g_boot_ms = read_rtc_epoch() * 1000 - uptime_ms();
+    u64 chip = read_rtc_epoch() * 1000000000ULL, up = uptime_ns();
+    g_boot_ns = chip > up ? chip - up : 0;
     int y, mo, d, h, mi, s, wd;
     civil_from_epoch(time_now_sec(), &y, &mo, &d, &h, &mi, &s, &wd);
     klog("Sakuya", "wall clock %04d-%02d-%02d %02d:%02d:%02d (the clock chip is read as UTC; hwclock can fix that)", y, mo, d, h, mi, s);
 }
 
 u64 time_now_sec(void) {
-    return time_now_ms() / 1000;
+    return time_now_ns() / 1000000000ULL;
 }
 
 u64 time_now_ms(void) {
-    return g_boot_ms + uptime_ms();
+    return time_now_ns() / 1000000;
+}
+
+u64 time_now_ns(void) {
+    return g_boot_ns + uptime_ns();
+}
+
+/* The wall clock at uptime 0: it moves only when somebody sets the clock (the NTP client watches it for that). */
+u64 time_base_ms(void) {
+    return g_boot_ns / 1000000;
 }
 
 void time_set_ms(u64 ms) {
-    g_boot_ms = ms - uptime_ms();
+    u64 want = ms * 1000000, up = uptime_ns();
+    g_boot_ns = want > up ? want - up : 0;
 }
 
 u64 rtc_read_raw(void) {

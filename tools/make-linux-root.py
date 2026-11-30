@@ -123,7 +123,12 @@ def in_wsl():
     for i, a in enumerate(args):
         if a == "--out" and i + 1 < len(args):
             args[i + 1] = wsl_path(args[i + 1])
-    return subprocess.call([wsl, "-e", "python3", wsl_path(__file__), *args])
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import wslcap                                           # (a capped scope, one heavy WSL job at a time, enough free memory: tools/wslcap.py)
+    try:
+        return wslcap.call(["python3", wsl_path(__file__), *args])
+    except RuntimeError as e:
+        sys.exit(f"make-linux-root: {e}")
 
 
 def merged(path):

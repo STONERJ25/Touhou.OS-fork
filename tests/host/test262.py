@@ -357,7 +357,9 @@ def main():
         root = "/mnt/%s/%s" % (drive, str(REPO)[3:].replace("\\", "/"))
         quoted = " ".join("'" + a.replace("'", "'\\''") + "'" for a in sys.argv[1:])
         script = "cd '%s' && PYTHONUNBUFFERED=1 python3 tests/host/test262.py %s" % (root, quoted)
-        sys.exit(subprocess.call([wsl, "-d", os.environ.get("TOUHOU_WSL_DISTRO", "Ubuntu"), "-e", "sh", "-c", script]))
+        sys.path.insert(0, str(REPO / "tools"))
+        import wslcap                                       # (a capped scope, one heavy WSL job at a time: tools/wslcap.py)
+        sys.exit(wslcap.call(["sh", "-c", script], distro=os.environ.get("TOUHOU_WSL_DISTRO", "Ubuntu")))
     t262 = find_test262(args.dir)
     roots = args.paths or DEFAULT_ROOTS
     test_root = t262 / "test"

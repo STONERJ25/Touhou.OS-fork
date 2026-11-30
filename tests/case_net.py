@@ -806,7 +806,10 @@ def net_nicdebug_trace():
             if "counters since link up" in log and "descriptor error bits" in log:
                 break
             time.sleep(2)
-        assert re.search(r"tx #1 \(\d+ bytes, ring 0/0, TDH 0\): .* IPv4 proto 17 0\.0\.0\.0 > 255\.255\.255\.255 udp 68>67 .* DHCP op 1 type 1 xid [0-9a-f]{8}", log), log[-2500:]
+        # (since 2026-11-30 the first frame out is usually an MLDv2 report to ff02::16 (33:33:00:00:00:16, kernel/net/mld.c), sent when the link comes up; the
+        # DHCP DISCOVER follows it among the first traced frames)
+        assert re.search(r"tx #\d+ \(\d+ bytes, ring \d+/\d+, TDH \d+\): .* IPv4 proto 17 0\.0\.0\.0 > 255\.255\.255\.255 udp 68>67 .* DHCP op 1 type 1 xid [0-9a-f]{8}", log), log[-2500:]
+        assert re.search(r"tx #\d+ \(\d+ bytes, ring \d+/\d+, TDH \d+\): 333300000016 < \w+ type 86dd", log), "no MLD report traced:\n" + log[-2500:]
         assert re.search(r"rx #\d+ \(\d+ bytes, status \w+ errors 00\): .* udp 67>68 .* DHCP op 2 type 2 xid [0-9a-f]{8} yiaddr 10\.0\.2\.15", log), log[-2500:]
         assert re.search(r"DHCP DISCOVER sent: xid [0-9a-f]{8}", log) and "DHCP reply seen: " in log, log[-2500:]
         m = re.search(r"counters since link up:([^\n]*)", log)

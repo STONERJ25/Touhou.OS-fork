@@ -55,11 +55,21 @@
 #define LNX_SO_PROTOCOL     38
 #define LNX_SO_DOMAIN       39
 
-/* options at the IP and TCP levels */
+/* options at the IP and TCP levels; the IP and IPv6 ones that name control messages are also their cmsg_type */
+#define LNX_SOL_IPV6        41
 #define LNX_IP_TOS          1
 #define LNX_IP_TTL          2
+#define LNX_IP_PKTINFO      8
 #define LNX_IP_MTU_DISCOVER 10
 #define LNX_IP_RECVERR      11
+#define LNX_IP_RECVTTL      12
+#define LNX_IP_RECVTOS      13
+#define LNX_IPV6_RECVPKTINFO  49
+#define LNX_IPV6_PKTINFO      50
+#define LNX_IPV6_RECVHOPLIMIT 51
+#define LNX_IPV6_HOPLIMIT     52
+#define LNX_IPV6_RECVTCLASS   66
+#define LNX_IPV6_TCLASS       67
 #define LNX_TCP_NODELAY     1
 #define LNX_TCP_MAXSEG      2
 #define LNX_TCP_CORK        3

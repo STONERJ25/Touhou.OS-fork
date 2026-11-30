@@ -57,6 +57,8 @@ struct VNode {
     Mount *mount;
     void *priv;
     VNode *mounted;         /* root of the filesystem mounted on this directory, if any */
+    struct PageCache *pcache;       /* the pages of this file that mappings share (kernel/mm/pagecache.c); NULL until a mapping needs one, and for tmpfs, whose pages are the cache */
+    int writecount;                 /* > 0: open files with write access; < 0: address spaces that run this file as their program (ETXTBSY, vfs_get_write_access) */
     VNode *dbg_next, *dbg_prev;     /* the ledger of live vnodes (/proc/vnodes): where each one was made, for finding leaks */
     u64 alloc_ip[4];
 };
@@ -68,6 +70,7 @@ struct VNodeOps {
     int     (*truncate)(VNode *v, u64 size);
     int     (*ioctl)(VNode *v, File *f, unsigned long req, void *arg);
     int     (*mmap_phys)(VNode *v, u64 off, paddr_t *phys);          /* device memory that user space may map */
+    int     (*cache_page)(VNode *v, u64 off, paddr_t *phys);         /* the page cache (kernel/mm/pagecache.c): the file's own page at off, with a reference for the caller taken under the file system's lock; -EINVAL beyond the end */
     void    (*opened)(VNode *v, File *f);
     void    (*closed)(VNode *v, File *f);
     int     (*poll)(VNode *v, File *f);                              /* POLLIN | POLLOUT readiness */
@@ -131,6 +134,7 @@ struct File {
     void *priv;
     char *path;             /* absolute path it was opened by (kmalloc'd; NULL for pipes, sockets and kernel-made files): /proc/<pid>/fd */
     void *poll_watch;       /* the epoll registrations that watch this file (kernel/fs/epoll.c); file_put removes them when the last reference goes */
+    bool writer;            /* holds write access to vn (VNode.writecount) from vfs_open until the last reference goes */
 };
 
 /* ---- vnodes and open files ---- */
@@ -143,6 +147,10 @@ void   vnode_stat(VNode *v, struct gstat *st);
 File  *file_new(VNode *v, int flags, const FileOps *fops, void *priv);   /* takes over the caller's vnode reference */
 void   file_get(File *f);
 void   file_put(File *f);
+/* `File *f FILE_REF = fd_get_ref(...)`: the reference is put when f goes out of scope, on every return. For a long function with many exits that other work changes
+ * too (do_mmap); everywhere else the file_put calls are written out. */
+static inline void file_put_at_exit(File **f) { file_put(*f); }
+#define FILE_REF __attribute__((cleanup(file_put_at_exit)))
 void   file_set_path(File *f, const char *abs_path);                      /* remembers how the file was opened (copy) */
 
 /* ---- namespace ---- */
@@ -177,6 +185,11 @@ struct WaitQueue *vfs_pollwq(File *f);                                  /* the q
 void   pollq_file_released(File *f);                                    /* kernel/fs/epoll.c: the last reference is gone; forget every epoll registration of f */
 int    vfs_readdir(File *f, struct gdirent *out);                       /* 1 entry, 0 end, <0 error */
 int    vfs_ftruncate(File *f, u64 size);
+/* Running programs and writers (open(2), truncate(2), execve(2): ETXTBSY; docs/PAGECACHE.md): a regular file is either open for writing or run as a program, never both. */
+int    vfs_get_write_access(VNode *v);                                  /* 0, or -ETXTBSY while an address space runs v */
+void   vfs_put_write_access(VNode *v);
+int    vfs_deny_write_access(VNode *v);                                 /* 0, or -ETXTBSY while v is open for writing */
+void   vfs_allow_write_access(VNode *v);
 
 int    vfs_stat(const char *path, VNode *cwd, const Cred *c, int flags, struct gstat *st);
 int    vfs_mkdir(const char *path, u32 mode, const Cred *c, VNode *cwd);

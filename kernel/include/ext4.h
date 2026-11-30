@@ -19,4 +19,14 @@ extern const FsType g_ext2_type, g_ext3_type, g_ext4_type;
  * features it uses) and its volume label, or 0. The block layer (kernel/drivers/blk.c) uses it to name what a Linux partition holds in lsblk. */
 int ext4_probe_super(const void *sb, size_t len, char *fs, size_t fsn, char *label, size_t labeln);
 
+#ifndef ENODATA
+#define ENODATA 61                      /* "no data available": an attribute that is not there (the Linux number) */
+#endif
+
+/* The extended attributes of a file on an ext2/3/4 volume, for the Linux personality's getxattr and listxattr (kernel/linux/fsops.c), with the rules of xattr(7) for the
+ * caller `c`: the value's or the list's length (written to buf when size > 0), -ENODATA, -ERANGE, -EOPNOTSUPP, -EACCES, -EINVAL, -EIO. -ENOSYS: vn is not on such a volume
+ * (the caller answers for the other file systems). POSIX ACLs come out in the format of the system.posix_acl_* attributes (version 2). */
+long ext4_vn_getxattr(VNode *vn, const Cred *c, const char *name, void *buf, size_t size);
+long ext4_vn_listxattr(VNode *vn, const Cred *c, char *buf, size_t size);
+
 #endif

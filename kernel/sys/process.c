@@ -193,9 +193,46 @@ int fd_getflags(Process *p, int fd) {
     return rc;
 }
 
+/* "fdrace=N" on the kernel command line (docs/HARDENING.md, third round: "Descriptor references"): a test knob, off by default. A lookup of descriptor N by a thread of
+ * a process that has more than one thread stops after it has found the File and before it hands it to its caller, and waits (1 ms steps, at most 2 s) until another
+ * thread has closed the descriptor. That is the interleaving a preemptive kernel allows at any instruction and that no test hits by chance: with a borrowed pointer
+ * (fd_get) the close frees the File under the caller, with a reference (fd_get_ref) the File lives until the caller's file_put. When the wait ends the knob says what
+ * it saw, and warns when the File it hands out has been freed (heap_object_freed): the use after free is reported before it happens. user/test/fdrace.c is the test. */
+static int g_fdrace = -2;                           /* -2: not read yet, -1: off */
+static bool g_fdrace_borrow;                        /* "fdrace=N,borrow": fd_get_ref drops its reference for the window, as the calls did before they took one */
+
+static int fdrace_fd(void) {
+    if (g_fdrace == -2) {
+        char v[24];
+        int n = -1;
+        if (cmdline_value("fdrace", v, sizeof v) && v[0] >= '0' && v[0] <= '9') {
+            const char *s = v;
+            for (n = 0; *s >= '0' && *s <= '9' && n < FD_HARD_MAX; s++) n = n * 10 + (*s - '0');
+            g_fdrace_borrow = !strcmp(s, ",borrow");
+        }
+        g_fdrace = n;
+    }
+    return g_fdrace;
+}
+
+/* True when the File was freed during the window. */
+static bool fdrace_window(Process *p, int fd, File *f, bool referenced) {
+    klog("Hardening", "fdrace: tid %d looked up descriptor %d (%s); waiting for another thread to close it", current->utid, fd, referenced ? "with a reference" : "borrowed");
+    int waited = 0;
+    while (waited < 2000 && fd < p->fd_cap && p->fds[fd] == f) { task_sleep_ms(1); waited++; }       /* a stale table is still valid memory (fd_reserve) */
+    bool closed = !(fd < p->fd_cap && p->fds[fd] == f);
+    bool freed = heap_object_freed(f);
+    klog("Hardening", "fdrace: descriptor %d %s after %d ms; the caller's File is %s", fd, closed ? "was closed by another thread" : "was not closed", waited, freed ? "FREED" : "alive");
+    if (freed) KWARN("fdrace: the File of descriptor %d was freed while tid %d held it without a reference (use after free)", fd, current->utid);
+    return freed;
+}
+
+/* A borrowed pointer: valid only as long as nothing can close the descriptor (no other thread, or interrupts off). A system call that uses the File takes fd_get_ref. */
 File *fd_get(Process *p, int fd) {
     if (fd < 0 || fd >= p->fd_cap) return NULL;
-    return p->fds[fd];
+    File *f = p->fds[fd];
+    if (unlikely(f && fd == fdrace_fd() && p->nthreads > 1)) fdrace_window(p, fd, f, false);
+    return f;
 }
 
 /* Like fd_get, but takes a reference under the table lock: safe against another thread closing the descriptor. */
@@ -204,6 +241,14 @@ File *fd_get_ref(Process *p, int fd) {
     File *f = fd >= 0 && fd < p->fd_cap ? p->fds[fd] : NULL;
     if (f) file_get(f);
     irq_restore(fl);
+    if (unlikely(f && fd == fdrace_fd() && p->nthreads > 1)) {
+        if (g_fdrace_borrow) file_put(f);           /* the old rule, to show what the window does to a borrowed pointer: the table's reference is all that keeps f */
+        bool freed = fdrace_window(p, fd, f, !g_fdrace_borrow);
+        if (g_fdrace_borrow) {
+            if (freed) return NULL;                 /* reported above; the call answers EBADF instead of touching freed memory */
+            file_get(f);
+        }
+    }
     return f;
 }
 
@@ -296,7 +341,7 @@ bool process_vfork_release(Process *c, AddrSpace *borrowed) {
 
 static int fork_common(TrapFrame *tf, u64 settid_addr, u64 cleartid_addr, bool lend) {
     Process *par = current->proc;
-    if (rlimit_nproc_exceeded(par)) return -EAGAIN;        /* RLIMIT_NPROC: the real user has as many processes as the limit allows */
+    if (rlimit_nproc_exceeded(par)) return -EAGAIN;        /* RLIMIT_NPROC: the real user has as many tasks (processes and threads) as the limit allows */
     Process *c = process_alloc();
     if (!c) return -EAGAIN;
     c->rlim = par->rlim;

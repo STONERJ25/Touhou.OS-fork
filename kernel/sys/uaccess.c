@@ -34,7 +34,7 @@ long deadline_from_timespec(const void *uts, u64 *deadline) {
     struct gtimespec ts;
     if (copy_from_user(&ts, uts, sizeof ts)) return -EFAULT;
     if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000) return -EINVAL;
-    u64 now = uptime_ms();
+    u64 now = uptime_ms_ceil();                 /* (rounded up: the deadline never comes early, kernel/drivers/timer.c) */
     if ((u64)ts.tv_sec > (~0ULL >> 2) / 1000) { *deadline = ~0ULL; return 0; }
     u64 ms = (u64)ts.tv_sec * 1000 + (u64)ts.tv_nsec / 1000000 + ((ts.tv_nsec % 1000000) ? 1 : 0);
     *deadline = ms >= ~0ULL - now ? ~0ULL : now + ms;

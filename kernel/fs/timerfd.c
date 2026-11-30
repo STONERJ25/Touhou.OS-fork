@@ -159,14 +159,15 @@ long timerfd_set(File *f, bool absolute, const struct TfdSpec *nw, struct TfdSpe
     u64 fl = irq_save();
     u64 now = uptime_ms();
     tfd_update(t, now);
-    if (old) spec_of(t, now, old);
+    if (old) spec_of(t, uptime_ms_ceil(), old);                    /* (time left from the rounded-up uptime: never more than was set) */
     if (t->armed) { t->armed = false; armed_unlink(t); }
     t->count = 0;                                                  /* a new setting forgets the expirations nobody has read */
     t->interval = 0;
     if (nw->value_ns > 0) {                                        /* a zero value disarms */
         u64 v = ns_to_ms(nw->value_ns), at;
-        if (!absolute) at = now + (v ? v : 1);
-        else if (t->clock == 0) { u64 wall = time_now_ms(); at = v > wall ? now + (v - wall) : now; }
+        u64 base = uptime_ms_ceil();                               /* (rounded up: an expiry never comes early, kernel/drivers/timer.c) */
+        if (!absolute) at = base + (v ? v : 1);
+        else if (t->clock == 0) { u64 wall = time_now_ms(); at = v > wall ? base + (v - wall) : now; }
         else at = v > now ? v : now;
         t->interval = ns_to_ms(nw->interval_ns);
         t->expiry = at;
@@ -184,7 +185,7 @@ long timerfd_get(File *f, struct TfdSpec *cur) {
     u64 fl = irq_save();
     u64 now = uptime_ms();
     tfd_update(t, now);
-    spec_of(t, now, cur);
+    spec_of(t, uptime_ms_ceil(), cur);
     irq_restore(fl);
     return 0;
 }

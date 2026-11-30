@@ -54,6 +54,7 @@ static u64 g_tsc_hz;                    /* the boot measurement in Hz (0: none) 
 static const char *g_tsc_how = "assumed";
 static bool g_tick_lapic;               /* the local APIC timer is the tick (the PIT never answered) */
 static u32 g_pit_divisor = 1;
+static u64 g_irq_on_ns;                 /* the uptime when interrupts came on (timer_verify): ticks are due from then (the TSC counts the start before it, no tick can) */
 
 /* The uptime clock. */
 static struct {
@@ -108,6 +109,11 @@ u64 uptime_ns(void) {
 }
 
 u64 uptime_ms(void) { return uptime_ns() / 1000000; }
+
+/* The uptime in milliseconds rounded UP: the base of a deadline that a program asked for. The checks compare the rounded-down uptime with the deadline, so
+ * a sleep of N ms that starts 0.9 ms into a millisecond ends no earlier than N ms later by the nanosecond clocks; from the rounded-down uptime it ended up to a
+ * millisecond early (the ShrineC session measured nanosleep(5 ms) returning after 4.49 ms on 2026-11-30, POSIX says never less than asked). */
+u64 uptime_ms_ceil(void) { return (uptime_ns() + 999999) / 1000000; }
 
 /* A new rate from now on: the uptime goes on from where it is, only its slope changes. Interrupts are off. */
 static void clock_rebase(u64 hz) {
@@ -172,11 +178,30 @@ static void clock_watch(void) {
     if (W.seg_goal < WATCH_SEG_MAX) W.seg_goal *= 2;
 }
 
+/* How many ticks of CPU time this tick stands for: the time since the previous tick in whole ticks, as the uptime clock measured it (the fraction carried to
+ * the next one, so the sum is exact). Always one when the uptime counts the ticks. When QEMU drops ticks the task that was running is charged for the ones that
+ * never came, so the CPU-time clocks, times(), getrusage and the virtual and profiling timers keep pace with the real-time clocks: linux_rt_timers_match_linux
+ * caught a thread that computed for 200 ms by CLOCK_MONOTONIC being charged far less (2026-11-30). A gap over a second (a machine its host stopped) counts as one. */
+static u64 g_tick_last_ns, g_tick_carry_ns;
+
+static u32 tick_charge(void) {
+    if (!C.tsc) return 1;
+    u64 now = clock_ns_locked();
+    if (!g_tick_last_ns || now < g_tick_last_ns) { g_tick_last_ns = now; return 1; }
+    u64 d = now - g_tick_last_ns + g_tick_carry_ns;
+    g_tick_last_ns = now;
+    if (d > 1000000000ULL) { g_tick_carry_ns = 0; return 1; }
+    u64 n = d / NS_PER_TICK;
+    g_tick_carry_ns = d - n * NS_PER_TICK;
+    return (u32)n;
+}
+
 static void tick(void) {
     if (W.on) clock_watch();
+    u32 charge = tick_charge();
     g_ticks++;
     input_tick();
-    sched_tick();
+    sched_tick(charge);
 }
 
 static void timer_irq(int irq, void *ctx) {
@@ -304,6 +329,7 @@ void timer_init(void) {
 /* Called once with interrupts enabled: did a tick arrive? If not the PIT's interrupt is not reaching the CPU and the local APIC
  * timer replaces it. A kernel that cannot sleep cannot boot, and a PC gives no other sign of why it froze. */
 void timer_verify(void) {
+    g_irq_on_ns = uptime_ns();
     u64 t0 = g_ticks;
     for (int i = 0; i < 400 && g_ticks == t0; i++) udelay(500);         /* 200 ms: a tick every millisecond is expected */
     if (g_ticks != t0) return;
@@ -344,7 +370,8 @@ static size_t proc_clock(char *buf, size_t cap) {
     u64 seg_ms = W.last_seg_ms, sum_ms = W.sum_pm * 1000 / ACPI_TIMER_HZ;
     s64 ppm = W.last_seg_ppm;
     irq_restore(f);
-    u64 expected = g_tick_lapic ? ns / NS_PER_TICK : muldiv(ns, PIT_FREQ, (u64)g_pit_divisor * 1000000000ULL);
+    u64 since = ns > g_irq_on_ns ? ns - g_irq_on_ns : 0;
+    u64 expected = g_tick_lapic ? since / NS_PER_TICK : muldiv(since, PIT_FREQ, (u64)g_pit_divisor * 1000000000ULL);
     size_t n = 0;
     #define OUT(...) do { if (n < cap) n += (size_t)snprintf(buf + n, cap - n, __VA_ARGS__); } while (0)
     if (tsc) OUT("source: tsc\n");
@@ -358,7 +385,8 @@ static size_t proc_clock(char *buf, size_t cap) {
     OUT("watch_segments: %u, %lu ms measured in all, the last %lu ms at %ld ppm from the rate before it; %u dropped (gaps)\n",
         segments, (unsigned long)sum_ms, (unsigned long)seg_ms, (long)ppm, restarts);
     OUT("tick: %s\n", g_tick_lapic ? "local APIC timer" : "PIT");
-    OUT("ticks: %lu counted, %lu due\n", (unsigned long)ticks, (unsigned long)expected);
+    OUT("ticks: %lu counted, %lu due since interrupts came on, %lu ms into the uptime\n", (unsigned long)ticks, (unsigned long)expected,
+        (unsigned long)(g_irq_on_ns / 1000000));
     #undef OUT
     return n < cap ? n : cap;
 }

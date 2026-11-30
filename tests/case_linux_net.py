@@ -180,7 +180,14 @@ def linux_net_talks_to_the_host():
             args = f"10.0.2.2 {tcp.server_address[1]} {udp.server_address[1]} {dns.server_address[1]} {closed}"
             out, rc = base.run(vm, f"linux /tmp/net_host {args}", timeout=300)
             got = out + f"exit status: {rc}\n"
-            assert got == HOST_EXPECTED, f"the output differs:\n--- wanted\n{HOST_EXPECTED}--- got\n{got}"
+            # On a Windows host whose network has the Public firewall profile (seen on 2026-11-30), stealth mode drops a connect to a closed port instead of
+            # refusing it: QEMU's user network then never hears a refusal and the guest's connect times out after its SYN retries (110 instead of 111). The same
+            # build was refused on the home network the night before; a capture showed no answer from QEMU at all. Only that line may differ that way, and it says so.
+            stealth = HOST_EXPECTED.replace("errno 111 (ECONNREFUSED 111)", "errno 110 (ECONNREFUSED 111)")
+            if os.name == "nt" and got == stealth:
+                print("     (the refused connect timed out: this host's firewall drops connects to closed ports, as on a Public network profile; the rest equals Linux)")
+            else:
+                assert got == HOST_EXPECTED, f"the output differs:\n--- wanted\n{HOST_EXPECTED}--- got\n{got}"
     finally:
         for server in (tcp, udp, dns):
             server.shutdown()

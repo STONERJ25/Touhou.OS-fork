@@ -27,6 +27,7 @@
 #include "tty.h"
 #include "random.h"
 #include "initcall.h"
+#include "pagecache.h"
 
 #define LNX_HZ        100                                   /* AT_CLKTCK: the unit of every time in /proc/<pid>/stat and /proc/stat */
 #define LNX_RELEASE   "6.1.0-gensokyo"                      /* the same strings as uname(2) of this personality (kernel/linux/syscall.c) */
@@ -140,20 +141,22 @@ static size_t gen_loadavg(char *b, size_t cap) {
                             last_pid());
 }
 
-/* The memory totals. Linux's page cache, active and inactive lists and swap do not exist here: Buffers is 0, Cached is what tmpfs holds (it is Shmem too, as on Linux),
- * everything else a program has allocated is AnonPages, and MemAvailable is MemFree (nothing but the free list can be given back). The other lines are plausible. */
+/* The memory totals. Active and inactive lists and swap do not exist here: Buffers is 0, Cached is Linux's: the page cache (kernel/mm/pagecache.c, docs/PAGECACHE.md)
+ * plus what tmpfs holds (whose pages are the cache of its files; it is Shmem too, as on Linux), everything else a program has allocated is AnonPages, and MemAvailable is
+ * MemFree plus the cached pages that nobody maps (what the cache gives back under pressure). The other lines are plausible. */
 static size_t gen_meminfo(char *b, size_t cap) {
     u64 total = pmm_total_pages() * 4, free = pmm_free_pages_count() * 4, tmp_pages;
     tmpfs_stats(&tmp_pages);
     u64 shmem = tmp_pages * 4, slab = heap_bytes_in_use() >> 10, kstack = (u64)task_count() * (KSTACK_SIZE >> 10);
+    u64 pcache = pagecache_pages() * 4, avail = free + pagecache_unmapped_pages() * 4, cached = shmem + pcache;
     u64 used = total > free ? total - free : 0;
-    u64 anon = used > slab + shmem + kstack ? used - slab - shmem - kstack : 0;
+    u64 anon = used > slab + cached + kstack ? used - slab - cached - kstack : 0;
     u64 ptes = anon / 256 + 4;
     Buf o = { b, cap, 0 };
     bp(&o, "MemTotal:       %8lu kB\nMemFree:        %8lu kB\nMemAvailable:   %8lu kB\nBuffers:        %8lu kB\nCached:         %8lu kB\nSwapCached:     %8lu kB\n",
-       (unsigned long)total, (unsigned long)free, (unsigned long)free, 0UL, (unsigned long)shmem, 0UL);
+       (unsigned long)total, (unsigned long)free, (unsigned long)avail, 0UL, (unsigned long)cached, 0UL);
     bp(&o, "Active:         %8lu kB\nInactive:       %8lu kB\nActive(anon):   %8lu kB\nInactive(anon): %8lu kB\nActive(file):   %8lu kB\nInactive(file): %8lu kB\nUnevictable:    %8lu kB\nMlocked:        %8lu kB\n",
-       (unsigned long)(anon + shmem), 0UL, (unsigned long)anon, 0UL, (unsigned long)shmem, 0UL, 0UL, 0UL);
+       (unsigned long)(anon + cached), 0UL, (unsigned long)anon, 0UL, (unsigned long)cached, 0UL, 0UL, 0UL);
     bp(&o, "SwapTotal:      %8lu kB\nSwapFree:       %8lu kB\nZswap:          %8lu kB\nZswapped:       %8lu kB\nDirty:          %8lu kB\nWriteback:      %8lu kB\n", 0UL, 0UL, 0UL, 0UL, 0UL, 0UL);
     bp(&o, "AnonPages:      %8lu kB\nMapped:         %8lu kB\nShmem:          %8lu kB\nKReclaimable:   %8lu kB\nSlab:           %8lu kB\nSReclaimable:   %8lu kB\nSUnreclaim:     %8lu kB\n",
        (unsigned long)anon, 0UL, (unsigned long)shmem, 0UL, (unsigned long)slab, 0UL, (unsigned long)slab);
@@ -483,7 +486,23 @@ static int collect_segs(const Process *p, Seg *out, int max) {
 static u64 seg_rss(const AddrSpace *as, const Seg *s) {
     u64 n = 0;
     if (s->flags & VMA_IO) return 0;                             /* device and shared-buffer memory is not the process's own */
-    for (u64 va = s->start; va < s->end; va += PAGE_SIZE) if (vmm_translate(as->pml4, va, NULL)) n++;
+    for (u64 va = s->start; va < s->end; va += PAGE_SIZE) {
+        paddr_t p = vmm_translate(as->pml4, va, NULL);
+        if (p && !pagecache_is_zero_page(p & PTE_ADDR)) n++;      /* the shared zero page is nobody's (Linux leaves it out of RSS too) */
+    }
+    return n;
+}
+
+/* The resident pages of a file mapping that are still the file's pages (docs/PAGECACHE.md: read-only and marked copy-on-write; a page the process has written is its
+ * own, anonymous memory, as on Linux): RssFile, and the shared column of statm. */
+static u64 seg_rss_file(const AddrSpace *as, const Seg *s) {
+    u64 n = 0;
+    if ((s->flags & VMA_IO) || !s->file) return 0;
+    for (u64 va = s->start; va < s->end; va += PAGE_SIZE) {
+        u64 fl = 0;
+        paddr_t p = vmm_translate(as->pml4, va, &fl);
+        if (p && (fl & PTE_COW) && !pagecache_is_zero_page(p & PTE_ADDR)) n++;
+    }
     return n;
 }
 
@@ -496,7 +515,7 @@ static void vm_info(const PidCtx *c, VmInfo *vi) {
         u64 len = s->end - s->start, rss = seg_rss(&c->p->as, s);
         vi->size += len;
         vi->rss += rss;
-        if (s->file) vi->rss_file += rss;
+        vi->rss_file += seg_rss_file(&c->p->as, s);
         if (s->flags & VMA_STACK) vi->stack += len;
         else if ((s->prot & PROT_WRITE) && !(s->flags & VMA_IO) && !s->file) vi->data += len;
         if (s->file && (s->prot & PROT_EXEC)) {

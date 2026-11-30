@@ -7,6 +7,11 @@
  * Streams. A connection is a Conn: two byte queues (one per direction) and a wait queue shared by both ends. Each end is a Sock owned by one open File.
  * Datagrams. A datagram Sock has a queue of whole messages (UMsg); a message is added by any socket that knows the name or was connected to it. A pair made by
  * socketpair() is two datagram sockets connected to each other. A datagram Sock can be pointed at by others (their default destination), so it is counted.
+ * Sequenced packets (SOCK_SEQPACKET, unix(7)): a connection like a stream (bind, listen, accept, connect, socketpair, shutdown, end of file are the stream's),
+ * but what travels are whole records, as datagrams do: the Conn of such a socket has two queues of UMsg records (mq) instead of the byte queues. A record is
+ * read whole or cut to the reader's buffer (the rest is lost, MSG_TRUNC says so), and its descriptors and credentials travel with it. Linux builds these on its
+ * datagram code too (unix_seqpacket_sendmsg and _recvmsg call the datagram ones on a connected socket), which is why the details below follow its datagram
+ * side: EPIPE without SIGPIPE when the peer is gone, a destination address that is ignored, ECONNRESET once when the peer closed with records it never read.
  * Descriptors. A message may carry open files (SCM_RIGHTS): the message holds a reference to each until a receiver turns them into descriptors of its own or the
  * message is thrown away. On a stream the files travel with the first byte of the data they were sent with (an Anc entry with the byte position), and a read
  * stops at that position so that the next read starts with them.
@@ -22,6 +27,7 @@
 #include "vfs.h"
 #include "kernel.h"
 #include "cpu.h"
+#include "irq.h"
 #include "mm.h"
 #include "process.h"
 #include "initcall.h"
@@ -33,6 +39,10 @@
 #define DGRAM_BUDGET 262144                     /* bytes of datagrams a socket holds before senders wait */
 #define DGRAM_MAX    130000                     /* the longest datagram */
 #define DGRAM_OVERHEAD 64                       /* what a queued datagram costs besides its bytes, so that empty ones cannot fill memory */
+#ifndef SOCK_SEQPACKET
+#define SOCK_SEQPACKET 5                        /* the value of Linux and of every BSD */
+#endif
+#define UMSG_OOB     0x1                        /* MSG_OOB: no out-of-band data on a record socket (EOPNOTSUPP) */
 
 /* Descriptors on their way to one side of a stream. pos is the stream position of the first byte they were sent with. */
 typedef struct Anc {
@@ -54,6 +64,7 @@ typedef struct UMsg {
     u32   uid, gid;
     int   nfds;
     File **fds;
+    u32   cuid, cbytes;                         /* who pays for the message's memory until it is read (usermem_charge, kernel/sys/rlimit.c) */
     u8    data[];
 } UMsg;
 
@@ -70,6 +81,11 @@ typedef struct Conn {
     u8   nlen[2];                               /* the names the two ends had when the connection was made (what getsockname and getpeername show) */
     char nm[2][UNIX_PATH_MAX];
     Anc *anc[2];                                /* anc[s]: descriptors on their way to side s, in stream order */
+    u32  cuid, cbytes;                          /* who pays for the two queues while the connection lives (usermem_charge): its maker */
+    bool seq;                                   /* SOCK_SEQPACKET: records in mq; q[] are not allocated */
+    UMsg *mq[2], *mq_tail[2];                   /* mq[s]: the records side s has to read */
+    u32  mq_bytes[2];                           /* what they cost (bytes + DGRAM_OVERHEAD each): a sender waits while the peer's queue is over DGRAM_BUDGET */
+    bool reset[2];                              /* side s gets ECONNRESET once: the peer closed with records it never read (Linux's sk_err) */
 } Conn;
 
 typedef enum { SS_NEW, SS_LISTEN, SS_CONN } SState;
@@ -84,7 +100,7 @@ typedef struct AbsName {                        /* a socket in the abstract name
 } AbsName;
 
 typedef struct Sock {
-    int    type;                                /* SOCK_STREAM or SOCK_DGRAM */
+    int    type;                                /* SOCK_STREAM, SOCK_DGRAM or SOCK_SEQPACKET */
     int    refs;                                /* the File's reference, and one for each datagram socket whose destination this is (and for a sender that waits) */
     bool   dead;                                /* the File is closed; the structure stays only for those that still point at it */
     SState state;
@@ -103,6 +119,7 @@ typedef struct Sock {
     char   nm[UNIX_PATH_MAX];
     AbsName *abs;                               /* its entry in the abstract table, if it is bound there */
     u32    opts;                                /* the on/off options a program set (bit n for SO_n), so that getsockopt answers what was set */
+    u32    rcvtimeo, sndtimeo;                  /* SO_RCVTIMEO, SO_SNDTIMEO in milliseconds (0: wait for ever): a wait that runs out is EAGAIN */
     UMsg  *rq, *rq_tail;                        /* datagram sockets: messages to read */
     u32    rq_bytes;
     struct Sock *peer;                          /* datagram sockets: where plain sends go (connect, socketpair); holds a reference */
@@ -134,7 +151,12 @@ static const FileOps sock_fops;
 static inline bool linux_caller(void) { return current->proc && current->proc->abi == ABI_LINUX; }
 
 bool unix_is_sock(const File *f) { return f && f->fops == &sock_fops; }
-bool unix_is_dgram(const File *f) { return f && f->fops == &sock_fops && ((Sock *)f->priv)->type == SOCK_DGRAM; }
+/* "Message-oriented": a datagram or a sequenced-packet socket, whose sends and receives are one whole message each (the callers gather and scatter it in one piece). */
+bool unix_is_dgram(const File *f) {
+    if (!f || f->fops != &sock_fops) return false;
+    int t = ((Sock *)f->priv)->type;
+    return t == SOCK_DGRAM || t == SOCK_SEQPACKET;
+}
 
 /* ---------------------------------------------------------------- objects */
 
@@ -179,6 +201,7 @@ static void anc_drop_list(Anc *a) {
 
 static void msg_drop(UMsg *m) {
     files_drop(m->fds, m->nfds);
+    usermem_uncharge(m->cuid, m->cbytes);
     kfree(m);
 }
 
@@ -190,19 +213,49 @@ static void msg_drop_list(UMsg *m) {
     }
 }
 
-static Conn *conn_new(void) {
+/* Frees a connection's memory and gives its charge back (any context). */
+static void conn_free(Conn *c) {
+    usermem_uncharge(c->cuid, c->cbytes);
+    kfree(c->q[0]);
+    kfree(c->q[1]);
+    kfree(c);
+}
+
+/* A connection, charged to the real user of the process that makes it: a stream's two byte queues, or for SOCK_SEQPACKET (seq) no queues (its records go to
+ * mq). NULL with *err = -ENOMEM, or -ENOBUFS when that user's pipes and sockets hold the limit already (kernel/sys/rlimit.c). */
+static Conn *conn_new(bool seq, long *err) {
+    *err = -ENOMEM;
     Conn *c = kzalloc(sizeof *c);
     if (!c) return NULL;
-    c->q[0] = kmalloc(SOCK_Q);
-    c->q[1] = kmalloc(SOCK_Q);
-    if (!c->q[0] || !c->q[1]) { kfree(c->q[0]); kfree(c->q[1]); kfree(c); return NULL; }
+    c->seq = seq;
+    if (!seq) {
+        c->q[0] = kmalloc(SOCK_Q);
+        c->q[1] = kmalloc(SOCK_Q);
+        if (!c->q[0] || !c->q[1]) { conn_free(c); return NULL; }
+    }
+    u32 uid = usermem_owner();
+    u64 cost = kmalloc_usable(c) + (seq ? 0 : kmalloc_usable(c->q[0]) + kmalloc_usable(c->q[1]));
+    if (!usermem_charge(uid, cost)) { conn_free(c); *err = -ENOBUFS; return NULL; }
+    c->cuid = uid;
+    c->cbytes = (u32)cost;
     wq_init(&c->wq);
     c->refs = 2;
     return c;
 }
 
-/* IRQs disabled by the caller. The last reference frees the connection; descriptors still queued on it are put on *drop, for the caller to drop with IRQs on. */
-static void conn_unref(Conn *c, Anc **drop) {
+/* Puts a list of records on *mdrop (IRQs off): they and their descriptors are dropped later, with IRQs on. */
+static void msgs_to_drop(UMsg *m, UMsg **mdrop) {
+    while (m) {
+        UMsg *next = m->next;
+        m->next = *mdrop;
+        *mdrop = m;
+        m = next;
+    }
+}
+
+/* IRQs disabled by the caller. The last reference frees the connection; descriptors still queued on it are put on *drop (records of a sequenced-packet
+ * connection on *mdrop), for the caller to drop with IRQs on. */
+static void conn_unref(Conn *c, Anc **drop, UMsg **mdrop) {
     if (--c->refs > 0) return;
     for (int s = 0; s < 2; s++) {
         Anc *a = c->anc[s];
@@ -212,10 +265,9 @@ static void conn_unref(Conn *c, Anc **drop) {
             *drop = a;
             a = next;
         }
+        msgs_to_drop(c->mq[s], mdrop);
     }
-    kfree(c->q[0]);
-    kfree(c->q[1]);
-    kfree(c);
+    conn_free(c);
 }
 
 static u32 avail(Conn *c, int s) { return c->w[s] - c->r[s]; }
@@ -235,6 +287,22 @@ static long socket_ref(u64 fd, File **out) {
     if (!f) return -EBADF;
     if (f->fops != &sock_fops && f->fops != &g_inet_fops) { file_put(f); return -ENOTSOCK; }
     *out = f;
+    return 0;
+}
+
+/* Sleeps on wq (IRQs off) for at most what is left of a time limit of ms milliseconds (0: none), which starts at the first wait of a call (*deadline 0).
+ * -EAGAIN once the limit has passed: the caller checks its condition again after every wake-up, so the limit only ends a wait that found nothing. */
+static int sock_wait(WaitQueue *wq, u32 ms, u64 *deadline) {
+    u64 left = 0;
+    if (ms) {
+        u64 now = uptime_ms();
+        if (!*deadline) *deadline = uptime_ms_ceil() + ms;              /* (rounded up: never early, kernel/drivers/timer.c) */
+        if (now >= *deadline) return -EAGAIN;
+        left = *deadline - now;
+    }
+    current->intr = true;
+    if (left) wq_block_timeout(wq, left); else wq_block(wq);
+    current->intr = false;
     return 0;
 }
 
@@ -377,6 +445,7 @@ static ssize_t stream_recv(File *f, void *buf, size_t n, int mflags, UnixCtl *ct
     size_t got = 0;
     ssize_t rc = 0;
     Anc *take = NULL;
+    u64 deadline = 0;
     u64 fl = irq_save();
     for (;;) {
         u32 r0 = c->r[me];
@@ -404,13 +473,16 @@ static ssize_t stream_recv(File *f, void *buf, size_t n, int mflags, UnixCtl *ct
             if (got && avail(c, me)) continue;
         }
         if (c->shut_rd[me] || c->closed[peer] || c->shut_wr[peer]) {                         /* end of file once what is queued has been read */
-            if (!avail(c, me)) break;
+            if (!avail(c, me)) {
+                /* ... but a Linux reader first learns, once, that the peer closed with data it never read (unix_release_sock's ECONNRESET, which
+                 * unix_stream_read_generic reports after the queue and before the end of file) */
+                if (!got && !rc && c->reset[me] && linux_caller()) { c->reset[me] = false; rc = -ECONNRESET; }
+                break;
+            }
         }
         if (nb) { if (!got && !rc) rc = -EAGAIN; break; }
         if (signal_pending()) { if (!got && !rc) rc = -EINTR; break; }
-        current->intr = true;
-        wq_block(&c->wq);
-        current->intr = false;
+        if (sock_wait(&c->wq, s->rcvtimeo, &deadline)) { if (!got && !rc) rc = -EAGAIN; break; }
     }
     bool pass = s->opts & (1u << SO_PASSCRED_BIT);
     int ppid = c->pid[peer];
@@ -466,6 +538,7 @@ static ssize_t stream_send(File *f, const void *buf, size_t n, int mflags, File 
     }
     ssize_t rc = 0;
     bool sigpipe = false;
+    u64 deadline = 0;
     u64 fl = irq_save();
     while (done < n || (anc && !queued)) {
         if (c->closed[peer] || c->shut_wr[me] || c->shut_rd[peer]) {
@@ -477,9 +550,7 @@ static ssize_t stream_send(File *f, const void *buf, size_t n, int mflags, File 
             if (nb) { rc = done ? (ssize_t)done : -EAGAIN; break; }
             if (signal_pending()) { rc = done ? (ssize_t)done : -EINTR; break; }
             wq_wake_all(&c->wq);
-            current->intr = true;
-            wq_block(&c->wq);
-            current->intr = false;
+            if (sock_wait(&c->wq, s->sndtimeo, &deadline)) { rc = done ? (ssize_t)done : -EAGAIN; break; }
             continue;
         }
         if (anc && !queued) {                                                                /* the descriptors start where the first byte of this send goes */
@@ -524,6 +595,10 @@ static ssize_t dgram_send(File *f, const void *buf, size_t n, int mflags, u64 ut
     m = kmalloc(sizeof *m + n);
     if (!m) { rc = -ENOMEM; goto fail; }
     memset(m, 0, sizeof *m);
+    u32 payer = usermem_owner();                                                             /* the sender pays until the message is read or thrown away */
+    if (!usermem_charge(payer, kmalloc_usable(m))) { kfree(m); m = NULL; rc = -ENOBUFS; goto fail; }
+    m->cuid = payer;
+    m->cbytes = (u32)kmalloc_usable(m);
     m->len = (u32)n;
     memcpy(m->data, buf, n);
     m->fds = fds;
@@ -542,12 +617,11 @@ static ssize_t dgram_send(File *f, const void *buf, size_t n, int mflags, u64 ut
         goto fail;
     }
     dst->refs++;                                                                             /* it must not go away while we wait for room in it */
+    u64 deadline = 0;
     while (dst->rq_bytes + m->len + DGRAM_OVERHEAD > DGRAM_BUDGET && dst->rq) {
         if (nb) { rc = -EAGAIN; break; }
         if (signal_pending()) { rc = -EINTR; break; }
-        current->intr = true;
-        wq_block(&dst->accept_wq);
-        current->intr = false;
+        if (sock_wait(&dst->accept_wq, s->sndtimeo, &deadline)) { rc = -EAGAIN; break; }
         if (dst->dead) { rc = -ECONNREFUSED; break; }
     }
     if (!rc) {
@@ -581,6 +655,7 @@ static ssize_t dgram_recv(File *f, void *buf, size_t n, int mflags, UnixCtl *ctl
     Sock *s = f->priv;
     bool nb = (f->flags & O_NONBLOCK) || (mflags & MSG_DONTWAIT);
     bool peek = (mflags & MSG_PEEK) != 0;
+    u64 deadline = 0;
     u64 fl = irq_save();
     UMsg *m;
     for (;;) {
@@ -589,9 +664,7 @@ static ssize_t dgram_recv(File *f, void *buf, size_t n, int mflags, UnixCtl *ctl
         if (s->rd_shut) { irq_restore(fl); return 0; }
         if (nb) { irq_restore(fl); return -EAGAIN; }
         if (signal_pending()) { irq_restore(fl); return -EINTR; }
-        current->intr = true;
-        wq_block(&s->accept_wq);
-        current->intr = false;
+        if (sock_wait(&s->accept_wq, s->rcvtimeo, &deadline)) { irq_restore(fl); return -EAGAIN; }
     }
     size_t k = MIN(n, (size_t)m->len);
     memcpy(buf, m->data, k);
@@ -619,11 +692,114 @@ static ssize_t dgram_recv(File *f, void *buf, size_t n, int mflags, UnixCtl *ctl
     return (ssize_t)k;
 }
 
+/* ---------------------------------------------------------------- sequenced packets */
+
+/* send on a SOCK_SEQPACKET socket: one record, queued whole for the peer (the sender waits while the peer has more than DGRAM_BUDGET unread). Not connected:
+ * ENOTCONN. The peer gone, or either side shut down this direction: EPIPE, and no SIGPIPE (Linux's datagram code raises none). The descriptors (fds, handed
+ * over) travel with the record. */
+static ssize_t seq_send(File *f, const void *buf, size_t n, int mflags, File **fds, int nfds) {
+    Sock *s = f->priv;
+    ssize_t rc = 0;
+    UMsg *m = NULL;
+    if (s->state != SS_CONN) { rc = -ENOTCONN; goto fail; }
+    if (mflags & UMSG_OOB) { rc = -EOPNOTSUPP; goto fail; }
+    if (n > DGRAM_MAX) { rc = -EMSGSIZE; goto fail; }
+    bool nb = (f->flags & O_NONBLOCK) || (mflags & MSG_DONTWAIT);
+    Conn *c = s->c;
+    int me = s->side, peer = 1 - me;
+    m = kmalloc(sizeof *m + n);
+    if (!m) { rc = -ENOMEM; goto fail; }
+    memset(m, 0, sizeof *m);
+    m->len = (u32)n;
+    memcpy(m->data, buf, n);
+    m->fds = fds;
+    m->nfds = nfds;
+    fds = NULL;
+    m->pid = current->proc ? current->proc->pid : 0;
+    m->uid = current->proc ? current->proc->cred.uid : 0;
+    m->gid = current->proc ? current->proc->cred.gid : 0;
+    u64 deadline = 0;
+    u64 fl = irq_save();
+    m->nlen = c->nlen[me];                                                                   /* the sender's name as a receiver sees it (recvfrom) */
+    memcpy(m->nm, c->nm[me], c->nlen[me]);
+    for (;;) {
+        if (c->reset[me]) { c->reset[me] = false; rc = -ECONNRESET; break; }
+        if (c->closed[peer] || c->shut_wr[me] || c->shut_rd[peer]) { rc = -EPIPE; break; }
+        if (c->mq_bytes[peer] + m->len + DGRAM_OVERHEAD > DGRAM_BUDGET && c->mq[peer]) {
+            if (nb) { rc = -EAGAIN; break; }
+            if (signal_pending()) { rc = -EINTR; break; }
+            if (sock_wait(&c->wq, s->sndtimeo, &deadline)) { rc = -EAGAIN; break; }
+            continue;
+        }
+        if (c->mq_tail[peer]) c->mq_tail[peer]->next = m; else c->mq[peer] = m;
+        c->mq_tail[peer] = m;
+        c->mq_bytes[peer] += m->len + DGRAM_OVERHEAD;
+        wq_wake_all(&c->wq);
+        rc = (ssize_t)n;
+        m = NULL;                                                                            /* the queue owns it now, and its descriptors */
+        break;
+    }
+    irq_restore(fl);
+fail:
+    if (m) msg_drop(m);
+    else if (fds) files_drop(fds, nfds);
+    return rc;
+}
+
+/* recv on a SOCK_SEQPACKET socket: the next record (cut to n; ctl->full says how long it was), or end of file (0) once the queue is empty and the peer is gone
+ * or this direction is shut down. A pending ECONNRESET comes first, as Linux's sock_error does. */
+static ssize_t seq_recv(File *f, void *buf, size_t n, int mflags, UnixCtl *ctl) {
+    Sock *s = f->priv;
+    if (s->state != SS_CONN) return -ENOTCONN;
+    if (mflags & UMSG_OOB) return -EOPNOTSUPP;
+    bool nb = (f->flags & O_NONBLOCK) || (mflags & MSG_DONTWAIT);
+    bool peek = (mflags & MSG_PEEK) != 0;
+    Conn *c = s->c;
+    int me = s->side, peer = 1 - me;
+    UMsg *m;
+    u64 deadline = 0;
+    u64 fl = irq_save();
+    for (;;) {
+        if (c->reset[me]) { c->reset[me] = false; irq_restore(fl); return -ECONNRESET; }
+        m = c->mq[me];
+        if (m) break;
+        if (c->shut_rd[me] || c->closed[peer] || c->shut_wr[peer]) { irq_restore(fl); return 0; }
+        if (nb) { irq_restore(fl); return -EAGAIN; }
+        if (signal_pending()) { irq_restore(fl); return -EINTR; }
+        if (sock_wait(&c->wq, s->rcvtimeo, &deadline)) { irq_restore(fl); return -EAGAIN; }
+    }
+    size_t k = MIN(n, (size_t)m->len);
+    memcpy(buf, m->data, k);
+    bool pass = s->opts & (1u << SO_PASSCRED_BIT);
+    if (ctl) {
+        ctl->dgram = true;
+        ctl->full = m->len;
+        ctl->fromlen = m->nlen;
+        memcpy(ctl->from, m->nm, m->nlen);
+        ctl->passcred = pass;
+        if (pass) { ctl->have_cred = true; ctl->pid = m->pid; ctl->uid = m->uid; ctl->gid = m->gid; }
+    }
+    if (!peek) {
+        c->mq[me] = m->next;
+        if (!c->mq[me]) c->mq_tail[me] = NULL;
+        c->mq_bytes[me] -= MIN(c->mq_bytes[me], m->len + DGRAM_OVERHEAD);
+        if (ctl) {
+            ctl->nfds = m->nfds;
+            if (ctl->want_fds) { ctl->fds = m->fds; m->fds = NULL; m->nfds = 0; }
+        }
+        wq_wake_all(&c->wq);                                                                 /* the sender may have been waiting for room */
+    }
+    irq_restore(fl);
+    if (!peek) msg_drop(m);
+    return (ssize_t)k;
+}
+
 /* ---------------------------------------------------------------- the public face of the data path */
 
 ssize_t unix_send_msg(File *f, const void *buf, size_t n, int mflags, u64 to, u64 tolen, File **fds, int nfds) {
     Sock *s = f->priv;
     if (s->type == SOCK_DGRAM) return dgram_send(f, buf, n, mflags, to, tolen, fds, nfds);
+    if (s->type == SOCK_SEQPACKET) return seq_send(f, buf, n, mflags, fds, nfds);        /* a destination is ignored, as on Linux (unix_seqpacket_sendmsg) */
     if (to) {
         if (nfds) files_drop(fds, nfds);
         return s->state == SS_CONN ? -EISCONN : -EOPNOTSUPP;
@@ -638,6 +814,7 @@ ssize_t unix_recv_msg(File *f, void *buf, size_t n, int mflags, UnixCtl *ctl) {
         memset(ctl, 0, sizeof *ctl);
         ctl->want_fds = want;
     }
+    if (s->type == SOCK_SEQPACKET) return seq_recv(f, buf, n, mflags, ctl);
     return s->type == SOCK_DGRAM ? dgram_recv(f, buf, n, mflags, ctl) : stream_recv(f, buf, n, mflags, ctl);
 }
 
@@ -658,6 +835,18 @@ static int sock_poll(File *f) {
         if (!s->peer || s->peer->dead || s->peer->rq_bytes + DGRAM_OVERHEAD < DGRAM_BUDGET) m |= POLLOUT;
     } else if (s->state == SS_LISTEN) {
         if (s->npending) m |= POLLIN;
+    } else if (s->state == SS_CONN && s->c->seq) {
+        /* unix_dgram_poll, which Linux uses for SOCK_SEQPACKET: a pending error, the shutdown bits as for a stream, a record to read, and room while what this
+         * side has sent and the peer has not read stays under a quarter of the budget (unix_writable: a quarter of the send buffer). */
+        Conn *c = s->c;
+        int me = s->side, peer = 1 - me;
+        bool rcv_sd = c->shut_rd[me] || c->shut_wr[peer] || c->closed[peer];
+        bool snd_sd = c->shut_wr[me] || c->shut_rd[peer] || c->closed[peer];
+        if (c->reset[me]) m |= POLLERR;
+        if (rcv_sd) m |= POLLIN | POLLRDHUP;
+        if (rcv_sd && snd_sd) m |= POLLHUP;
+        if (c->mq[me]) m |= POLLIN;
+        if (c->mq_bytes[peer] * 4 <= DGRAM_BUDGET) m |= POLLOUT;
     } else if (s->state == SS_CONN) {
         Conn *c = s->c;
         int me = s->side, peer = 1 - me;
@@ -667,6 +856,7 @@ static int sock_poll(File *f) {
              * both at once is a hang-up. A socket is writable as long as the queue toward the peer has room, even if the peer has gone: the send then fails. */
             bool rcv_sd = c->shut_rd[me] || c->shut_wr[peer] || c->closed[peer];
             bool snd_sd = c->shut_wr[me] || c->shut_rd[peer] || c->closed[peer];
+            if (c->reset[me]) m |= POLLERR;                                                  /* the pending ECONNRESET (sk_err) */
             if (rcv_sd) m |= POLLIN | POLLRDHUP;
             if (rcv_sd && snd_sd) m |= POLLHUP;
             if (avail(c, peer) < SOCK_Q) m |= POLLOUT;
@@ -688,6 +878,16 @@ static int sock_ioctl(File *f, unsigned long req, void *arg) {
             u64 fl = irq_save();
             *(int *)arg = s->rq ? (int)s->rq->len : 0;
             irq_restore(fl);
+            return 0;
+        }
+        if (s->type == SOCK_SEQPACKET) {                                                    /* unix_inq_len: every queued record together; a listener has none */
+            if (s->state == SS_LISTEN) return -EINVAL;
+            u64 fl = irq_save();
+            u32 sum = 0;
+            if (s->state == SS_CONN)
+                for (UMsg *q = s->c->mq[s->side]; q; q = q->next) sum += q->len;
+            irq_restore(fl);
+            *(int *)arg = (int)sum;
             return 0;
         }
         if (s->state != SS_CONN) return -ENOTCONN;
@@ -736,8 +936,14 @@ static void sock_close(File *f) {
         for (int i = 0; i < s->npending; i++) {              /* nobody will ever accept these */
             Conn *c = s->pending[i];
             c->closed[1] = true;
+            c->reset[0] = true;                               /* Linux releases the embryo "with prejudice": the client reads ECONNRESET once */
+            if (c->seq) {
+                msgs_to_drop(c->mq[1], &queued);
+                c->mq[1] = c->mq_tail[1] = NULL;
+                c->mq_bytes[1] = 0;
+            }
             wq_wake_all(&c->wq);
-            conn_unref(c, &drop);
+            conn_unref(c, &drop, &queued);
         }
         s->npending = 0;
         wq_wake_all(&s->accept_wq);
@@ -745,13 +951,20 @@ static void sock_close(File *f) {
         Conn *c = s->c;
         int me = s->side;
         c->closed[me] = true;
+        if (!c->seq && avail(c, me)) c->reset[1 - me] = true;    /* closed with data unread: the peer learns it (ECONNRESET, unix_release_sock) */
         kfree(c->q[me]);                                      /* the peer can no longer write toward us */
         c->q[me] = NULL;
         drop = c->anc[me];                                    /* descriptors on their way to us never arrive */
         c->anc[me] = NULL;
+        if (c->seq) {                                         /* neither do records; if there were some, the peer learns it (ECONNRESET, unix_release_sock) */
+            if (c->mq[me]) c->reset[1 - me] = true;
+            msgs_to_drop(c->mq[me], &queued);
+            c->mq[me] = c->mq_tail[me] = NULL;
+            c->mq_bytes[me] = 0;
+        }
         wq_wake_all(&c->wq);
         if (c->refs == 1) { kfree(c->q[1 - me]); c->q[1 - me] = NULL; }
-        conn_unref(c, &drop);
+        conn_unref(c, &drop, &queued);
     }
     VNode *node = s->node;
     if (node) node->priv = NULL;                              /* the socket file stays in the directory, but nothing is behind it any more */
@@ -801,11 +1014,25 @@ long unix_setsockopt(File *f, int level, int name, const u8 *val, size_t len) {
     switch (name) {
     case SO_SNDBUF: case SO_RCVBUF: case 32: case 33: /* SNDBUFFORCE, RCVBUFFORCE */
     case SO_LINGER: case 12: /* PRIORITY */ case 18: case 19: /* RCVLOWAT, SNDLOWAT */
-    case SO_RCVTIMEO: case SO_SNDTIMEO:
-        return 0;                                            /* accepted; the queues have a fixed size and a UNIX socket does not time out */
+        return 0;                                            /* accepted; the queues have a fixed size */
+    case SO_RCVTIMEO: case SO_SNDTIMEO: {                    /* a struct timeval, rounded up to milliseconds, as for an Internet socket (kernel/net/sockcall.c) */
+        struct gtimeval tv;
+        if (len < sizeof tv) return -EINVAL;
+        memcpy(&tv, val, sizeof tv);
+        if (tv.tv_sec < 0 || tv.tv_usec < 0 || tv.tv_usec >= 1000000) return -EINVAL;
+        u64 ms = (u64)tv.tv_sec * 1000 + (u64)tv.tv_usec / 1000 + ((tv.tv_usec % 1000) ? 1 : 0);
+        if (ms > 0xFFFFFFFFu) ms = 0xFFFFFFFFu;
+        if (name == SO_RCVTIMEO) s->rcvtimeo = (u32)ms; else s->sndtimeo = (u32)ms;
+        return 0;
+    }
     default:
         return -ENOPROTOOPT;
     }
+}
+
+u32 unix_timeo(const File *f, bool sending) {
+    const Sock *s = f->priv;
+    return sending ? s->sndtimeo : s->rcvtimeo;
 }
 
 long unix_getsockopt(File *f, int level, int name, u8 out[16], size_t *olen) {
@@ -819,14 +1046,28 @@ long unix_getsockopt(File *f, int level, int name, u8 out[16], size_t *olen) {
     } else {
         switch (name) {
         case SO_TYPE: iv = s->type; break;
-        case SO_ERROR: iv = 0; break;
+        case SO_ERROR: {                                                                    /* the pending ECONNRESET of a connection, which reading it clears (sock_error) */
+            u64 fl = irq_save();
+            if (s->type != SOCK_DGRAM && s->state == SS_CONN && s->c->reset[s->side] && (s->type == SOCK_SEQPACKET || linux_caller())) {
+                iv = ECONNRESET;                                                            /* (a native program's stream keeps reading end of file and SO_ERROR 0) */
+                s->c->reset[s->side] = false;
+            }
+            irq_restore(fl);
+            break;
+        }
         case SO_ACCEPTCONN: iv = s->state == SS_LISTEN; break;
         case SO_SNDBUF: case SO_RCVBUF: iv = 212992; break;                                 /* Linux's default; ours are 32 KiB queues */
         case 18: case 19: iv = 1; break;                                                    /* RCVLOWAT, SNDLOWAT */
         case 12: case 38: iv = 0; break;                                                    /* PRIORITY, PROTOCOL */
         case 39: iv = AF_UNIX; break;                                                       /* DOMAIN */
         case SO_LINGER: *olen = 8; break;                                                   /* off, zero seconds */
-        case SO_RCVTIMEO: case SO_SNDTIMEO: *olen = sizeof(struct gtimeval); break;         /* no timeout */
+        case SO_RCVTIMEO: case SO_SNDTIMEO: {
+            u32 ms = name == SO_RCVTIMEO ? s->rcvtimeo : s->sndtimeo;
+            struct gtimeval tv = { ms / 1000, (ms % 1000) * 1000 };
+            memcpy(out, &tv, sizeof tv);
+            *olen = sizeof tv;
+            return 0;
+        }
         case 17: {                                                                          /* SO_PEERCRED: pid, uid, gid of the process at the other end */
             struct gpeercred pc = { 0, (uint32_t)-1, (uint32_t)-1 };                        /* not connected: nobody (Linux says pid 0 and the overflow ids) */
             u64 fl = irq_save();
@@ -863,7 +1104,7 @@ static long sys_socket(TrapFrame *tf) {
     if (A0(tf) == AF_INET6) return inet6_socket(type, (int)A2(tf));
     if (A0(tf) != AF_UNIX) return -EAFNOSUPPORT;
     int t = type & 0xFF;
-    if (t != SOCK_STREAM && t != SOCK_DGRAM) return -EPROTONOSUPPORT;
+    if (t != SOCK_STREAM && t != SOCK_DGRAM && t != SOCK_SEQPACKET) return -EPROTONOSUPPORT;
     Sock *s = sock_alloc(t);
     if (!s) return -ENOMEM;
     File *f = sock_file(s, (type & SOCK_NONBLOCK) ? O_NONBLOCK : 0);
@@ -880,16 +1121,18 @@ static void fill_cred(Conn *c, int side) {
 static long sys_socketpair(TrapFrame *tf) {
     int type = (int)A0(tf);
     int t = type & 0xFF;
-    if (t != SOCK_STREAM && t != SOCK_DGRAM) return -EPROTONOSUPPORT;
-    Conn *c = t == SOCK_STREAM ? conn_new() : NULL;
+    if (t != SOCK_STREAM && t != SOCK_DGRAM && t != SOCK_SEQPACKET) return -EPROTONOSUPPORT;
+    long err = -ENOMEM;
+    bool conn = t != SOCK_DGRAM;                             /* a stream or sequenced-packet pair shares one connection */
+    Conn *c = conn ? conn_new(t == SOCK_SEQPACKET, &err) : NULL;
     Sock *a = sock_alloc(t), *b = sock_alloc(t);
-    if ((t == SOCK_STREAM && !c) || !a || !b) {
-        if (c) { kfree(c->q[0]); kfree(c->q[1]); kfree(c); }
+    if ((conn && !c) || !a || !b) {
+        if (c) conn_free(c);
         if (a) sock_unref(a);
         if (b) sock_unref(b);
-        return -ENOMEM;
+        return t == SOCK_STREAM && !c ? err : -ENOMEM;
     }
-    if (t == SOCK_STREAM) {
+    if (conn) {
         a->state = b->state = SS_CONN;
         a->c = b->c = c;
         a->side = 0;
@@ -906,13 +1149,15 @@ static long sys_socketpair(TrapFrame *tf) {
     File *fb = fa ? sock_file(b, type & SOCK_NONBLOCK ? O_NONBLOCK : 0) : NULL;
     if (!fa || !fb) {                                        /* closing a File releases its end; for an end that has no File do it by hand */
         if (fa) file_put(fa);
-        if (t == SOCK_STREAM) {
+        if (conn) {
             Anc *d = NULL;
+            UMsg *md = NULL;
             u64 fl = irq_save();
-            if (!fa) conn_unref(c, &d);                      /* the end that never got a File: its share of the connection */
-            conn_unref(c, &d);
+            if (!fa) conn_unref(c, &d, &md);                 /* the end that never got a File: its share of the connection */
+            conn_unref(c, &d, &md);
             irq_restore(fl);
             anc_drop_list(d);
+            msg_drop_list(md);
             if (!fa) sock_unref(a);
             sock_unref(b);
         } else if (!fa) {                                    /* no File at all: undo the two references each datagram socket holds on the other */
@@ -1072,17 +1317,19 @@ static long sys_connect(TrapFrame *tf) {
     VNode *v;
     rc = name_vnode(&un, &v);
     if (rc) { file_put(f); return rc; }
-    Conn *c = conn_new();
-    if (!c) { if (v) vnode_put(v); file_put(f); return -ENOMEM; }
+    long err;
+    Conn *c = conn_new(s->type == SOCK_SEQPACKET, &err);
+    if (!c) { if (v) vnode_put(v); file_put(f); return err; }
     u64 fl = irq_save();
     Sock *l = name_sock(&un, v);
-    if (!l || l->state != SS_LISTEN || l->npending >= l->backlog || s->state != SS_NEW) {
+    if (!l || l->dead || l->type != s->type || l->state != SS_LISTEN || l->npending >= l->backlog || s->state != SS_NEW) {
         bool raced = s->state != SS_NEW;                       /* another thread connected this socket meanwhile */
+        bool other_type = l && !l->dead && l->type != s->type && linux_caller();     /* unix_find_bsd: a socket of another type is EPROTOTYPE */
         irq_restore(fl);
-        kfree(c->q[0]); kfree(c->q[1]); kfree(c);
+        conn_free(c);
         if (v) vnode_put(v);
         file_put(f);
-        return raced ? -EISCONN : -ECONNREFUSED;
+        return raced ? -EISCONN : other_type ? -EPROTOTYPE : -ECONNREFUSED;
     }
     fill_cred(c, 0);
     c->pid[1] = l->lpid;                                      /* the client may ask who the server is before accept() ran: the listener */
@@ -1111,13 +1358,12 @@ static long sys_accept(TrapFrame *tf) {
     if (f->fops == &g_inet_fops) { rc = inet_accept(f, A1(tf), A2(tf)); file_put(f); return rc; }
     Sock *l = f->priv;
     if (l->state != SS_LISTEN) { file_put(f); return l->type == SOCK_DGRAM ? -EOPNOTSUPP : -EINVAL; }
+    u64 deadline = 0;
     u64 fl = irq_save();
     while (!l->npending) {
         if (f->flags & O_NONBLOCK) { irq_restore(fl); file_put(f); return -EAGAIN; }
         if (signal_pending()) { irq_restore(fl); file_put(f); return -EINTR; }
-        current->intr = true;
-        wq_block(&l->accept_wq);
-        current->intr = false;
+        if (sock_wait(&l->accept_wq, l->rcvtimeo, &deadline)) { irq_restore(fl); file_put(f); return -EAGAIN; }
     }
     Conn *c = l->pending[0];
     memmove(l->pending, l->pending + 1, (size_t)(--l->npending) * sizeof(Conn *));
@@ -1125,18 +1371,21 @@ static long sys_accept(TrapFrame *tf) {
     char peer_nm[UNIX_PATH_MAX];
     u8 peer_len = c->nlen[0];
     memcpy(peer_nm, c->nm[0], peer_len);
+    int ltype = l->type;                                      /* the new socket is of the listener's type (a stream or a sequenced-packet socket) */
     irq_restore(fl);
     file_put(f);
-    Sock *ns = sock_alloc(SOCK_STREAM);
+    Sock *ns = sock_alloc(ltype);
     File *nf = ns ? sock_file(ns, 0) : NULL;
     if (!nf) {
         Anc *d = NULL;
+        UMsg *md = NULL;
         u64 f2 = irq_save();
         c->closed[1] = true;
         wq_wake_all(&c->wq);
-        conn_unref(c, &d);
+        conn_unref(c, &d, &md);
         irq_restore(f2);
         anc_drop_list(d);
+        msg_drop_list(md);
         if (ns) sock_unref(ns);
         return -ENOMEM;
     }

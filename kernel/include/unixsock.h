@@ -3,9 +3,10 @@
  * serve a descriptor that is a UNIX-domain socket. The system calls themselves (socket, bind, listen, accept, connect, shutdown, socketpair) are registered
  * by socket.c; everything here works on kernel buffers, so a caller that gathers a message from several user buffers does it first.
  *
- * Two kinds of socket live here: streams (a connection is a pair of byte queues) and datagrams (every socket has a queue of whole messages that any socket that
- * knows its name, or was connected to it, can add to). Both can carry descriptors in a message (SCM_RIGHTS): the sender's open files are held by the message
- * and become descriptors of the receiver when it reads the message with a control buffer.
+ * Three kinds of socket live here: streams (a connection is a pair of byte queues), datagrams (every socket has a queue of whole messages that any socket that
+ * knows its name, or was connected to it, can add to) and sequenced packets (SOCK_SEQPACKET: a connection like a stream whose two queues hold whole records).
+ * All can carry descriptors in a message (SCM_RIGHTS): the sender's open files are held by the message and become descriptors of the receiver when it reads the
+ * message with a control buffer.
  */
 #ifndef K_UNIXSOCK_H
 #define K_UNIXSOCK_H
@@ -16,7 +17,7 @@
 #define UNIX_MAX_FDS  253               /* descriptors in one message (SCM_MAX_FD) */
 
 bool    unix_is_sock(const File *f);
-bool    unix_is_dgram(const File *f);
+bool    unix_is_dgram(const File *f);           /* message-oriented: SOCK_DGRAM or SOCK_SEQPACKET (one whole message per send and per receive) */
 
 /* Stream and datagram I/O with the MSG_* flags of send(2) and recv(2): MSG_DONTWAIT, MSG_PEEK, MSG_WAITALL, MSG_NOSIGNAL. The result is the byte count, 0 at end of
  * file, or a negative errno. unix_send raises SIGPIPE on a broken connection unless MSG_NOSIGNAL is given. A datagram goes to the socket it was connected to; a
@@ -52,5 +53,6 @@ long    unix_store_name(u64 uaddr, u64 ulenp, const char *nm, u8 nlen);       /*
 /* getsockopt for a UNIX socket at the SOL_SOCKET level: fills out (16 bytes) and *olen. -ENOPROTOOPT for an option it does not know. */
 long    unix_getsockopt(File *f, int level, int name, u8 out[16], size_t *olen);
 long    unix_setsockopt(File *f, int level, int name, const u8 *val, size_t len);
+u32     unix_timeo(const File *f, bool sending);    /* SO_SNDTIMEO (sending) or SO_RCVTIMEO in milliseconds, 0 for none */
 
 #endif

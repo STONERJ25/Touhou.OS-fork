@@ -30,13 +30,13 @@ static long install(File *f, bool cloexec) {
 /* A relative timeout in milliseconds (negative: never) as the uptime deadline the wait functions take. */
 static u64 deadline_ms(long ms) {
     if (ms < 0) return ~0ULL;
-    u64 now = uptime_ms();
+    u64 now = uptime_ms_ceil();                 /* (rounded up: never early, kernel/drivers/timer.c) */
     return (u64)ms >= ~0ULL - now ? ~0ULL : now + (u64)ms;
 }
 
 /* The time left until a deadline, in milliseconds (0 once it has passed). */
 static u64 left_ms(u64 deadline) {
-    u64 now = uptime_ms();
+    u64 now = uptime_ms_ceil();                     /* (never more left than was asked) */
     return deadline == ~0ULL ? 0 : deadline > now ? deadline - now : 0;
 }
 
@@ -174,7 +174,7 @@ static long select_user(int nfds, u64 ur, u64 uw, u64 ue, u64 deadline) {
 
 /* A timeout of sec seconds and nsec nanoseconds from now as an uptime deadline in milliseconds; too large to count is "never". */
 static u64 deadline_after(u64 sec, u64 nsec) {
-    u64 now = uptime_ms();
+    u64 now = uptime_ms_ceil();
     if (sec > (~0ULL >> 2) / 1000) return ~0ULL;
     u64 ms = sec * 1000 + nsec / 1000000 + ((nsec % 1000000) ? 1 : 0);
     return ms >= ~0ULL - now ? ~0ULL : now + ms;

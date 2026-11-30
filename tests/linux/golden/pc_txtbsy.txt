@@ -1,0 +1,30 @@
+copy of this program: ok
+execve while this process has it open for writing: ETXTBSY
+execve while another process has it open for writing: ETXTBSY
+execve after the writers closed it: ok
+the copy runs: ok
+open O_WRONLY: ETXTBSY
+open O_RDWR: ETXTBSY
+open O_WRONLY|O_APPEND: ETXTBSY
+open O_RDONLY|O_TRUNC: ETXTBSY
+open O_RDONLY: ok
+truncate: ETXTBSY
+a second copy runs beside it: ok
+rename of another file over it: ok
+open O_WRONLY of the name now (the other file): ok
+copy again: ok
+unlink while it runs: ok
+copy once more: ok
+run it to the end: ok
+open O_WRONLY after it ended: ok
+truncate after it ended: ok
+another copy: ok
+a writable MAP_SHARED mapping of it, descriptor closed: ok
+execve while that mapping exists: ETXTBSY
+execve after munmap: ok
+execve while a read-only MAP_SHARED mapping exists: ok
+a copy for the script's interpreter: ok
+execve of a script while it is open for writing: ETXTBSY
+execve of the script once it is closed: ok
+done: ok
+exit status: 0

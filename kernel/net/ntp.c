@@ -462,7 +462,7 @@ static void apply(const Answer *a, const char *source, const Answer *second) {
     s64 target = now + a->offset;
     if (target < 0) target = 0;
     time_set_ms((u64)target);
-    g_base = (s64)time_now_ms() - (s64)uptime_ms();                 /* (interrupts are off: the tick cannot move between the two) */
+    g_base = (s64)time_base_ms();                                   /* (one number: since the uptime counts the TSC, two readings could straddle a millisecond) */
     g_base_valid = true;
     irq_restore(f);
 
@@ -535,9 +535,7 @@ static u32 backoff_s(u32 streak) {
  * in a hurry): ask again at once, so that the answer from the servers has the last word. */
 static void watch_clock(u64 up) {
     if (!g_base_valid) return;
-    u64 f = irq_save();
-    s64 base = (s64)time_now_ms() - (s64)uptime_ms();
-    irq_restore(f);
+    s64 base = (s64)time_base_ms();
     s64 d = base - g_base;
     if (d > -50 && d < 50) return;
     char off[24];

@@ -15,6 +15,7 @@ static long sys_thread_create(TrapFrame *tf) {
     if (!entry || !stack || entry >= USER_TOP || stack >= USER_TOP || tls >= USER_TOP) return -EINVAL;
     if (tid_addr && (tid_addr & 3 || !user_range_ok((void *)tid_addr, 4))) return -EFAULT;
     if (p->nthreads >= THREADS_PER_PROC_MAX || thread_count() >= THREADS_TOTAL_MAX) return -EAGAIN;
+    if (rlimit_nproc_exceeded(p)) return -EAGAIN;  /* RLIMIT_NPROC counts threads, as on Linux (kernel/sys/rlimit.c) */
 
     int utid = process_alloc_id();
     if (tid_addr && copy_to_user((void *)tid_addr, &utid, sizeof utid)) return -EFAULT;

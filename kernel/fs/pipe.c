@@ -4,6 +4,7 @@
 #include "kernel.h"
 #include "cpu.h"
 #include "mm.h"
+#include "process.h"
 
 #define PIPE_SIZE 16384
 
@@ -16,7 +17,24 @@ typedef struct Pipe {
     u32 ropens, wopens;             /* FIFO: opens for reading / writing so far, so that a blocked open sees a partner that came and went at once */
     WaitQueue open_wq;              /* FIFO: opens waiting for their partner */
     struct Pipe *fifo_next;
+    u32 cuid, cbytes;               /* who pays for this pipe's memory and how much (usermem_charge, kernel/sys/rlimit.c); 0: nobody */
 } Pipe;
+
+/* A pipe's memory is charged to the real user of the process that makes it (root and the kernel are exempt): false when that user holds the limit already. */
+static bool pipe_charge(Pipe *p) {
+    u32 uid = usermem_owner();
+    u64 cost = kmalloc_usable(p);
+    if (!usermem_charge(uid, cost)) return false;
+    p->cuid = uid;
+    p->cbytes = (u32)cost;
+    return true;
+}
+
+static void pipe_free(Pipe *p) {
+    if (!p) return;
+    usermem_uncharge(p->cuid, p->cbytes);
+    kfree(p);
+}
 
 static Pipe *g_fifos;                   /* the named pipes that have openers (guarded by irq_save) */
 
@@ -97,7 +115,7 @@ static void pipe_close(File *f) {
     if (dead && p->fifo)                            /* the last opener of a FIFO: the node forgets its pipe, and unread data goes with it (fifo(7)) */
         for (Pipe **pp = &g_fifos; *pp; pp = &(*pp)->fifo_next) if (*pp == p) { *pp = p->fifo_next; break; }
     irq_restore(fl);
-    if (dead) kfree(p);
+    if (dead) pipe_free(p);
 }
 
 static int pipe_poll(File *f) {
@@ -130,6 +148,7 @@ int vfs_pipe(File **rd, File **wr) {
     Pipe *p = kzalloc(sizeof *p);
     VNode *v = vnode_alloc(&pipe_vnode_ops, NULL, S_IFIFO | 0600);
     if (!p || !v) { kfree(p); if (v) vnode_put(v); return -ENOMEM; }
+    if (!pipe_charge(p)) { kfree(p); vnode_put(v); return -ENFILE; }          /* the user's pipes and sockets hold the limit (pipe(2): ENFILE) */
     wq_init(&p->rd_wq);
     wq_init(&p->wr_wq);
     p->readers = p->writers = 1;
@@ -139,7 +158,7 @@ int vfs_pipe(File **rd, File **wr) {
     if (!r || !w) {                                         /* out of memory: give back what was made (the files' close would count readers) */
         if (r) { r->fops = NULL; file_put(r); } else vnode_put(v);
         vnode_put(v);
-        kfree(p);
+        pipe_free(p);
         return -ENOMEM;
     }
     u64 fl = irq_save();
@@ -168,9 +187,16 @@ int fifo_open(VNode *v, int flags, File **out) {
     int acc = flags & O_ACCMODE;
     Pipe *fresh = kzalloc(sizeof *fresh);
     if (!fresh) { vnode_put(v); return -ENOMEM; }
+    bool paid = pipe_charge(fresh);                 /* charged now, used only if this open is the first: a user at the limit may still open a FIFO that has its pipe */
     u64 fl = irq_save();
     Pipe *p = g_fifos;
     while (p && p->fifo != v) p = p->fifo_next;
+    if (!p && !paid) {
+        irq_restore(fl);
+        kfree(fresh);
+        vnode_put(v);
+        return -ENOMEM;
+    }
     if (!p) {
         p = fresh;
         fresh = NULL;
@@ -186,8 +212,8 @@ int fifo_open(VNode *v, int flags, File **out) {
         bool unused = !p->writers;
         if (unused) fifo_unlist(p);
         irq_restore(fl);
-        if (unused) kfree(p);
-        if (fresh) kfree(fresh);
+        if (unused) pipe_free(p);
+        pipe_free(fresh);
         vnode_put(v);
         return -ENXIO;
     }
@@ -210,7 +236,7 @@ int fifo_open(VNode *v, int flags, File **out) {
     irq_restore(fl);
     File *f = rc ? NULL : file_new(v, flags, &pipe_fops, p);       /* takes over the reference to the node */
     if (!rc && !f) rc = -ENOMEM;
-    if (fresh) kfree(fresh);
+    pipe_free(fresh);                               /* not needed: the FIFO had its pipe (and the charge goes back with it) */
     if (rc) {                                       /* undo this open */
         fl = irq_save();
         if (acc != O_WRONLY) p->readers--;
@@ -220,7 +246,7 @@ int fifo_open(VNode *v, int flags, File **out) {
         wq_wake_all(&p->rd_wq);
         wq_wake_all(&p->wr_wq);
         irq_restore(fl);
-        if (dead) kfree(p);
+        if (dead) pipe_free(p);
         vnode_put(v);
         return rc;
     }

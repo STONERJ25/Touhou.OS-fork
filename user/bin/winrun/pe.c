@@ -20,7 +20,11 @@ enum { OPT_MAGIC = 0, OPT_ENTRY = 16, OPT_IMAGEBASE = 24, OPT_SECTALIGN = 32, OP
        OPT_SUBSYS = 68, OPT_DLLCHARS = 70, OPT_NRVA = 108, OPT_DIRS = 112 };
 enum { SEC_VSIZE = 8, SEC_VADDR = 12, SEC_RAWSIZE = 16, SEC_RAWPTR = 20, SEC_CHARS = 36, SEC_SIZE = 40 };
 
-int pe_parse(PeImage *pe, const uint8_t *f, size_t len, char *err, size_t errlen) {
+static int parse(PeImage *pe, const uint8_t *f, size_t len, int dll, char *err, size_t errlen);
+int pe_parse(PeImage *pe, const uint8_t *f, size_t len, char *err, size_t errlen) { return parse(pe, f, len, 0, err, errlen); }
+int pe_parse_dll(PeImage *pe, const uint8_t *f, size_t len, char *err, size_t errlen) { return parse(pe, f, len, 1, err, errlen); }
+
+static int parse(PeImage *pe, const uint8_t *f, size_t len, int dll, char *err, size_t errlen) {
     memset(pe, 0, sizeof *pe);
     pe->file = f;
     pe->file_len = len;
@@ -36,7 +40,8 @@ int pe_parse(PeImage *pe, const uint8_t *f, size_t len, char *err, size_t errlen
     uint32_t optsize = rd16(coff + COFF_OPTSIZE);
     if (pe->machine != PE_MACHINE_AMD64) FAIL("machine 0x%x is not x86-64 (only PE32+ x86-64 images run)", pe->machine);
     if (!(pe->characteristics & PE_FILE_EXECUTABLE)) FAIL("not an executable image");
-    if (pe->characteristics & PE_FILE_DLL) FAIL("a DLL, not a program");
+    if (!dll && (pe->characteristics & PE_FILE_DLL)) FAIL("a DLL, not a program");
+    if (dll && !(pe->characteristics & PE_FILE_DLL)) FAIL("a program, not a DLL");
     if (pe->nsections == 0 || pe->nsections > PE_MAX_SECTIONS) FAIL("%u sections (1 to %u allowed)", pe->nsections, PE_MAX_SECTIONS);
     if (optsize < OPT_DIRS) FAIL("optional header of %u bytes is too small for PE32+", optsize);
     uint64_t opt_off = lfanew + 4 + COFF_SIZE;
@@ -65,8 +70,8 @@ int pe_parse(PeImage *pe, const uint8_t *f, size_t len, char *err, size_t errlen
     if (pe->image_base + pe->size_of_image > PE_USER_TOP) FAIL("ImageBase 0x%llx is outside the user address space", (unsigned long long)pe->image_base);
     if (pe->size_of_headers < sect_end || pe->size_of_headers > len || pe->size_of_headers % pe->file_align)
         FAIL("SizeOfHeaders 0x%x does not cover the headers, is past the file or is not aligned", pe->size_of_headers);
-    if (pe->subsystem == PE_SUBSYSTEM_GUI) FAIL("a GUI program (subsystem 2): only console programs run");
-    if (pe->subsystem != PE_SUBSYSTEM_CONSOLE) FAIL("subsystem %u is not a console program", pe->subsystem);
+    if (!dll && pe->subsystem == PE_SUBSYSTEM_GUI) FAIL("a GUI program (subsystem 2): only console programs run");
+    if (!dll && pe->subsystem != PE_SUBSYSTEM_CONSOLE) FAIL("subsystem %u is not a console program", pe->subsystem);
     for (uint32_t i = 0; i < pe->ndirs; i++) {
         pe->dir_rva[i] = rd32(opt + OPT_DIRS + 8 * i);
         pe->dir_size[i] = rd32(opt + OPT_DIRS + 8 * i + 4);
@@ -107,7 +112,7 @@ int pe_parse(PeImage *pe, const uint8_t *f, size_t len, char *err, size_t errlen
         const PeSection *s = &pe->sec[i];
         if (pe->entry_rva >= s->vaddr && pe->entry_rva < (uint64_t)s->vaddr + s->mem_size && (s->chars & PE_SCN_MEM_EXECUTE)) entry_ok = 1;
     }
-    if (!entry_ok) FAIL("entry point RVA 0x%x is not in an executable section", pe->entry_rva);
+    if (!entry_ok && !(dll && pe->entry_rva == 0)) FAIL("entry point RVA 0x%x is not in an executable section", pe->entry_rva);
 
     /* Every data directory that is used lies inside the image (the certificate table, 4, is a file offset, not an RVA). */
     for (uint32_t i = 0; i < pe->ndirs; i++) {
@@ -115,8 +120,91 @@ int pe_parse(PeImage *pe, const uint8_t *f, size_t len, char *err, size_t errlen
         if ((uint64_t)pe->dir_rva[i] + pe->dir_size[i] > pe->size_of_image || pe->dir_rva[i] < pe->sec[0].vaddr)
             FAIL("data directory %u (RVA 0x%x, %u bytes) is outside the sections", i, pe->dir_rva[i], pe->dir_size[i]);
     }
-    if (pe->ndirs > PE_DIR_TLS && pe->dir_size[PE_DIR_TLS]) FAIL("the image has thread-local storage (TLS directory): not supported before W2");
     return 0;
+}
+
+/* The export directory table (40 bytes): Name RVA at 12, Ordinal Base at 16, the number of Export Address Table entries at 20 and of name pointers at 24,
+ * the RVAs of the address table at 28, of the name pointer table at 32 (sorted, so that a name is found by binary search) and of the ordinal table at 36
+ * (16-bit indexes into the address table, one per name). An address inside the export section is a forwarder's string. */
+int pe_export(const uint8_t *img, uint32_t size, uint32_t dir_rva, uint32_t dir_size, const char *name, uint32_t ordinal, uint32_t *rva,
+              const char **forward, char *err, size_t errlen) {
+    *rva = 0;
+    *forward = NULL;
+    if (!dir_rva || dir_size < 40 || (uint64_t)dir_rva + dir_size > size) FAIL("no export directory");
+    const uint8_t *d = img + dir_rva;
+    uint32_t obase = rd32(d + 16), neat = rd32(d + 20), nnames = rd32(d + 24), eat = rd32(d + 28), names = rd32(d + 32), ords = rd32(d + 36);
+    if (neat > 65536 || nnames > 65536 || (uint64_t)eat + 4ull * neat > size || (uint64_t)names + 4ull * nnames > size || (uint64_t)ords + 2ull * nnames > size)
+        FAIL("the export tables run off the image");
+    uint64_t idx;
+    if (name) {
+        size_t lo = 0, hi = nnames;
+        idx = ~0ull;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            uint32_t nr = rd32(img + names + 4 * mid);
+            if (nr >= size || !memchr(img + nr, 0, size - nr)) FAIL("export name %zu runs off the image", mid);
+            int c = strcmp(name, (const char *)img + nr);
+            if (!c) { idx = rd16(img + ords + 2 * mid); break; }
+            if (c < 0) hi = mid; else lo = mid + 1;
+        }
+        if (idx == ~0ull) return 1;
+    } else {
+        if (ordinal < obase || (uint64_t)ordinal - obase >= neat) return 1;
+        idx = ordinal - obase;
+    }
+    if (idx >= neat) FAIL("an ordinal table entry %llu is past the address table", (unsigned long long)idx);
+    uint32_t r = rd32(img + eat + 4 * idx);
+    if (!r) return 1;                                           /* an unused slot of the address table */
+    if (r >= dir_rva && r < dir_rva + dir_size) {
+        if (!memchr(img + r, 0, dir_rva + dir_size - r)) FAIL("a forwarder string runs off the export section");
+        *forward = (const char *)img + r;
+        return 0;
+    }
+    if (r >= size) FAIL("export at RVA 0x%x is outside the image", r);
+    *rva = r;
+    return 0;
+}
+
+/* Is [va, va + n) inside the image placed at base? */
+static int in_image(const PeImage *pe, uint64_t base, uint64_t va, uint64_t n) {
+    return va >= base && va - base <= pe->size_of_image && n <= pe->size_of_image - (va - base);
+}
+static int in_exec_section(const PeImage *pe, uint64_t rva) {
+    for (unsigned i = 0; i < pe->nsections; i++)
+        if (rva >= pe->sec[i].vaddr && rva < (uint64_t)pe->sec[i].vaddr + pe->sec[i].mem_size) return (pe->sec[i].chars & PE_SCN_MEM_EXECUTE) != 0;
+    return 0;
+}
+
+/* IMAGE_TLS_DIRECTORY64 (40 bytes): StartAddressOfRawData, EndAddressOfRawData, AddressOfIndex, AddressOfCallBacks (VAs), SizeOfZeroFill,
+ * Characteristics. Everything it names lies inside the image; every callback is in an executable section; the template and the zero fill are at
+ * most 256 MiB together. */
+int pe_tls(const PeImage *pe, const uint8_t *img, uint64_t base, PeTls *t, char *err, size_t errlen) {
+    memset(t, 0, sizeof *t);
+    if (pe->ndirs <= PE_DIR_TLS || !pe->dir_size[PE_DIR_TLS]) return 0;
+    uint64_t rva = pe->dir_rva[PE_DIR_TLS];
+    if (pe->dir_size[PE_DIR_TLS] < 40 || rva + 40 > pe->size_of_image) FAIL("the TLS directory (%u bytes) is too small or outside the image", pe->dir_size[PE_DIR_TLS]);
+    const uint8_t *d = img + rva;
+    t->start = rd64(d);
+    t->end = rd64(d + 8);
+    t->index_va = rd64(d + 16);
+    t->callbacks_va = rd64(d + 24);
+    t->zero_fill = rd32(d + 32);
+    t->characteristics = rd32(d + 36);
+    if (t->end < t->start || !in_image(pe, base, t->start, t->end - t->start)) FAIL("the TLS template 0x%llx-0x%llx is outside the image", (unsigned long long)t->start, (unsigned long long)t->end);
+    if (t->end - t->start + t->zero_fill > (256u << 20)) FAIL("the TLS block of %llu bytes is too large", (unsigned long long)(t->end - t->start + t->zero_fill));
+    if (!t->index_va || !in_image(pe, base, t->index_va, 4)) FAIL("the TLS index at 0x%llx is outside the image", (unsigned long long)t->index_va);
+    if (t->callbacks_va) {
+        for (unsigned k = 0;; k++) {
+            uint64_t at = t->callbacks_va + 8ull * k;
+            if (!in_image(pe, base, at, 8)) FAIL("the TLS callback array at 0x%llx runs off the image", (unsigned long long)t->callbacks_va);
+            uint64_t cb = rd64(img + (at - base));
+            if (!cb) break;
+            if (k >= PE_MAX_TLS_CALLBACKS) FAIL("more than %u TLS callbacks", PE_MAX_TLS_CALLBACKS);
+            if (!in_image(pe, base, cb, 1) || !in_exec_section(pe, cb - base)) FAIL("TLS callback %u at 0x%llx is not in the image's code", k, (unsigned long long)cb);
+            t->ncallbacks = k + 1;
+        }
+    }
+    return 1;
 }
 
 void pe_build(const PeImage *pe, uint8_t *img) {

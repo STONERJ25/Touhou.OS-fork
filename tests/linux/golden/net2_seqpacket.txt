@@ -1,0 +1,66 @@
+socketpair(SOCK_SEQPACKET): 0
+SO_TYPE 5 (SOCK_SEQPACKET 5)
+poll of an idle end: OUT
+send 'one': 3, send 'second': 6, send of no bytes: 0
+FIONREAD: 9 (every queued record together)
+poll with records queued: IN OUT
+first record: 3 'one', second: 6 'second', the empty one: 0
+nothing queued, MSG_DONTWAIT: -1 errno 11
+peek with MSG_TRUNC and no room: 10 (the record's length)
+peek 4: 4 '0123', recvmsg into 4: 4 '0123' MSG_TRUNC 1, then the next record: 4 'next'
+recv of 3 with MSG_TRUNC: 8 (the full length), stored 'abc'
+MSG_WAITALL for 10 with two records queued: 3 'abc'
+and the other: 4 'defg'
+write 'xyz': 3, write 'uvw12': 5, read: 3 'xyz', read: 5 'uvw12'
+a record of 50000 bytes: 50000, received 50000, the same bytes 1
+a record of 300000 bytes: -1 errno 90
+MSG_OOB: -1 errno 95
+sendmsg with a pipe: 3, received 3 'fd!' with a descriptor 1 that reads 'through the pipe'
+the next record has no control data: 5 'plain' controllen 0
+SO_PASSCRED: 4 bytes, SCM_CREDENTIALS of this process 1
+shutdown(SHUT_WR): 0, poll of the reader: IN OUT RDHUP, it reads 4 'last', then 0 (end of file)
+send after SHUT_WR: -1 errno 32
+SIGPIPE raised: 0
+the other way still works: 4
+after the peer closed, what it sent: 4 'back', then end of file 0, also with MSG_DONTWAIT 0
+poll after the peer closed: IN OUT HUP RDHUP
+the peer closed with a record unread: poll IN OUT ERR HUP RDHUP
+first recv: -1 errno 104
+second recv: 16 'for the survivor'
+third recv: 0
+send to the closed peer: -1 errno 32
+SIGPIPE raised: 0
+a stream whose peer closed with data unread: poll IN OUT ERR HUP RDHUP
+first recv: 16 'for the survivor'
+second recv: -1 errno 104
+third recv: 0
+poll then: IN OUT HUP RDHUP
+SO_ERROR of such a stream: 104 (ECONNRESET 104), read again: 0, then recv: 0
+a stream whose peer read everything before it closed: recv: 0
+listen before bind: -1 errno 22
+bind: 0, listen: 0
+poll of the listener: none
+poll of a new socket: OUT HUP
+send before connect: -1 errno 107
+recv before connect: -1 errno 107
+connect: 0
+a record before accept: 5
+poll of the listener: IN
+accept4: 1, the client's address length 2
+the accepted socket's SO_TYPE 5
+SO_PEERCRED of the client names this process: 1
+the server reads 5 'early', the sender's address length 0
+nothing more, non-blocking: -1 errno 11
+sendto with an address on a connected socket: 5
+the client reads 5 'reply' from '/tmp/net2_seq_srv.sock'
+getpeername of the client: '/tmp/net2_seq_srv.sock'
+the server closed: the client reads 0
+the listener closed before accept: recv: -1 errno 104
+and again: 0
+a SOCK_SEQPACKET socket connects to a stream listener: -1 errno 91
+a stream listener closed before accept: the client's recv: -1 errno 104
+and again: 0
+a stream socket connects to a SOCK_SEQPACKET listener: -1 errno 91
+a datagram socket connects to it: -1 errno 91
+done
+exit status: 0

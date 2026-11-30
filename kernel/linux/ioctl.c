@@ -62,9 +62,10 @@ long lnx_ioctl(TrapFrame *tf) {
     if (req == LNX_FIONBIO) {                               /* non-blocking mode and close-on-exec by ioctl: what the native ioctl has no request for */
         int on;
         if (copy_from_user(&on, (const void *)A2(tf), sizeof on)) return -EFAULT;
-        File *f = fd_get(current->proc, (int)A0(tf));
+        File *f = fd_get_ref(current->proc, (int)A0(tf));        /* a reference while the File is changed: another thread may close the descriptor */
         if (!f) return -EBADF;
         if (on) f->flags |= O_NONBLOCK; else f->flags &= ~O_NONBLOCK;
+        file_put(f);
         return 0;
     }
     if (req == LNX_FIOCLEX || req == LNX_FIONCLEX) {

@@ -13,7 +13,8 @@ machines (the kernel log tag is `[Yukari]`). It speaks IPv4 and IPv6 side by sid
  TCP: state machine, rings indexed by sequence number (over IPv4 and IPv6)          kernel/net/tcp.c
  IPv4 + ICMP + ARP + routing + fragments, the loopback, the Yukari thread          kernel/net/net.c
  IPv6 + ICMPv6 + neighbour discovery + SLAAC + routing + fragments                  kernel/net/{ip6,icmp6,ndp,net6ctl,ip6_proto}.c
- DHCP client                                                                        kernel/net/dhcp.c
+ MLD (listener reports, socket multicast membership)                                kernel/net/mld.c
+ DHCP client, DHCPv6 client                                                         kernel/net/dhcp.c, kernel/net/{dhcp6,dhcp6_proto}.c
  NetDev: name, MAC, MTU, tx(frame), poll() -> net_rx(frame)
    |- lo        (loopback, always)
    |- virtio_net.c   virtio-net, legacy and modern transport
@@ -39,7 +40,9 @@ machines (the kernel log tag is `[Yukari]`). It speaks IPv4 and IPv6 side by sid
   `net_dhcp_hold_ends_at_the_limit_without_netconf`, `net_dhcp_asks_at_once_when_there_is_no_init`, `net_dhcp_wait_can_be_turned_off`.
   **IPv6 starts with the carrier too and waits for nothing**: the card gets its link-local address (`fe80::/64`, made from the MAC address), checks it for duplicates and asks for a router advertisement; the
   advertisement gives the global address (SLAAC), the default route and, in an RDNSS option, name servers, which are added to `/etc/resolv.conf`. A network without an IPv6 router just leaves the card with the
-  link-local address (and `getaddrinfo` with `AI_ADDRCONFIG` does not ask for AAAA records then). The packets this sends unasked (duplicate address detection, the router solicitation) are link-local multicast:
+  link-local address (and `getaddrinfo` with `AI_ADDRCONFIG` does not ask for AAAA records then). When the advertisement sets the other-configuration or the managed flag, a DHCPv6 client asks
+  for name servers and, with the managed flag, an address (see "DHCPv6"; QEMU's router sets neither). The packets this sends unasked (duplicate address detection, the router solicitation, the MLD
+  reports of its groups; DHCPv6 only when a router asks for it, and a relay agent of the network may pass that on to its server) are link-local multicast:
   they do not leave the cable, so "nothing else phones home" below still holds. When an address is ready, was made from an advertisement or ran out of lifetime, the kernel log (`dmesg`,
   `/dev/kmsg`, the log file on the stick) says so, but the console does not (`klog_quiet`: the lines come a few seconds after the boot at a time nobody chooses and would break into the output
   of whatever runs on the console then; a test that compares a program's output with a guest that has a card found that out); a duplicate address and IPv6 being switched off on a card are on the console. The address made from a router's prefix contains the card's MAC address (EUI-64, see "Addresses on a card"): on a network
@@ -95,7 +98,7 @@ machines (the kernel log tag is `[Yukari]`). It speaks IPv4 and IPv6 side by sid
 * **Sockets**: `AF_INET` and `AF_INET6` (see "IPv6") `SOCK_STREAM`/`SOCK_DGRAM` (and `SOCK_DGRAM` with `IPPROTO_ICMP` or `IPPROTO_ICMPV6` for ping) through the existing
   calls; `bind`, `connect` and `accept` take a `sockaddr*` for both families (UNIX sockets used to get a bare path).
   Options: `SO_REUSEADDR SO_BROADCAST SO_ERROR SO_RCVTIMEO SO_SNDTIMEO SO_KEEPALIVE SO_TYPE SO_ACCEPTCONN TCP_NODELAY
-  TCP_MAXSEG IP_TTL IP_TOS` (and, accepted without effect or kept so that a read-back answers, the others Linux programs set: [COMPAT](COMPAT.md#sockets-poll-and-event-descriptors-2026-11-08)). Blocking and `O_NONBLOCK`, `poll()`/`select()`, `MSG_PEEK/DONTWAIT/WAITALL/NOSIGNAL`, `EPIPE`
+  TCP_MAXSEG IP_TTL IP_TOS IP_PKTINFO IP_RECVTTL IP_RECVTOS` (the last three: control messages of a UDP socket's `recvmsg`, since 2026-11-30) (and, accepted without effect or kept so that a read-back answers, the others Linux programs set: [COMPAT](COMPAT.md#sockets-poll-and-event-descriptors-2026-11-08)). Blocking and `O_NONBLOCK`, `poll()`/`select()`, `MSG_PEEK/DONTWAIT/WAITALL/NOSIGNAL`, `EPIPE`
   with `SIGPIPE`, `ECONNREFUSED`, `ETIMEDOUT`, `ECONNRESET`. Ports below 1024 need root. A connect that outlives
   `SO_SNDTIMEO` fails with `ETIMEDOUT` and abandons the attempt.
 * **Waiting for sockets.** `poll()` (and the Linux `select`, `ppoll`, `epoll_*`) do not spin: a socket's `FileOps.pollwq` names the one wait queue that every `sock_wake`
@@ -135,8 +138,9 @@ IPv6 is added beside IPv4, not into it: the IPv4 code keeps its structures and i
   two hours at least (RFC 4862 section 5.5.3 e). `ip -6 addr add ADDR/PLEN dev IF` (or `ifconfig IF inet6 add`, or a `static6` line of `network.conf`) adds one by hand (permanent, also checked first).
   A packet for a tentative address is accepted only if it is neighbour discovery. The scope id of a card is its index plus one; `lo` is 1 only when no card is registered before it (the drivers run
   first), which no program should depend on: `if_nametoindex` says.
-  The stack listens to `ff02::1` and `ff01::1`, and to the solicited-node group of each of its addresses (tentative ones too: duplicate address detection must hear the others); no MLD report is
-  sent and sockets cannot join groups, so a switch that filters multicast by snooping might not deliver solicitations (see "Not done").
+  The stack listens to `ff02::1` and `ff01::1`, to the solicited-node group of each of its addresses (tentative ones too: duplicate address detection must hear the others) and to the groups
+  sockets joined on the card; every one of them but `ff02::1` and the interface-local ones is reported with MLD (see "MLD" below), so a switch that filters multicast by snooping can forward
+  the solicitations for the host's addresses to it.
 * **Neighbour cache** (`ndp.c`): 64 entries for all cards, the states of RFC 4861 section 7.3 (INCOMPLETE, REACHABLE, STALE, DELAY, PROBE, and PERMANENT for `ip -6 neigh add`) with their timers
   (reachable time 30 s unless a router says otherwise, a solicitation every 1 s, 3 multicast probes, 5 s of delay, 3 unicast probes, a STALE entry that nobody uses goes after 10 minutes); up to 4 packets
   wait for an unresolved neighbour, and when nobody answers they are dropped and the connect or connected datagram socket that sent them gets `EHOSTUNREACH`. The table never grows: a free slot,
@@ -175,7 +179,7 @@ IPv6 is added beside IPv4, not into it: the IPv4 code keeps its structures and i
   none once an advertisement came; **router advertisements** (the source must be link-local): hop limit, reachable and retransmit times, the default router with its lifetime (0 deletes it) and preference, the
   router's link-layer address, the MTU option, prefix information (on-link flag: a route; autonomous flag and /64: an address), and **RDNSS** (type 25): up to 3 servers with their lifetime, written into
   `/etc/resolv.conf` beside the IPv4 servers as `nameserver ADDR # RDNSS` lines (a link-local server is left out: the resolver has no scope for it; a DHCP rewrite or a `netconf` rewrite of the file is
-  followed by the servers going back in, within half a minute). Redirects are not followed, the managed and other-config flags are only shown (there is no DHCPv6).
+  followed by the servers going back in, within half a minute). Redirects are not followed; the managed and other-configuration flags start the DHCPv6 client (see "DHCPv6" below).
 * **The cards must let the frames through.** IPv6 neighbour discovery arrives on `33:33:xx:xx:xx:xx` multicast addresses. The e1000 driver accepted broadcast and its own address only (`RCTL.MPE`,
   multicast promiscuous, was set in the receive ladder's last variants only) and sets it in `rx_start` and in the transmit ladder's variant 7 now; the RTL8139 and RTL8168 accept multicast through
   a hash filter that is empty after a reset (QEMU's RTL8139 drops every group then) and get `MAR0..7` all ones; virtio-net negotiates no receive filter, so QEMU lets everything in. Nothing else about the
@@ -186,10 +190,14 @@ IPv6 is added beside IPv4, not into it: the IPv4 code keeps its structures and i
   (one of ours that is not tentative) it is an IPv6 socket. A connection (TCP) or a connected datagram socket also carries which protocol it runs over; an IPv4 connection accepted by a dual-stack listener
   shows its peer as `::ffff:a.b.c.d`. `sendto` and `connect` choose by the destination; a v4-mapped destination of a `V6ONLY` socket is `ENETUNREACH`. `shared/netabi.h` holds `struct gsockaddr_in6` in Linux's layout
   (28 bytes), the Linux option numbers (`IPPROTO_IPV6` 41, `IPV6_UNICAST_HOPS` 16, `IPV6_V6ONLY` 26, ...) and `AF_INET6` 10, so the Linux personality uses the native handlers. Options: `IPV6_V6ONLY` (not
-  after bind), `IPV6_UNICAST_HOPS`, `IPV6_TCLASS`, `IPV6_MULTICAST_HOPS` and `_LOOP` (kept), `IPV6_RECVPKTINFO`, `_RECVHOPLIMIT`, `_RECVTCLASS` (kept and read back, **no control messages are delivered**),
-  and some others accepted without effect (`IPV6_MTU_DISCOVER`, `_RECVERR`, `_DONTFRAG`, `_CHECKSUM`, `_PKTINFO`, `_HOPLIMIT`, `_MULTICAST_IF`). TCP gets the pseudo-header, the IPv6 MSS (the path MTU
+  after bind), `IPV6_UNICAST_HOPS`, `IPV6_TCLASS`, `IPV6_MULTICAST_HOPS` and `_LOOP` (kept), `IPV6_RECVPKTINFO`, `_RECVHOPLIMIT`, `_RECVTCLASS` (since 2026-11-30 a UDP socket's `recvmsg`
+  delivers `IPV6_PKTINFO`, `IPV6_HOPLIMIT` and `IPV6_TCLASS` for them: a queued datagram keeps the destination, hop limit, traffic class and card of its packet, and `sendmsg` takes `IPV6_PKTINFO` (a source address of
+  this host), `IPV6_HOPLIMIT` and `IPV6_TCLASS` for one datagram; the IPv4 side has `IP_PKTINFO`, `IP_RECVTTL`, `IP_RECVTOS` the same way; the rules are in [COMPAT](COMPAT.md), `recvmsg`),
+  and some others accepted without effect (`IPV6_MTU_DISCOVER`, `_RECVERR`, `_DONTFRAG`, `_CHECKSUM`, the sticky `_PKTINFO` and `_HOPLIMIT` options, `_MULTICAST_IF`); the group memberships
+  `IPV6_JOIN_GROUP`, `IPV6_LEAVE_GROUP`, `MCAST_JOIN_GROUP`, `MCAST_LEAVE_GROUP` (see "MLD"). TCP gets the pseudo-header, the IPv6 MSS (the path MTU
   minus 60 bytes of headers; 1220 when the peer names none) and the minimum MTU of 1280. UDP over IPv6 refuses a zero checksum. The 4096-socket limit, the 128 KiB rings and the UDP queue limit are shared; a UDP datagram is at most
-  65527 bytes of data. Multicast datagrams reach only sockets bound to `::`.
+  65527 bytes of data. A multicast datagram is let in only for a group the card listens to (a socket joined it there, see "MLD"), and then reaches every UDP socket of its port that is
+  bound to `::` or to the group itself (a UDP socket may bind to a group address; it sends from an address of ours), as on Linux.
 * **Names.** `getaddrinfo` asks A and AAAA (one query after the other; a family that is not configured, with `AI_ADDRCONFIG`, is not even asked for), honours `AI_ADDRCONFIG`, `AI_V4MAPPED` and `AI_ALL`, reads
   `::1 localhost` from `/etc/hosts`, understands a scope (`fe80::1%eth0`), and orders the answers by RFC 6724 section 6: the source address that a connected datagram socket picks tells whether a destination can be
   reached at all, its scope and its label; then rules 1, 2, 5, 6, 8, 9 and the order the servers gave (so an address of a global prefix beats IPv4, which beats `fec0::/10`, whose precedence is 1: QEMU's own prefix is the
@@ -205,9 +213,77 @@ IPv6 is added beside IPv4, not into it: the IPv4 code keeps its structures and i
   multicast listener reports before the kernel runs; the kernel starts from nothing and does not depend on them.
 * **Limits that keep the tables bounded**: 8 addresses per card (4 from advertisements), 64 neighbours (4 queued packets each), 32 routes (16 learned), 16 path MTUs, 4 reassembly queues of at most 64 KiB and 64
   fragments, 8 extension headers per packet, 3 RDNSS servers, 200 ICMPv6 errors, 1000 echo replies and 100 neighbour advertisements a second. Every queue has a timer and every timer a limit.
-* **Not done**: MLD (no listener reports, no multicast group membership for sockets: a multicast datagram only reaches a socket bound to `::`), DHCPv6, redirects, temporary (RFC 8981) and opaque (RFC 7217)
-  addresses, optimistic DAD, jumbograms, IPsec headers, forwarding, `SO_BINDTODEVICE`, raw IPv6 sockets, `IPV6_PKTINFO` and the other control messages, TLS to an IPv6 literal (libtls; names with AAAA records work),
+* **Not done**: source-specific multicast (`MCAST_JOIN_SOURCE_GROUP`, MLDv2 source lists: every membership is "any source"), IGMP and `IP_ADD_MEMBERSHIP` for IPv4, DHCPv6 prefix delegation,
+  temporary addresses, rapid commit, Confirm, Release and Reconfigure (see "DHCPv6"), redirects, temporary (RFC 8981) and opaque (RFC 7217)
+  addresses, optimistic DAD, jumbograms, IPsec headers, forwarding, `SO_BINDTODEVICE`, raw IPv6 sockets, the control messages of extension headers
+  (`IPV6_HOPOPTS`, `_RTHDR`, `_DSTOPTS`) and the interface choice of `ipi6_ifindex` in `sendmsg`,
   TCP selective acknowledgements (shared with IPv4), IPv6 over PPP or tunnels.
+
+### MLD (2026-11-29, agent `net-2`)
+
+`kernel/net/mld.c`, written from RFC 3810 (MLDv2), RFC 2710 (MLDv1), RFC 3590 (the source address) and RFC 2711 (the router alert). A switch that snoops MLD forwards a group
+only to the ports whose hosts reported it; on such a network a host that never reports may stop hearing the neighbour solicitations for its own addresses (their solicited-node group).
+
+* **What is reported**: per card, the solicited-node group of every address (the stack's own: they follow the addresses, joined in the same tick as an address appears, so the report goes
+  before the duplicate address probe, RFC 4862 section 5.4.2) and every group a socket joined. Never `ff02::1`, never a group of scope 0 or 1 (RFC 3810 section 6). Up to 16 groups a card;
+  a group beyond that is still heard, only not reported.
+* **Messages**: every one goes out with hop limit 1, behind a hop-by-hop header with the router alert option (value 0), from the card's link-local address, or from `::` while it is still
+  tentative. MLDv2 reports go to `ff02::16` with one record per group and no sources ("exclude {}": this host never filters sources). A join sends "change to exclude {}" at once and
+  [Robustness Variable] - 1 more times at random intervals up to a second (2 in all by default); a leave the same number of "change to include {}". A general query is answered after a random
+  delay up to its maximum response delay with one report listing every group ("is exclude {}"); a query about a group that the host listens to with a report for that group; a query about
+  a group and sources is answered like one about the group (the whole state of the group: a correct answer, only more than was asked). The rules of RFC 3810 section 6.2 decide which pending
+  answer a new query replaces. The querier's robustness variable and query interval are taken from its queries.
+* **MLDv1**: a 24-byte query means an MLDv1 querier; the card then speaks MLDv1 for the Older Version Querier Present Timeout (robustness x query interval + query response interval, 260 s by
+  default; RFC 3810 section 8): reports go to the group itself, a leave is one done message to `ff02::2`, a pending answer is suppressed when another node reports the same group (RFC 2710
+  section 4). The change of mode cancels everything pending, as section 8.2.1 says.
+* **Checks on what comes in**: hop limit 1 and the router alert, or the message is not MLD; a query must come from a link-local address and be 24 bytes or at least 28 plus its sources.
+  Reports of other hosts (MLDv2 ones go to `ff02::16`, which a host does not listen to) and done messages are left to routers.
+* **A card that comes up** (again) forgets the querier and reports every group anew; a card that goes down sends nothing.
+* **Sockets**: `IPV6_JOIN_GROUP` / `IPV6_LEAVE_GROUP` (`IPV6_ADD_MEMBERSHIP` / `IPV6_DROP_MEMBERSHIP`, 20 and 21, with `struct ipv6_mreq`) and `MCAST_JOIN_GROUP` / `MCAST_LEAVE_GROUP`
+  (42 and 45, `struct group_req` of 136 bytes, the group a `sockaddr_in6`) at level `IPPROTO_IPV6` on `AF_INET6` UDP sockets, in Linux's layout and numbers (so the Linux personality's
+  `setsockopt`, which goes to the native one, needs nothing of its own). The interface is a scope id (`if_nametoindex`); 0 lets the route to the group choose the card for a join and means
+  "on whichever card" for a leave. The answers are a real Linux's (a probe program run on WSL's kernel on 2026-11-30, every case below): not a group or a value too short `EINVAL`, no such card
+  or no route for a join `ENODEV`, a second join of the same group on the same card `EADDRINUSE`, a leave of what was not joined (also on a card that does not exist) `EADDRNOTAVAIL`, a
+  `group_req` whose address is not `AF_INET6` `EADDRNOTAVAIL`, `IPV6_JOIN_GROUP` on a stream socket `EPROTO` (while `MCAST_JOIN_GROUP` lets a stream join, as Linux does), an `AF_INET` socket
+  `ENOPROTOOPT`, more than 128 memberships on one socket (Linux: what its option memory holds, a few hundred; here also 256 for the whole machine) `ENOMEM`. The memberships end with the socket.
+  Binding to a group: a UDP socket only (a stream `EINVAL`), and a group of link scope or less only with its card in `sin6_scope_id` (`EINVAL` without), as on Linux.
+* **`/proc/net/igmp6`** lists the groups of each card in Linux's format (index, card, group, users, flags, milliseconds to the next report; `ff02::1` and `ff01::1` always), **`/proc/net/mld`**
+  the mode of each card, the querier's values and counters (queries, MLDv1 queries, refused messages, reports, MLDv1 reports, done messages, suppressed answers).
+* **Seen on the wire** (`net2_mld_reports_on_the_wire`, QEMU's e1000, a capture): after `ifconfig eth0 up` two reports of `ff02::1:ff12:3456` from `::`, about a second apart; a socket's
+  join and leave of `ff05::1:3` two "change to exclude" and two "change to include" from the link-local address; the answer to a general query with a 300 ms maximum response delay came
+  within it; an injected MLDv1 query turned the next answer and a socket's join and leave into an MLDv1 report and a done message, and another listener's MLDv1 report (injected
+  while our answer to a query with a 60 s delay waited) suppressed ours (`suppressed` in `/proc/net/mld`). The firmware (OVMF) sends an MLDv1 report of its own
+  before the kernel runs. **Unverified on real switches and routers**: no MLD querier or snooping switch was available (QEMU's user network has neither); the queries of the tests are
+  made by hand (`mldtest query`).
+
+### DHCPv6 (2026-11-29, agent `net-2`)
+
+`kernel/net/dhcp6.c` (the client, from `ip6_tick`) and `kernel/net/dhcp6_proto.c` (the messages, no machine needed), written from RFC 8415 and RFC 3646.
+
+* **When**: it follows the flags of the router advertisement. Other-configuration only: an Information-request (stateless), its Reply's name servers and search list go into
+  `/etc/resolv.conf` (`nameserver ADDR # DHCPv6`, `search a b # DHCPv6`; a server already in the file, from RDNSS say, is not written twice; the lines come back within half a minute after
+  the IPv4 client rewrites the file), asked again after the Information Refresh Time (86400 s without one, never below 600 s). Managed: Solicit, Advertise (collected until the first
+  timeout, the highest preference wins, 255 at once), Request, Reply for one IA_NA; the address goes on the card as a `/128` with its lifetimes (the prefix and whether it is on the link
+  are the router advertisement's business) and passes duplicate address detection (a duplicate is declined); Renew at T1 with the server that gave it, Rebind at T2 with any (T1 and T2 of 0:
+  half and four fifths of the preferred lifetime), the address goes when its valid lifetime ends and a new Solicit starts; a Reply with NoBinding to a Renew makes a Request. Neither flag,
+  or no advertisement, or the card down: nothing is sent and what the client had is taken back. Retransmission as section 15 (doubling with a random tenth, capped by SOL_MAX_RT /
+  INF_MAX_RT, which a server may change), the first Solicit and Information-request delayed by up to a second.
+* **Identity**: a DUID-LL (type 3) of the first card's MAC address, the IAID the last four bytes of the card's MAC address: both the same after a restart.
+* **`dhcp6=`** on the kernel command line: `auto` (the default), `off`, `info` (an Information-request whatever the router says), `managed` (a Solicit whatever the router says): for routers
+  that do not set the flags they should, and for the tests. **`/proc/net/dhcp6`**: per card the state, the router's flags, the mode, the address with its lifetimes and T1/T2, the
+  server's DUID, the name servers and search list, the counters and the last thing that happened; the kernel log says when an address or information arrived.
+* **What QEMU's user network does** (libslirp, observed 2026-11-29): its router advertisement sets **neither** the managed nor the other-configuration flag, so with `dhcp6=auto` the client
+  sends nothing (`net2_mld_socket_membership` checks `state off managed 0 other 0`). With `dhcp6=info` its Information-request is answered at once by a Reply **from `fec0::2`, from a
+  random source port (8962 in the capture, not 547)**, holding the Client Identifier and the DNS servers option (`fec0::3`) and nothing else: **no Server Identifier** (RFC 8415 section
+  16.10 says a client discards such a Reply; this client accepts it for an Information-request only, where nothing is ever sent to that server afterwards), no search list, no refresh time
+  (so the default of 86400 s applies). The client therefore takes a datagram to port 546 from any source port. It does not answer a Solicit at all (no stateful service:
+  `net2_dhcp6_solicit_gets_no_answer_from_qemu`), so the IA_NA half is tested two other ways: in the guest, `mldtest dhcp6` plays a server on the link (it reads the client's state and
+  transaction id from `/proc/net/dhcp6` and injects the Advertise and the Replies through `/proc/net/inject_dev`: `net2_dhcp6_stateful_with_a_server_on_the_link`), and on the host
+  `tests/host/test_dhcp6.py` builds every message and checks it option by option against RFC 8415 Appendix B, reads Advertises and Replies (addresses, lifetimes, status codes,
+  preference, name servers, search list, refresh time, the rules that throw a part away), and parses 20000 mutated messages that end at a guard page.
+* **Not done**: rapid commit, prefix delegation (IA_PD), temporary addresses (IA_TA), Confirm after a link change (a new Solicit instead), Release at shutdown, Reconfigure, authentication,
+  more than one IA_NA or more than one address of it in use, relays. The stateful half has run against no real server, only against the stand-in of the test; Rebind and Decline have run
+  against nothing (their messages are checked on the host).
 
 ### Names and families in the programs
 
@@ -276,7 +352,8 @@ The I219 driver was written from Linux's e1000e as remembered, without the hardw
    a minute's pause, then again).
 5. The RTL8168 driver (above) has the same status as the PCH path, only more so: nothing about it has run.
 6. IPv6 (2026-11-17) has run only on QEMU's cards. For neighbour discovery the e1000 driver now always sets multicast promiscuous (`RCTL.MPE`) and the RTL8139 and RTL8168 drivers fill their
-   multicast hash filter (`MAR0..7` all ones); nothing is known about how the Dell's I219 or a real router and switch (MLD snooping, router advertisement intervals) treat them. If receive
+   multicast hash filter (`MAR0..7` all ones); nothing is known about how the Dell's I219 or a real router and switch (MLD snooping, router advertisement intervals) treat them (since
+   2026-11-29 the host sends MLD reports for its groups, see "MLD", which is what a snooping switch needs; no snooping switch has seen them yet). If receive
    behaves differently after this change, `RCTL_MPE` in `rx_start` is the first thing to take out. See "IPv6" above.
 
 If a first boot shows `[Yukari] ... did not answer sensibly; leaving it alone`, the card is left untouched and the rest of the
@@ -424,6 +501,11 @@ The "internet" of the QEMU tests is a set of Python servers on the host's loopba
 | `net6_static_config_and_link` | `ip`, `ifconfig` and `route` set IPv6 addresses (checked first), routes and neighbours and show them in Linux's forms; a pulled cable removes what the router taught but not what was set by hand, which is checked again when the cable returns |
 | `net6_static6_in_network_conf` | a `static6` line in the kept `network.conf`: `netconf` gives the card the address and the default route before the first session, DHCP still gives the IPv4 lease (a `static6` line holds nothing back), the address passes duplicate address detection, the router's advertisement does not turn the static route into one that expires, `ping6` works from it, `netconf -n` says what a line would do, a second run changes nothing, and the file's checks refuse each wrong form (no prefix, `::`, `::1`, multicast, link-local, a gateway that is neither link-local nor inside the prefix, two lines for one card, ...) |
 | `linux_net_sockets_match_linux`, `linux_net_events_match_linux`, `linux_net_talks_to_the_host` | static glibc programs under the Linux personality: TCP, UDP and UNIX sockets (streams, datagrams, descriptors in messages), the errors, `poll`/`select`/`epoll`/`eventfd`/`timerfd`, ten TCP clients served by one thread, and a program that talks to Python servers on the host through 10.0.2.2 (TCP, UDP, a hand-made DNS query); the first two are compared line by line with the same programs on a real Linux (`tools/linux-oracle.py`) |
+| `net2_mld_reports_on_the_wire` (`tests/case_net2.py`) | a packet capture of a guest on QEMU's e1000: every MLD message the guest sends is well formed (hop-by-hop header with the router alert, hop limit 1, link-local or `::` source, the Ethernet group address, the checksum, the records, never `ff02::1`); a card that comes up reports its solicited-node group twice; a socket's join and leave send two "change to exclude {}" and two "change to include {}"; a general query (made in the guest by `mldtest query` and injected through `/proc/net/inject_dev`) is answered with one report after the delay, a query about the solicited-node group with one record, a query about another group, one with hop limit 64 and one without the router alert get nothing; an MLDv1 query turns the answers and a join and leave into MLDv1 reports and a done message, and another listener's MLDv1 report suppresses a pending answer |
+| `net2_mld_socket_membership` | `mldtest sockopts` and `mldtest deliver` in the guest: the errors of the membership options, a datagram to a group (injected as if a sender on the link had sent it) reaches the port's sockets once one joined, never before and never after the leave or the close, a socket bound to the group gets it too, a group nobody joined stays out; `/proc/net/igmp6`; DHCPv6 stays off under QEMU's router |
+| `net2_dhcp6_information_from_qemu` | with `dhcp6=info`, an Information-request (captured and checked option by option) that QEMU's user network answers; the Reply's name server is used and not written into `resolv.conf` twice |
+| `net2_dhcp6_solicit_gets_no_answer_from_qemu` | with `dhcp6=managed` the client solicits and retransmits; QEMU never answers and no address appears |
+| `net2_dhcp6_stateful_with_a_server_on_the_link` | `mldtest dhcp6` plays the server: an Advertise with preference 255 is taken at once, the Reply's address becomes a usable `/128` with its lifetimes, the name server and search list reach `resolv.conf`, at T1 the client renews and a Reply with longer lifetimes keeps it, a Reply with a valid lifetime of 0 takes it away and the client solicits again. The messages themselves: `python tools/hosttest.py discover -s tests/host -p test_dhcp6.py` |
 | `linux_net6_matches_linux` | the static glibc program `tests/linux/src/net_tcp6.c`: `AF_INET6` TCP and UDP over `::1`, the dual-stack socket, v4-mapped addresses, `IPV6_V6ONLY`, scope ids, the errors; compared line by line with a real Linux (`tests/linux/golden/net_tcp6.txt`) |
 
 The guest clock can run several times slower than wall time, so no test sleeps and then expects an effect: they wait for
