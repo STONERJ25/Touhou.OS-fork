@@ -784,11 +784,22 @@ int vfs_chmod(const char *path, u32 mode, const Cred *c, VNode *cwd) {
     return rc;
 }
 
+/* POSIX chown(2) and Linux: root may change both ids; the owner of the file may "change" the owner to itself (nothing changes) and give the file to a group it belongs to; nobody
+ * else may do anything (2026-11-29: a non-root user's chown of its own file to its own ids failed with EPERM, which Python's os.chown(path, os.getuid(), os.getgid()) showed on the
+ * real machine). */
+bool vfs_chown_allowed(const Cred *c, const VNode *v, u32 uid, u32 gid) {
+    if (!c || c->uid == 0) return true;
+    if (c->uid != v->uid) return false;
+    if (uid != (u32)-1 && uid != v->uid) return false;
+    if (gid != (u32)-1 && gid != v->gid && !cred_in_group(c, gid)) return false;
+    return true;
+}
+
 int vfs_chown(const char *path, u32 uid, u32 gid, const Cred *c, VNode *cwd) {
     VNode *v;
     int rc = vfs_lookup(path, cwd, c, 0, &v);
     if (rc) return rc;
-    if (c && c->uid != 0) rc = -EPERM;
+    if (!vfs_chown_allowed(c, v, uid, gid)) rc = -EPERM;
     else {
         u32 nu = uid != (u32)-1 ? uid : v->uid, ng = gid != (u32)-1 ? gid : v->gid;
         rc = v->ops->chown ? v->ops->chown(v, nu, ng) : 0;

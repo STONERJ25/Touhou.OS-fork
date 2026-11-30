@@ -23,6 +23,13 @@ CHECKS = [
     ("ls /tmp/sticky.txt && rm /tmp/sticky.txt", "/tmp/sticky.txt", 0),            # the owner may remove it
     ("PG=$(su marisa -c 'sleep 300 >/dev/null 2>&1 & cat /proc/$!/stat' | cut -d' ' -f3); echo group=$PG", "group=", 0),
     ("kill -9 -$PG", "Operation not permitted", 1),                                # a process group is as much marisa's as a process: reimu may not signal it
+    # chown(2): the owner may keep the owner and move the group to one it belongs to (a real Linux allows it: Python's os.chown(path, uid, gid) did on the Dell); nothing else
+    ("echo x > /tmp/own.txt; chown reimu /tmp/own.txt; echo owner-keeps-it=$?", "owner-keeps-it=0", 0),
+    ("chown reimu:shrine /tmp/own.txt; echo own-group=$?; ls -l /tmp/own.txt", "own-group=0", 0),
+    ("chown marisa /tmp/own.txt", "Operation not permitted", 1),                    # giving a file away is for root
+    ("chown reimu:root /tmp/own.txt", "Operation not permitted", 1),                # a group the owner is not in
+    ("su marisa -c 'chown marisa /tmp/own.txt'", "Operation not permitted", 1),    # not the owner of the file
+    ("rm /tmp/own.txt", "", 0),
     ("passwd sakuya", "you may only change your own password", 1),
     ("sudo -u sakuya id", "is not in the sudoers file", 1),
 ]

@@ -18,7 +18,7 @@ from harness import test, Qemu, BUILD, scaled
 ROOT = Path(__file__).resolve().parent.parent
 PROGS = BUILD / "winprogs"
 NAMES = ["hello", "exitcode", "args", "heap", "unused_import", "called_import", "reloc", "reloc_low", "otherdll", "files", "damaged",
-         "fizzbuzz", "sort", "strings", "deep", "checksum", "teb", "fsops"]
+         "fizzbuzz", "sort", "strings", "deep", "checksum", "teb", "fsops", "threads", "sysfiles"]
 
 
 def build_programs():
@@ -156,6 +156,14 @@ def windows_c_runtime_programs():
         # W2 kernel32 by name: directories, attributes, file positions, the UTF-8 conversions; the expected text is what fsops.exe prints on Windows 11
         out, rc = run(vm, "cd /tmp/win && winrun fsops.exe fsdir")
         assert out == FSOPS and rc == 0, f"{rc}\n{out}"
+        # W3: threads, each with its own TEB, and the synchronization objects; the expected text is what threads.exe prints on Windows 11
+        out, rc = run(vm, "winrun /tmp/win/threads.exe", timeout=300)
+        assert out == THREADS and rc == 0, f"{rc}\n{out}"
+        out, rc = run(vm, "winrun /tmp/win/threads.exe exit", timeout=120)
+        assert out == "" and rc == 7, f"ExitProcess from a thread while another sleeps: {rc}\n{out}"
+        # W3: wide-name calls, FindFirstFile over a directory the program makes, a private heap, start-up and system queries (expected: Windows 11)
+        out, rc = run(vm, "cd /tmp/win && winrun sysfiles.exe sysdir")
+        assert out == SYSFILES and rc == 0, f"{rc}\n{out}"
 
 
 @test
@@ -199,4 +207,46 @@ cwd: needs 1 more than its length: 1
 to UTF-16: 16 units (16), [6771 65b9 d83c df38]
 too small: 0 error 122
 back to UTF-8: 22 bytes, same 1
+"""
+
+THREADS = """critical section: wait 0, counter 400000
+SRW lock: wait 0, counter 400000
+ping-pong: 1000 and 1000 volleys, exit code 1000
+semaphore: produced 125250 consumed 125250, release over the maximum 0 error 298
+bad semaphore: 0 error 87
+TLS: main 5, threads 101 102 103
+wait any, none set: 258
+wait any, second set: 1
+wait all, one set: 258
+wait all, both set: 0
+after ResetEvent: 258
+zero handles: ffffffff error 87
+closed handle: ffffffff error 6
+thread running: wait 258, code 259; then 0, code 3
+ExitThread: 55
+suspended: wait 258, resume 1, thread from a thread: 42, id differs 1
+duplicate: 1, code through it 42, close 1
+mutex: recursive wait 0, other thread 2881, release 1 1, third release 0 error 288
+condition variable: ready 1, woken 1, try-enter while owning 1
+condition variable timeout: 0 error 1460
+init once: 1 1, ran 1 time(s)
+SRW shared twice, then exclusive: ok
+"""
+
+SYSFILES = """mkdir: 1
+*.txt: Beta.TXT:6 alpha.txt:3 (end: error 18)
+*: 3 files (dot entries skipped: 1)
+no match: 1 error 2
+missing directory: 1 error 3
+attributes: 20, of the directory 10
+deleted 3, again 0 error 2
+rmdir: 1
+private heap: 1, destroy 1
+full path: length matches 1, file part [some-file.txt]
+temp path: ends with a separator 1
+startup info: cb 104
+environment: some entries 1, each with = 1, free 1
+system: architecture 9, page 4096, granularity 65536, processors 1
+memory: without dwLength 0 error 87, with 1, total > 0 1, available <= total 1
+time: plausible 1 1
 """

@@ -99,6 +99,7 @@ int main(int argc, char **argv) {
     void *teb = win32_teb();
     gap_set_gsbase(teb);
     int have_gs = gap_get_gsbase() == teb;
+    win32_gs_ready(have_gs);
     void *entry = (void *)(base + pe.entry_rva);
     if (winrun_verbose) fprintf(stderr, "winrun: entry 0x%llx, TEB 0x%llx (gs %s), stack 0x%llx-0x%llx, command line [%s]\n", (unsigned long long)(base + pe.entry_rva),
                                 (unsigned long long)teb, have_gs ? "set" : "NOT set: this kernel has no SYS_gsbase", (unsigned long long)stack,
@@ -116,4 +117,10 @@ __asm__(".text\n.globl winrun_call_on_stack\nwinrun_call_on_stack:\n"
         "push %rbp\n mov %rsp, %rbp\n"
         "mov %rsi, %rsp\n and $-16, %rsp\n sub $32, %rsp\n"
         "call *%rdi\n"
+        "mov %rbp, %rsp\n pop %rbp\n ret\n");
+/* winrun_call_on_stack_arg(fn, arg, top): the same, with arg as fn's first Windows argument (rcx) */
+__asm__(".text\n.globl winrun_call_on_stack_arg\nwinrun_call_on_stack_arg:\n"
+        "push %rbp\n mov %rsp, %rbp\n"
+        "mov %rdx, %rsp\n and $-16, %rsp\n sub $32, %rsp\n"
+        "mov %rsi, %rcx\n call *%rdi\n"
         "mov %rbp, %rsp\n pop %rbp\n ret\n");

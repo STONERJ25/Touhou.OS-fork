@@ -189,6 +189,7 @@ ssize_t vfs_readlink(const char *path, char *buf, size_t n, VNode *cwd, const Cr
 int    vfs_truncate(const char *path, u64 size, const Cred *c, VNode *cwd);
 int    vfs_chmod(const char *path, u32 mode, const Cred *c, VNode *cwd);
 int    vfs_chown(const char *path, u32 uid, u32 gid, const Cred *c, VNode *cwd);
+bool   vfs_chown_allowed(const Cred *c, const VNode *v, u32 uid, u32 gid);        /* chown(2): root anything; the owner may keep the owner and move the group to one it belongs to (-1 = no change) */
 
 /* Convenience for the kernel itself (root credentials, absolute paths). */
 int    vfs_read_file(const char *path, void **data, size_t *size);      /* kmalloc'd; caller kfree()s */

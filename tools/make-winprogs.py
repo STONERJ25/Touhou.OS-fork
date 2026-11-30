@@ -34,7 +34,7 @@ PROGRAMS = {
 SOURCE = {"reloc_low": "reloc"}
 CRT = Path("tests/win/crt")
 CRT_SRC = Path("tests/win/crtsrc")
-CRT_PROGRAMS = ["fizzbuzz", "sort", "strings", "deep", "checksum", "teb", "fsops"]
+CRT_PROGRAMS = ["fizzbuzz", "sort", "strings", "deep", "checksum", "teb", "fsops", "threads", "sysfiles"]
 
 
 def tool(name):

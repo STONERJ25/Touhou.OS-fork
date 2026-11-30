@@ -35,6 +35,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -50,7 +51,8 @@ INPUTS = ROOT / "build" / "linux-inputs"
 SCRIPTS_DIR = ROOT / "tests" / "linux" / "scripts"
 LOGS = ROOT / "docs" / "logs"
 TESTS_DIR = "/ScarletDevilMansion/share/linux-tests"
-STAGES = ["state", "free", "static", "root", "scripts", "dynamic", "volume"]
+STAGES = ["state", "free", "static", "root", "scripts", "dynamic", "volume", "kernel", "windows", "ipv6"]
+OPTIONAL_STAGES = ["python", "gcc"]                            # only with --only: the Python root is 16 MB to copy and wants a machine without a Linux root unpacked (a fresh start)
 SELECTED = None                                         # --programs: only these programs (None: all)
 DEFAULT_LIMIT = 300                                     # seconds per program (the QEMU tests allow up to 300 for the slow ones)
 STATE_COMMANDS = ["uname -a", "cat /proc/cmdline", "sudo update status", "cat /proc/watchdog", "cat /proc/fatcheck", "cat /proc/usbstorage", "cat /proc/net/dhcp",
@@ -300,6 +302,195 @@ def stage_dynamic(m, rep, orc):
         run_compared(m, rep, n, f"{env_prefix(env)}linux /tmp/{n} {' '.join(args)}".strip(), DEFAULT_LIMIT)
 
 
+KERNEL_TESTS = "/ScarletDevilMansion/lib/kernel-tests"
+WINPROGS = ROOT / "build" / "winprogs"
+# (program, arguments, exit status or None, lines that must appear in its output): the programs of tests/case_windows.py (tools/make-winprogs.py builds them); the full expected
+# outputs of the QEMU tests came from a real Windows, these are the lines that say the program ran and agreed with itself
+WIN_CASES = [
+    ("hello.exe", "", 0, ["Hello from a Windows program on TouhouOS!"]),
+    ("exitcode.exe", "", 42, []),
+    ("args.exe", "one 'two words'", None, ['cmdline: [args.exe one "two words"]', "wide: same", "module: ok"]),
+    ("fizzbuzz.exe", "", 0, ["1", "Fizz", "4", "Buzz", "FizzBuzz"]),
+    ("sort.exe", "", 0, ["sorted 20000 numbers: min 172 max 16776842 checksum 86319cc60f012e96"]),
+    ("strings.exe", "a 'b c'", 7, ["argv[1] = [a]", "argv[2] = [b c]", "atexit: second registered, first run"]),
+    ("deep.exe", "", 0, ["recursion: 5000", "64 KiB frame: 384"]),
+    ("heap.exe", "", 0, ["heap ok: 4096 operations"]),
+    ("reloc_low.exe", "", 0, ["reloc table ok", "loaded at a different base: consistent"]),
+]
+
+
+def stage_kernel(m, rep):
+    rep.section("kernel: descriptors, named pipes, copy-on-write fork (docs/COMPAT.md, docs/COW.md)")
+    rc, out, err = m.run("ulimit -n", 30)
+    rep.result("ulimit -n is the soft limit 1024", rc == 0 and out.strip() == "1024", f"      got {out.strip()!r} {err.strip()!r}")
+    rc, out, err = m.run("rm -f /tmp/dc_fifo; mkfifo /tmp/dc_fifo && (cat /tmp/dc_fifo & echo fifo-works > /tmp/dc_fifo; wait); ls -l /tmp/dc_fifo | cut -c1-1; rm -f /tmp/dc_fifo", 60)
+    rep.result("mkfifo makes a named pipe a reader and a writer can use", rc == 0 and "fifo-works" in out and out.rstrip().endswith("p"), f"      status {rc}, output {out!r} {err.strip()!r}")
+    t0 = time.time()
+    rc, out, err = m.run(f"cd {KERNEL_TESTS} && ./cow_test 2>&1 | tail -n 40", 300)
+    rep.result("cow_test: every copy-on-write check passes", "COWTEST PASS" in out, out[-800:], time.time() - t0)
+    t0 = time.time()
+    rc, out, err = m.run(f"cd {KERNEL_TESTS} && ./forkbench 2>&1", 600)
+    nums = dict(re.findall(r"FORKBENCH (\w+)=(\d+)", out))
+    ok = ("FORKBENCH done" in out and nums and all(v == "0" for k, v in nums.items() if k.startswith("failed_") or k == "fork_exec_bad")
+          and int(nums.get("fork_wait_64mib_us", "999999999")) < 50000)
+    rep.result("forkbench: no fork fails and a 64 MiB process forks in under 50 ms", bool(ok), out[-800:], time.time() - t0)
+    rep.say("  forkbench: " + ", ".join(f"{k}={v}" for k, v in nums.items()))
+
+
+def stage_windows(m, rep):
+    rep.section("windows: PE32+ console programs under winrun (docs/WINDOWS.md)")
+    names = [c[0] for c in WIN_CASES] + ["teb.exe"]
+    if not all((WINPROGS / n).is_file() for n in names + ["fsops.exe", "threads.exe", "sysfiles.exe"]):          # (the three more are compared exactly below)
+        r = subprocess.run([sys.executable, str(ROOT / "tools" / "make-winprogs.py")], capture_output=True, text=True)
+        if r.returncode != 0 or not all((WINPROGS / n).is_file() for n in names):
+            rep.say(f"(the Windows test programs could not be built, stage skipped: {(r.stdout + r.stderr).strip()[-300:]})")
+            return
+    ok, err = m.put([WINPROGS / n for n in names])
+    if not ok:
+        rep.say(f"scp failed: {err}")
+        return
+    m.run("chmod +x " + " ".join(f"/tmp/{n}" for n in names), 60)
+    for prog, args, want_rc, lines in WIN_CASES:
+        t0 = time.time()
+        rc, out, err = m.run(f"cd /tmp && winrun {prog} {args}; echo \"[exit $?]\"", 120)
+        got_rc = int(re.findall(r"\[exit (\d+)\]", out)[-1]) if re.search(r"\[exit \d+\]", out) else None
+        missing = [l for l in lines if l not in out.splitlines()]
+        rep.result(f"winrun {prog}", (want_rc is None or got_rc == want_rc) and not missing, f"      exit {got_rc} (want {want_rc}), missing lines {missing}, output {out[-500:]!r}", time.time() - t0)
+    rc, out, err = m.run("cd /tmp && ./teb.exe 2>&1; echo \"[exit $?]\"", 120)
+    oks = [l for l in out.splitlines() if l.endswith(": ok")]
+    bad = [l for l in out.splitlines() if "FAIL" in l or "not ok" in l]
+    rep.result("./teb.exe (execve of a file that starts with MZ): the TEB and PEB checks all ok", len(oks) >= 14 and not bad and "[exit 0]" in out, f"      {len(oks)} ok lines, bad {bad}, tail {out[-400:]!r}")
+    # the programs whose whole output was first produced by a real Windows 11 (tests/case_windows.py keeps the texts): compared exactly
+    sys.path.insert(0, str(ROOT / "tests"))
+    try:
+        import case_windows as cw
+        exact = [("fsops.exe", "fsdir", 0, cw.FSOPS, "cd /tmp && "), ("threads.exe", "", 0, cw.THREADS, ""), ("sysfiles.exe", "sysdir", 0, cw.SYSFILES, "cd /tmp && ")]
+    except Exception as e:  # noqa: BLE001
+        rep.say(f"(the expected texts of tests/case_windows.py could not be loaded: {e})")
+        return
+    extra = [n for n, *_ in exact if (WINPROGS / n).is_file()]
+    ok, err = m.put([WINPROGS / n for n in extra])
+    m.run("chmod +x " + " ".join(f"/tmp/{n}" for n in extra), 60)
+    for prog, args, want_rc, want_out, pre in exact:
+        if prog not in extra:
+            rep.say(f"(not built, skipped: {prog})")
+            continue
+        t0 = time.time()
+        rc, out, err = m.run(f"{pre}winrun /tmp/{prog} {args}".strip() if not pre else f"{pre}winrun {prog} {args}".strip(), 300)
+        rep.result(f"winrun {prog} {args}".strip() + ": the output a real Windows 11 gave", rc == want_rc and out == want_out, f"      status {rc}, output {out[-600:]!r}", time.time() - t0)
+    rc, out, err = m.run("winrun /tmp/threads.exe exit", 120)
+    rep.result("ExitProcess(7) from a thread while another sleeps ends the process with 7", rc == 7 and out == "", f"      status {rc}, output {out!r}")
+
+
+def stage_ipv6(m, rep):
+    rep.section("ipv6: a name with AAAA records only (needs a global IPv6 address and the internet)")
+    rc, out, err = m.run("ifconfig 2>&1 | grep -c 'scopeid 0x0<global>'", 30)
+    if out.strip() in ("", "0"):
+        rep.say("(the machine has no global IPv6 address: stage skipped)")
+        return
+    t0 = time.time()
+    rc, out, err = m.run("ping6 -c 2 ipv6.google.com 2>&1 | tail -n 3", 60)
+    rep.result("ping6 ipv6.google.com: both packets answered", "2 received" in out, out[-300:], time.time() - t0)
+    t0 = time.time()
+    rc, out, err = m.run("fetch -i -T 20 -O /dev/null https://ipv6.google.com/ 2>&1 | head -n 4", 90)
+    rep.result("fetch https://ipv6.google.com/ (AAAA only) over TLS: 200 OK", "200 OK" in out and "certificate verified" in out, out[-400:], time.time() - t0)
+
+
+PYROOT = ROOT / "build" / "linux-inputs" / "linux-root-python.tar.gz"
+PYDIR = ROOT / "tests" / "linux" / "py"
+PY_ENV = "PATH=/usr/bin:/bin LC_ALL=C.UTF-8 PYTHONHASHSEED=0 PYTHONUNBUFFERED=1 HOME=/tmp TZ=UTC"      # the environment tools/linux-oracle.py and tests/case_linux_py.py use
+PY_SCRIPTS = ["hello", "arith", "strfmt", "jsonre", "dates", "rng", "hashing", "compress", "unittests", "ffi", "sqldb", "osops", "oscalls", "signals", "clock", "mmaps", "threads", "subproc",
+              "procs", "sockets", "polling", "aio"]
+
+
+def stage_python(m, rep):
+    rep.section("python: the real Python 3.12 of the Ubuntu root (docs/COMPAT.md, L3), the scripts of tests/linux/py against the stored outputs of a real Linux")
+    if not PYROOT.is_file():
+        rep.say(f"(not built, stage skipped: {PYROOT.name}; run python tools/make-linux-root.py --python --gzip)")
+        return
+    rc, out, err = m.run("ls /linux 2>/dev/null | head -n 1", 30)
+    if out.strip():
+        rep.say("(a Linux root is unpacked on this machine already; `linuxroot` fills /linux once per start: restart the machine and run only this stage: --only python)")
+        return
+    names = [n for n in PY_SCRIPTS if wanted("py_" + n) and (PYDIR / f"{n}.py").is_file()]
+    t0 = time.time()
+    ok, err = m.put([PYROOT] + [PYDIR / f"{n}.py" for n in names])
+    rep.result("copy the Python root and the scripts to /tmp", ok, f"      {err}", time.time() - t0)
+    if not ok:
+        return
+    m.run("mkdir -p /tmp/py && mv /tmp/*.py /tmp/py/", 60)
+    t0 = time.time()
+    rc, out, err = m.run(f"sudo linuxroot /tmp/{PYROOT.name} 2>&1", 600)
+    rep.result("linuxroot unpacks the Python root", rc == 0, f"      status {rc}: {out.strip()[:400]}", time.time() - t0)
+    if rc:
+        return
+    m.run(f"rm -f /tmp/{PYROOT.name}", 60)
+    rc, out, err = m.run("linux /usr/bin/python3 -c 'import sys; print(sys.version_info[:3])' 2>&1", 120)
+    rep.result("python3 starts (3.12)", rc == 0 and "(3, 12," in out, f"      status {rc}: {out[:300]!r}")
+    for n in names:                                         # the wrapper prints "exit status: N" itself, as the oracle does: the output is compared as it is
+        cmd = (f"cd /tmp && linux /bin/sh -c 'rm -rf /tmp/wk; mkdir /tmp/wk; cd /tmp/wk; /usr/bin/env -i {PY_ENV} /usr/bin/python3 /tmp/py/{n}.py 2>&1 </dev/null; "
+               f"echo \"exit status: $?\"' | cat")
+        t0 = time.time()
+        rc, out, err = m.run(cmd, 400)
+        got = "".join(l + "\n" for l in out.splitlines() if not l.startswith(("[Outside World]", "[Eiki]")))     # (the kernel's own lines share the console)
+        want = (GOLDEN / f"py_{n}.txt").read_text(encoding="utf-8")
+        diff = None if got == want else "\n".join(difflib.unified_diff(want.splitlines(), got.splitlines(), "real Linux", "this machine", lineterm="", n=1))
+        rep.result(f"py_{n}", diff is None, "\n".join("      " + l for l in (diff or f"(no answer: {err.strip()[:200]})").splitlines()[:40]), time.time() - t0)
+
+
+GCCROOT = ROOT / "build" / "linux-inputs" / "linux-root-gcc.tar.gz"
+GCC_CASES = ["gcc_hello_object", "gcc_calc_object", "gcc_calc_assembly", "gcc_hello_program", "gcc_calc_program"]
+GCC_SOURCES = ["cc_hello.c", "cc_calc.c"]
+
+
+def stage_gcc(m, rep):
+    rep.section("gcc: the real gcc 13 of the Ubuntu root (docs/COMPAT.md, L3): the object files and assembly it makes are those of a real Linux, byte for byte")
+    srcdir = ROOT / "build" / "linux-inputs" / "cc"
+    if not GCCROOT.is_file() or not all((srcdir / n).is_file() for n in GCC_SOURCES):
+        rep.say(f"(not built, stage skipped: {GCCROOT.name} and the sources in build/linux-inputs/cc; run python tools/make-linux-root.py --gcc --gzip and the QEMU test linux_py_gcc_compiles once)")
+        return
+    rc, out, err = m.run("ls /linux 2>/dev/null | head -n 1", 30)
+    if out.strip():
+        rep.say("(a Linux root is unpacked on this machine already; `linuxroot` fills /linux once per start: restart the machine and run only this stage: --only gcc)")
+        return
+    t0 = time.time()
+    ok, err = m.put([GCCROOT] + [srcdir / n for n in GCC_SOURCES])
+    rep.result("copy the gcc root and the sources to /tmp", ok, f"      {err}", time.time() - t0)
+    if not ok:
+        return
+    t0 = time.time()
+    rc, out, err = m.run(f"sudo linuxroot /tmp/{GCCROOT.name} 2>&1", 900)
+    rep.result("linuxroot unpacks the gcc root", rc == 0, f"      status {rc}: {out.strip()[:400]}", time.time() - t0)
+    if rc:
+        return
+    m.run(f"rm -f /tmp/{GCCROOT.name}", 60)
+    rc, out, err = m.run("linux /usr/bin/gcc --version 2>&1 | head -n 1", 300)
+    rep.result("gcc --version", rc == 0 and "gcc (Ubuntu" in out, f"      status {rc}: {out[:200]!r}")
+    for n in GCC_CASES:
+        want = (GOLDEN / f"{n}.txt").read_text(encoding="utf-8")
+        lines = want.splitlines()
+        args = lines[0][len("$ gcc "):]
+        produced = next((l.split(":")[0] for l in lines if " bytes, sha256 " in l), None)
+        run_line = next((l[2:] for l in lines if l.startswith("$ ./")), None)
+        t0 = time.time()
+        m.run("rm -rf /tmp/ccw; mkdir /tmp/ccw; cp /tmp/cc_hello.c /tmp/cc_calc.c /tmp/ccw", 60)
+        rc, out, err = m.run(f"cd /tmp/ccw && linux /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/gcc {args} > log 2>&1; echo status: $?; cat log", 900)
+        got = [f"$ gcc {args}"] + [l for l in out.splitlines() if not l.startswith(("[Outside World]", "[Eiki]"))]
+        if produced:
+            rc1, size, _ = m.run(f"wc -c < /tmp/ccw/{produced}", 60)
+            rc2, digest, _ = m.run(f"sha256sum /tmp/ccw/{produced}", 120)
+            if rc1 == 0 and rc2 == 0 and digest.split():
+                got.append(f"{produced}: {size.strip()} bytes, sha256 {digest.split()[0]}")
+            if run_line:
+                m.run(f"chmod +x /tmp/ccw/{produced}", 30)
+                rc3, out3, _ = m.run(f"cd /tmp/ccw && linux {run_line} 2>&1; echo exit status: $?", 300)
+                got.append(f"$ {run_line}")
+                got += [l for l in out3.splitlines() if not l.startswith(("[Outside World]", "[Eiki]"))]
+        text = "\n".join(got) + "\n"
+        diff = None if text == want else "\n".join(difflib.unified_diff(want.splitlines(), text.splitlines(), "real Linux", "this machine", lineterm="", n=1))
+        rep.result(n, diff is None, "\n".join("      " + l for l in (diff or "").splitlines()[:40]), time.time() - t0)
+
+
 def stage_volume(m, rep):
     rep.section("volume: the archive onto the Human Village (a FAT write) and back")
     tar = INPUTS / "linux-root.tar"
@@ -335,7 +526,7 @@ def main(argv=None):
     ap.add_argument("--fingerprint", help="the pinned ed25519 host key, SHA256:...")
     ap.add_argument("--trust-first-use", action="store_true", help="accept whatever host key the machine shows (a QEMU guest only)")
     ap.add_argument("--known-hosts", help="where the pinned key is written (default: a temporary file)")
-    ap.add_argument("--only", help="comma-separated stages: " + " ".join(STAGES))
+    ap.add_argument("--only", help="comma-separated stages: " + " ".join(STAGES) + " (and, only when asked for: " + " ".join(OPTIONAL_STAGES) + ")")
     ap.add_argument("--report", help="the report file (default: docs/logs/real-machine-DATE.log)")
     ap.add_argument("--programs", help="comma-separated program names: only these (lnx_hello, glibc_sigsys, dyn_hello, sh_files ...)")
     ap.add_argument("--list", action="store_true", help="show what would run and stop")
@@ -363,9 +554,9 @@ def main(argv=None):
     if a.known_hosts:
         a.known_hosts = str(Path(a.known_hosts).expanduser())
     stages = [s for s in (a.only.split(",") if a.only else STAGES) if s]
-    bad = [s for s in stages if s not in STAGES]
+    bad = [s for s in stages if s not in STAGES + OPTIONAL_STAGES]
     if bad:
-        print(f"unknown stage(s): {', '.join(bad)}; the stages are {' '.join(STAGES)}", file=sys.stderr)
+        print(f"unknown stage(s): {', '.join(bad)}; the stages are {' '.join(STAGES + OPTIONAL_STAGES)}", file=sys.stderr)
         return 2
     global SELECTED
     SELECTED = set(a.programs.split(",")) if a.programs else None
@@ -428,6 +619,16 @@ def main(argv=None):
                 stage_dynamic(m, rep, orc)
             elif s == "volume":
                 stage_volume(m, rep)
+            elif s == "kernel":
+                stage_kernel(m, rep)
+            elif s == "windows":
+                stage_windows(m, rep)
+            elif s == "ipv6":
+                stage_ipv6(m, rep)
+            elif s == "python":
+                stage_python(m, rep)
+            elif s == "gcc":
+                stage_gcc(m, rep)
             rep.save()
         rc, log_after, _ = m.run("dmesg", 120)
         if rc == 0:

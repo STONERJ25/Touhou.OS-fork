@@ -29,7 +29,10 @@ void winrun_protect(const PeImage *pe, uint64_t base);
 /* win32.c */
 void win32_init(uint64_t image_base, const char *image_path, const char *cmdline, uint64_t stack_lo, uint64_t stack_hi);
 void *win32_teb(void);
+void win32_gs_ready(int ok);            /* main.c says whether gs: points at the TEBs (then every thread's TEB is found through gs:[0x30]) */
 /* main.c: calls fn (an ms_abi function without arguments) on the stack whose top is top; returns what it returns */
 uint32_t winrun_call_on_stack(void *fn, void *top);
+/* main.c: the same with one argument (rcx): a thread's start routine */
+uint32_t winrun_call_on_stack_arg(void *fn, void *arg, void *top);
 
 #endif

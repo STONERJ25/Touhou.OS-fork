@@ -100,7 +100,7 @@ static long chmod_vnode(VNode *v, u32 mode) {
 }
 
 static long chown_vnode(VNode *v, u32 uid, u32 gid) {
-    if (me()->cred.uid != 0) return -EPERM;
+    if (!vfs_chown_allowed(&me()->cred, v, uid, gid)) return -EPERM;        /* the same rule as the native chown (kernel/fs/vfs.c) */
     u32 nu = uid != (u32)-1 ? uid : v->uid, ng = gid != (u32)-1 ? gid : v->gid;
     int rc = v->ops->chown ? v->ops->chown(v, nu, ng) : 0;
     if (rc == 0) { v->uid = nu; v->gid = ng; v->ctime = time_now_sec(); }

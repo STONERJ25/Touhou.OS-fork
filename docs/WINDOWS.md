@@ -32,7 +32,7 @@ header: the programs' and the layer's declarations are our own). Every file name
 The **Win32 layer** (`win32.c`) is compiled into winrun: every function is `__attribute__((ms_abi))` and calls the native libc. The built-in DLL table has one entry today,
 `KERNEL32.dll` (compared without case); `ntdll` and a C runtime come later.
 
-## State (W0, W1 and the first part of W2)
+## State (W0, W1, W2 and W3's threads)
 
 Implemented, from the documented behaviour (return values and the last-error codes the documentation names on failure):
 
@@ -52,8 +52,46 @@ Implemented, from the documented behaviour (return values and the last-error cod
   `OwningThread`), `GetModuleFileNameA` (the path as given to winrun), `GetSystemTimeAsFileTime`, `SetConsoleCtrlHandler` (accepted, not acted on),
   `GetConsoleCP`/`GetConsoleOutputCP` (65001), `SetConsoleOutputCP` (65001 only), `FlushFileBuffers`; `SetFilePointer`, `SetFilePointerEx` (`ERROR_NEGATIVE_SEEK` before the start), `GetFileAttributesA` (directory, or archive as Windows reports a new file; read-only without a write bit), `DeleteFileA`, `CreateDirectoryA` (`ERROR_ALREADY_EXISTS`), `RemoveDirectoryA`, `GetCurrentDirectoryA`, `MultiByteToWideChar`/`WideCharToMultiByte` (CP_UTF8, and CP_ACP as UTF-8; surrogate pairs; `ERROR_INSUFFICIENT_BUFFER`).
 
-Not there: `HeapCreate` and private heaps, `CommandLineToArgvW`, wide-character file names (`CreateFileW`), `FindFirstFile`, wide-character names in general,
-`GetStartupInfo`, `GetEnvironmentStrings`, `WriteConsoleW`, overlapped I/O, threads (`CreateThread`), anything else.
+* **W3 (2026-11-29), threads and synchronization:** `CreateThread` (stack size, `CREATE_SUSPENDED`, the thread id), `ExitThread`, `ResumeThread`,
+  `GetExitCodeThread` (`STILL_ACTIVE` 259 while it runs), `GetThreadId`, `TerminateThread` (refused: `ERROR_NOT_SUPPORTED`), `SwitchToThread`, `DuplicateHandle`
+  (within the process; `GetCurrentThread()` becomes a real handle; `DUPLICATE_CLOSE_SOURCE`), `CreateEventA/W`, `SetEvent`, `ResetEvent`, `CreateMutexA/W`, `ReleaseMutex`
+  (recursive; not the owner: `ERROR_NOT_OWNER`), `CreateSemaphoreA/W` (bad counts: `ERROR_INVALID_PARAMETER`), `ReleaseSemaphore` (over the maximum:
+  `ERROR_TOO_MANY_POSTS`), `WaitForSingleObject(Ex)`, `WaitForMultipleObjects(Ex)` (any and all, timeouts, `INFINITE`, `WAIT_TIMEOUT`, `WAIT_FAILED` with
+  `ERROR_INVALID_HANDLE` / `ERROR_INVALID_PARAMETER`), blocking recursive critical sections (`InitializeCriticalSection(Ex/AndSpinCount)`, `Enter`, `TryEnter`,
+  `Leave`, `Delete`), SRW locks (`InitializeSRWLock`, `Acquire`/`Release`/`TryAcquire` `Exclusive`/`Shared`), condition variables (`InitializeConditionVariable`,
+  `WakeConditionVariable`, `WakeAllConditionVariable`, `SleepConditionVariableCS`/`SRW`, the timeout is `ERROR_TIMEOUT`), `InitOnceInitialize`, `InitOnceExecuteOnce`,
+  out-of-line `InterlockedIncrement/Decrement/Exchange/ExchangeAdd/CompareExchange`. `CloseHandle` works on every kind of handle.
+* **W3, files and the process:** `HeapCreate`/`HeapDestroy` (private heaps: `HeapAlloc`, `HeapFree`, `HeapReAlloc`, `HeapSize` take them; destroy frees every block),
+  `CreateFileW`, `GetFileAttributesW`, `DeleteFileW`, `CreateDirectoryW`, `RemoveDirectoryW`, `GetCurrentDirectoryW`, `GetFullPathNameA/W`, `GetTempPathA/W`,
+  `FindFirstFileA/W`, `FindNextFileA/W` (`ERROR_NO_MORE_FILES` at the end), `FindClose`, `GetStartupInfoA/W`, `GetEnvironmentStringsW`/`FreeEnvironmentStringsW`,
+  `WriteConsoleW` (a terminal only, UTF-16 to UTF-8), `GetSystemInfo`/`GetNativeSystemInfo`, `GlobalMemoryStatusEx`, `GetSystemTime`, `GetLocalTime`.
+
+Not there: `CommandLineToArgvW`, named objects (a name given to `CreateEvent`/`CreateMutex`/`CreateSemaphore` is ignored: every object is new), `OpenEvent` and the
+other `Open*` calls, abandoned mutexes (`WAIT_ABANDONED`), `PulseEvent`, `SuspendThread`, thread priorities, alertable waits and APCs, static TLS (`.tls`), overlapped
+I/O, `GetFileTime`, anything else.
+
+## W3: threads, the handle table and the waits
+
+**A TEB per thread.** `CreateThread` allocates a TEB (two pages plus one page of winrun's own bookkeeping behind it: the thread's object and the link in the list of
+all TEBs) and a stack (`mmap`, the size asked for rounded up to 64 KiB, 1 MiB by default), fills StackBase/StackLimit, Self, the process id, the TLS pointer and the PEB
+link, and starts a native thread (`pthread_create`, detached, with a small native stack of its own). The new thread writes its `gettid()` into ClientId, **sets its own
+`gs` base to its TEB with `gap_set_gsbase`** (it inherited its creator's) before any Windows code runs, waits there while it is suspended, and then calls the start
+routine on the Windows stack (`winrun_call_on_stack_arg`, the argument in `rcx`). The return value, or `ExitThread`'s code, becomes the exit code; the thread object is
+signaled, the TEB leaves the list. **Everything per thread is found through `gs:[0x30]`** (the TEB's Self): the last error at `gs:[0x68]`, the 64 TLS slots
+(`TlsAlloc` clears a new slot in every live thread), the thread id. Without `SYS_gsbase` `CreateThread` is refused (`ERROR_NOT_SUPPORTED`). The TEB and the stack of an
+ended thread are not freed yet (the thread is still on that stack when it ends; a few pages per thread: a known leak).
+
+**One handle table** (256 entries, handles 4, 8, 12, ...) of reference-counted objects: files, threads, events, mutexes, semaphores, and directory searches. A running
+thread holds a reference to its own object, a wait holds one on each object it waits for, so closing a handle never frees an object still in use. **One lock and one
+condition variable** (native pthread ones, on the futex) guard every waitable object: a change (`SetEvent`, `ReleaseMutex`, `ReleaseSemaphore`, a thread ending)
+broadcasts, and each waiter rechecks its own objects. Simple and correct; with many threads waiting on different objects it wakes more of them than needed.
+`WaitForMultipleObjects(all)` takes every object at the same moment, under that lock. SRW locks, condition variables and `INIT_ONCE` keep their state in their own
+pointer-sized word (zero-initialized, as the documentation's `*_INIT` values are) under the same lock; the SRW lock is not fair (readers can keep a writer waiting).
+
+**Critical sections** are real: the 40-byte `CRITICAL_SECTION` keeps a native recursive `pthread_mutex_t` (16 bytes, futex based) in its last 16 bytes (where Windows
+has LockSemaphore and SpinCount); `RecursionCount` and `OwningThread` are kept up to date by the owner, `LockCount` is -1 when free (-2 while held: our choice).
+
+**`ExitProcess`** from any thread ends the whole process (`_exit` is the native process exit, `exit_group`).
 
 
 ## W2: the GS base, the TEB and the PEB
@@ -96,7 +134,12 @@ string functions (`memcpy memmove memset memcmp strlen strcmp strncmp strchr str
 (`%d %i %u %x %X %o %c %s %p %%`, `l ll z h hh`, width and `*`, precision, `- 0 + space #`; stdout buffered and flushed at a newline and at exit, stderr not),
 `__chkstk` (the compiler calls it with the frame size in `rax` before a frame of 4 KiB or more; it touches every page from the top down and changes only `r10`, `r11`)
 and `_fltused`. Programs: `fizzbuzz` (also printf's formats), `sort` (20000 numbers), `strings` (and the argv quoting, `atexit`), `deep` (5000-deep recursion and a
-64 KiB frame through `__chkstk`, inside the TEB's stack bounds), `checksum FILE` (FNV-1a over `ReadFile`), `teb` (the table above), `fsops DIR` (directories, attributes, file positions, the UTF-8 conversions). Their expected output was taken from
+64 KiB frame through `__chkstk`, inside the TEB's stack bounds), `checksum FILE` (FNV-1a over `ReadFile`), `teb` (the table above), `fsops DIR` (directories, attributes, file positions, the UTF-8 conversions), and for W3 `threads` (4 threads x 100000 increments under a
+critical section and under an SRW lock, a 1000-volley ping-pong over two events, a producer and a consumer over two semaphores, per-thread TLS, wait any/all with
+timeouts, exit codes, a suspended thread that creates a thread, `DuplicateHandle`, a mutex's recursion and owner check, a condition variable and its timeout,
+`InitOnceExecuteOnce`; `threads exit`: `ExitProcess(7)` from a thread while another sleeps) and `sysfiles DIR` (`CreateFileW`, `FindFirstFileA/W` over a directory it
+makes, the wide delete and directory calls, a private heap, `GetFullPathNameA`, `GetTempPathA`, `GetStartupInfoA`, `GetEnvironmentStringsW`, `GetSystemInfo`,
+`GlobalMemoryStatusEx`, the time). Their expected output was taken from
 running the same `.exe` files on Windows 11 on this PC (a 20000-deep recursion overflowed Windows' 1 MiB stack there, so `deep` uses 5000, and winrun's stack is also 1 MiB).
 
 ## Building and running the examples
@@ -142,10 +185,9 @@ Graphics (`user32`, `gdi32`), COM, the registry, structured exception handling (
 
 ## Next steps
 
-* **The rest of W2:** threads (`CreateThread` over the native threads, each with its own TEB and `gs` base: the kernel part is ready, new threads inherit the base and set
-  their own), static TLS (`.tls` directory, `ThreadLocalStoragePointer` per thread, TLS callbacks), `HeapCreate`, wide file names (`CreateFileW`), `FindFirstFile`,
-  `GetStartupInfo`, `GetEnvironmentStringsW`, `WriteConsoleW`.
-* **W3:** structured exception handling (unwinding through `.pdata`/`.xdata` from the x64 exception specification), a first real program, and a C runtime good enough
+* **After W3's threads:** static TLS (`.tls` directory, `ThreadLocalStoragePointer` per thread, TLS callbacks, `DLL_THREAD_ATTACH`), named objects and `Open*`, abandoned
+  mutexes, freeing an ended thread's TEB and stack (from the thread that waits for it, or a reaper), a wait that wakes only the threads concerned.
+* **Then:** structured exception handling (unwinding through `.pdata`/`.xdata` from the x64 exception specification), a first real program, and a C runtime good enough
   for a program built by someone else.
 
 ## Starting a Windows program by its name (W3's first step, done)
