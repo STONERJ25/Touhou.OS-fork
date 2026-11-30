@@ -1,4 +1,4 @@
-.page update 8 take a pushed update onto the ESP and guard it while on trial
+.page update 8 take a pushed or pulled update onto the ESP and guard it while on trial
 
 # SYNOPSIS
 *update recv* [*--reboot*[=_SECONDS_]] [*--loader*] [*--no-trial*] [*--replace-trial*] [*--force*]
@@ -6,6 +6,9 @@
 *update confirm* [*--anyway*]
 *update rollback*
 *update watchdog* [_SECONDS_]
+*update pull* _URL_ [*--now*] [*--no-reboot*] [*--power-off-after*] [*--loader*]
+*update auto*
+*update autoconfirm* [_SECONDS_]
 
 # DESCRIPTION
 `update` is the receiving end of `tools/push-update.py`, which runs on the development PC and sends a new kernel and initrd through ssh(8): `push-update.py` starts `sudo update recv` on this machine and writes the files to its standard input. Everything runs as root, so use `sudo` (only `marisa` may; see sudoers(5)).
@@ -31,6 +34,12 @@ The loader (`EFI/BOOT/BOOTX64.EFI`) is replaced only with `--loader`: a loader t
     Put the previous kernel and initrd (and command line, if the update changed it) back as the installed files and end the trial. The kept set is checked against `update.old` first. Restart afterwards.
 @ *watchdog*
     Started by init(8) on a trial start: waits _SECONDS_ (default 300) for `update confirm` and restarts the machine if it does not come.
+@ *pull* _URL_
+    Fetch an update instead of waiting for one: _URL_`manifest` is a list of files with their sizes and SHA-256, signed with the owner's ECDSA P-256 key (`tools/serve-update.py export` or `serve` on the development PC writes it). It is checked against the public key of this image (`/etc/update/pubkey`; an image without one pulls nothing) and against the number of the last pulled update (`update.iss`: an older manifest is refused, the same one is "nothing new"); then every file that differs from the installed one is fetched from _URL_`files/`, each within its size and checked against its hash, and only then is the set installed exactly as a push is, on trial. Exit status 0 when it installed or there was nothing new, 2 when the manifest or a file was refused, 1 when it could not run (no key, no server, the ESP).
+@ *auto*
+    Started by init(8) when the kernel command line has `update.pull=`_URL_: on a trial start that a pull installed, `autoconfirm`; otherwise, after `update.pull.delay=` seconds (default 90), a pull, and again every `update.pull.interval=` seconds (default 21600; 0: once per start; at least 60). With `update.pull.then=poweroff` the machine switches itself off after a check that found nothing new and after a pulled update was confirmed. Nothing happens on a start that fell back to the previous files.
+@ *autoconfirm* [_SECONDS_]
+    On a trial start that a pull installed: after _SECONDS_ (`update.autoconfirm=`, default 180 with `update.pull=`) fetch the manifest again through the new system's own network, HTTP and TLS code, verify it with its key, and confirm only when its number and its kernel and initrd hashes are those on the ESP; otherwise do nothing, and the watchdog restarts the machine as after a push nobody confirmed.
 
 # OPTIONS
 @ *--reboot*[=_SECONDS_]
@@ -42,7 +51,9 @@ The loader (`EFI/BOOT/BOOTX64.EFI`) is replaced only with `--loader`: a loader t
 @ *--replace-trial*
     An earlier push is still on trial: put this one over it. The kept previous set stays the one from before the earlier push (it must be complete).
 @ *--force*
-    Mount the ESP although it was not cleanly unmounted (a power cut).
+    Mount the ESP although it was not cleanly unmounted (a power cut). A pull does that by itself only when the ESP explains the dirt: a pull of its own that was cut short (`update.iss` without `done`) or an update on trial.
+@ *--now*, *--no-reboot*, *--power-off-after*
+    For `pull`: restart at once instead of after 3 seconds; do not restart (the update is on trial from the next start); switch off when nothing was installed.
 
 # FILES
 @ EFI/BOOT/BOOTX64.EFI, kernel.elf, initrd.img, cmdline.txt
@@ -55,6 +66,10 @@ The loader (`EFI/BOOT/BOOTX64.EFI`) is replaced only with `--loader`: a loader t
     What the last push installed (version, time, hashes).
 @ update.old
     The previous set that is kept (names, sizes, SHA-256), written by the push that kept it.
+@ update.iss
+    The number of the last pulled manifest: written before a pull renames its first file, closed with `done` after the last, so that a power cut cannot make an older manifest acceptable.
+@ /etc/update/pubkey
+    The public half of the key pulled updates must be signed with, put into the image when it is built.
 
 # SEE ALSO
 espgrant(1), sshd(8), init(8), sudoers(5)

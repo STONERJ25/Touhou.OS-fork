@@ -405,6 +405,27 @@ Pulls go through libhttp, which since 2026-11-24 speaks IPv6 too: a server name 
 The text from here to "Writing the ESP" is the first design, written before the push existed. Where it differs from the code (it says "task 5", names `update URL`,
 writes `PATH.new` during the download, and asks for the confirmation by `espgrant rm update.try`), the code and the section above are right.
 
+### The owner's key (2026-11-29)
+
+The signing key of the owner's machine was made on the development PC on 2026-11-29 (`serve-update.py keygen`, with the owner's go): key id `33e0cd73ec421632`.
+Its private half is `~/.touhou-os/update-signing-key.pem` on that PC (not encrypted, so that a build can be signed without a passphrase; back it up: without it
+the machine accepts no pulled update until a push brings it another public key); its public half is `assets/local/update/pubkey.hex` (git-ignored, like all of
+`assets/local`), which `tools/build.py` puts into every image as `/etc/update/pubkey`. The Dell carries it since the push of `16a8b9f`. Neither half is in the
+repository or in the public export.
+
+### Tried on the Dell (2026-11-29)
+
+The first pull on the real machine, with the owner's key: the image of `16a8b9f` (which carries the public key) was pushed as usual; then the development PC, on the
+same home network (192.168.1.15), served the next build with `serve-update.py serve --no-cmdline --port 8099` (`--no-cmdline`: the Dell's own `cmdline.txt`, with its
+`blk.rw=` volume and its other words, stays as it is), and `sudo update pull http://192.168.1.15:8099/` on the Dell verified the signature with its key
+(`33e0cd73ec421632`), fetched and checked the kernel and the initrd (the loader in the manifest was left alone, as without `--loader`), recorded the number in
+`update.iss`, installed on trial and restarted; the new start ran the pulled files (start 1 of 2, `update status` named version `77fced8`) and `update confirm`
+made them the installed system. The same manifest again: "nothing new". A folder written by `serve-update.py export --no-cmdline --issued 1700000000 DIR` and
+served by a plain `python -m http.server`: refused ("issued at 1700000000, before the last pull installed here ... rollback protection"), nothing changed. Not
+tried there yet: the automatic mode (`update.pull=` and the self-confirmation), a pull over https, a pull from outside the home network. Notes: Windows let the
+PC's Python accept the connection from the LAN without a prompt (an inbound rule for it existed); `serve` writes its start lines through a buffer, so when its
+output goes to a file the file stays empty until it ends (`python -u` shows them at once).
+
 ### Quick start for the pull server (on the development PC)
 
 ```
