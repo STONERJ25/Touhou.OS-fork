@@ -59,6 +59,8 @@ struct VNode {
     VNode *mounted;         /* root of the filesystem mounted on this directory, if any */
     struct PageCache *pcache;       /* the pages of this file that mappings share (kernel/mm/pagecache.c); NULL until a mapping needs one, and for tmpfs, whose pages are the cache */
     int writecount;                 /* > 0: open files with write access; < 0: address spaces that run this file as their program (ETXTBSY, vfs_get_write_access) */
+    Mutex wlock;                    /* a regular file's writers and truncations, one at a time (vfs_write): an O_APPEND write takes its offset and writes in one step,
+                                       and the page cache sees the writes in the order the file system made them */
     VNode *dbg_next, *dbg_prev;     /* the ledger of live vnodes (/proc/vnodes): where each one was made, for finding leaks */
     u64 alloc_ip[4];
 };
@@ -103,6 +105,8 @@ struct Mount {
     char opts[160];         /* comma-separated mount options, handed to the filesystem's mount() */
     u32 flags;              /* MNT_* (abi.h) */
     u32 id;
+    struct Mount *bound;    /* a bind mount (vfs.c, "bind mounts"): the mount whose directory `root` is (its type and source are listed); NULL otherwise */
+    char bind_root[64];     /* that directory below the bound mount's root ("/usr"): the root field of mountinfo */
 };
 
 struct FsType {
@@ -163,8 +167,12 @@ int    vfs_mount(const char *fstype, const char *source, const char *target, u32
 int    vfs_mount_opts(const char *fstype, const char *source, const char *target, u32 flags, const char *opts);
 int    vfs_umount(const char *target);
 int    vfs_sync_all(void);                                              /* flush every writable filesystem (sync(2), shutdown) */
+void   storage_shutdown(void);                                          /* every shutdown path, after its last sync: the OUTSIDEWORLD volume's binds, then the volume, unmounted, so a journaled one is left clean (kernel/fs/mountpolicy.c) */
 int    vfs_statfs(const char *path, VNode *cwd, const Cred *c, struct gstatfs *out);
 u32    vfs_mount_flags(int idx);                                        /* flags of the idx-th mount (same order as vfs_mount_list) */
+void   vfs_mount_root(int idx, char *out, size_t n);                    /* the directory of its filesystem the idx-th mount shows: "/", or a bind mount's ("/usr") */
+u32    vfs_mount_dev(int idx);                                          /* the st_dev of the idx-th mount's files (a bind mount's are its filesystem's) */
+int    vfs_bind(const char *from, const char *target);                  /* a bind mount: the directory FROM shown at TARGET too (also vfs_mount of type "bind") */
 VNode *vfs_root(void);
 
 int    vfs_lookup(const char *path, VNode *cwd, const Cred *c, int flags, VNode **out);
@@ -178,6 +186,10 @@ int    vfs_access(VNode *v, const Cred *c, int mask);                   /* R_OK 
 int    vfs_open(const char *path, int flags, u32 mode, const Cred *c, VNode *cwd, File **out);
 ssize_t vfs_read(File *f, void *buf, size_t n);
 ssize_t vfs_write(File *f, const void *buf, size_t n);
+/* pread(2), pwrite(2): at off, and the open file's position stays as it is (it is shared by the threads and the processes that hold the file). Regular files only
+ * (-ESPIPE otherwise). As on Linux, pwrite of a file opened with O_APPEND appends. */
+ssize_t vfs_pread(File *f, void *buf, size_t n, u64 off);
+ssize_t vfs_pwrite(File *f, const void *buf, size_t n, u64 off);
 s64    vfs_lseek(File *f, s64 off, int whence);
 int    vfs_ioctl(File *f, unsigned long req, void *arg);
 int    vfs_poll(File *f);

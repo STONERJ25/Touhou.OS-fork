@@ -1,7 +1,7 @@
 # The page cache and the shared zero page
 
 Until 2026-11-29 a private file mapping was read in full at the moment it was made: every process that mapped `libc.so.6` paid
-2 MB and the time to read it, and every native program paid its whole file data at each `exec` (a living `/bin/sleep`, the kappabox
+2 MB and the time to read it, and every native program paid its whole file data at each `exec` (a living `/ScarletDevilMansion/bin/sleep`, the kappabox
 multicall binary that is most of the commands, cost 2.2 MB). Now a mapping only remembers its file, and a page is read when it is first touched;
 every mapping of the same page of the same file maps the same physical page, read-only and marked copy-on-write, and the first write
 gives the writer a copy of its own (the copy-on-write machinery of [COW.md](COW.md)). Reading untouched anonymous memory maps one
@@ -16,7 +16,7 @@ as before) and **`zeropage=off`** (a read of untouched memory gets a page of its
 
 | | before (`pagecache=off`, `zeropage=off`) | now |
 |---|---|---|
-| free memory a living copy of a native program costs (`/bin/sleep`, eight at once) | 2236 kB | 156 kB |
+| free memory a living copy of a native program costs (`/ScarletDevilMansion/bin/sleep`, eight at once) | 2236 kB | 156 kB |
 | the same for a dynamic Linux program (`/bin/sleep` of the Linux root: `ld.so`, `libc.so.6`; 1 GiB guest) | 2509 kB | 217 kB |
 | reading every page of 64 MiB of fresh anonymous memory | 65664 kB | 128 kB (the page tables) |
 | a FAT file of 11 MB mapped twice by one process | read twice | 2762 fills, then 2763 hits |
@@ -25,7 +25,7 @@ as before) and **`zeropage=off`** (a read of untouched memory gets a page of its
 | `fork` + `execve` + `wait` of the same | 13.2 ms | 11.0 ms |
 | `python3 -c pass` (the real Python 3.12 of the Linux root, 1.5 GiB guest; from the shell's command to its prompt, median of five; two runs) | 0.82 / 0.96 s | 0.31 / 0.31 s |
 | a dynamic `/usr/bin/true` of the Linux root, the same way | 0.16 / 0.22 s | 0.10 / 0.12 s |
-| 200 x `fork` + `exec` of `/bin/true` (`forkbench`) | 442 ms ([COW.md](COW.md)) | 250 ms |
+| 200 x `fork` + `exec` of `/ScarletDevilMansion/bin/true` (`forkbench`) | 442 ms ([COW.md](COW.md)) | 250 ms |
 
 (The start times include the round trip through the native shell, which the dynamic `/usr/bin/true` shows. Before, Python's start
 read the whole 8 MB interpreter and every library it maps; now it touches the pages it runs.)
@@ -66,6 +66,9 @@ mapper); a file of a file system without `mmap_phys` (FAT, ext4, NTFS) gets a pr
 
 * `vfs_write` calls `pagecache_wrote` after the file system has the bytes: they are copied into the cached pages, so every mapping
   that has not written its copy sees them, and a mapping made later reads them. tmpfs needs nothing (the cached page is the file's).
+  Since 2026-12-01 both happen under the vnode's write lock (`VNode.wlock`, which truncations take too), so two writers of one page
+  leave the cached copy with the bytes the file system kept (the ext4 review's F14: before, the second writer could finish both
+  steps between the first one's two).
 * A fill that read the file while a write was on its way could put old bytes into the table: the table has a generation number that
   every write and truncation changes, and a fill that sees it changed reads again (after four tries the page is handed out
   uncached).
@@ -143,7 +146,7 @@ forever, so its count never reaches 1 and it is never made writable in place. Fo
 `user/test/pctest.c` and `tests/linux/src/pc_map.c`):
 
 * `pagecache_zero_page`: 64 MiB of fresh memory read: under 1 MiB with the zero page, the whole 64 MiB with `zeropage=off`.
-* `pagecache_native_copies_share_text`: eight copies of `/bin/sleep` at once; an extra copy costs less than a quarter of what it costs
+* `pagecache_native_copies_share_text`: eight copies of `/ScarletDevilMansion/bin/sleep` at once; an extra copy costs less than a quarter of what it costs
   with `pagecache=off`.
 * `pagecache_fat_file_and_pressure`: the boot ESP mounted read-only, `initrd.img` mapped (fills, then hits; a private write does not
   reach the file), its pages kept cached by a process that holds the file open, then a program that takes 1500 pages more than are

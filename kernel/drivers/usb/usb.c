@@ -60,8 +60,13 @@ const char *usb_speed_name(int speed) {
     }
 }
 
+/* Sleeps for `ms` by the uptime, polling the controller once per tick meanwhile. The time is measured, not counted in sleeps of one millisecond:
+ * how long one task_sleep_ms(1) takes depends on the scheduler's rounding and on ticks the host drops (QEMU on a busy machine), and from
+ * 2026-11-30 to 2026-12-01 every one took two ticks -- every pause of the stack, and the sticks' simulated hangs (storage.c), lasted twice as
+ * long, which pushed the bring-up of a hanging stick past the boot's 8 s rendezvous (docs/USB.md, "Tests"). */
 void usb_msleep(UsbHc *hc, u32 ms) {
-    for (u32 i = 0; i < ms && !hc->dead; i++) {
+    u64 end = uptime_ms() + ms;
+    while (!hc->dead && uptime_ms() < end) {
         hc->ops->poll(hc);
         task_sleep_ms(1);
     }

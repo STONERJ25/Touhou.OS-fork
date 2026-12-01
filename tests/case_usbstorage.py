@@ -111,7 +111,7 @@ def usbstor_enumerate_read():
             text = vm.text()
             # the volume was mounted while the kernel was still starting up, before init opened the first session
             m_mount = re.search(r"\[Keine\] fat32: sdb2 mounted on /HumanVillage", text)
-            m_init = re.search(r"\[Alice\] init: /sbin/init", text)
+            m_init = re.search(r"\[Alice\] init: /ScarletDevilMansion/sbin/init", text)
             assert m_mount and m_init and m_mount.start() < m_init.start(), text[-3000:]
             assert re.search(r"\[Kappa\] usb-storage 1-\d+ lun 0: \"QEMU QEMU HARDDISK\", 100 MiB in 512-byte blocks, writable", text), text[-3000:]
             assert re.search(r"\[Kappa\] usb: the bus settled after \d+ ms", text), text[-2000:]
@@ -1049,7 +1049,7 @@ def usbstor_bootlog_clean():
         assert rep.stats["p2"]["clean"]
         text = host_read(img, "/TOUHOU.LOG").decode()
         assert "[Gensokyo] kernel 0.1.0 \"Story of Eastern Wonderland\" starting" in text[:2500], text[:300]
-        for needle in ("[Marisa] blk: sdb  usb-storage", "[Keine] fat32: sdb2 mounted on /HumanVillage", "boot complete", "[Alice] init: /sbin/init",
+        for needle in ("[Marisa] blk: sdb  usb-storage", "[Keine] fat32: sdb2 mounted on /HumanVillage", "boot complete", "[Alice] init: /ScarletDevilMansion/sbin/init",
                        "a line that must reach the stick"):
             assert needle in text, f"{needle!r} missing from TOUHOU.LOG:\n" + text[-1500:]
         assert text.rstrip().endswith("this line ends a clean run --"), text[-300:]

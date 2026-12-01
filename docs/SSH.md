@@ -23,7 +23,7 @@ itself picks first, so every current client works and nothing old is kept alive.
 
 The development PC has a key pair for it, `~/.ssh/touhou_ed25519` (made without a passphrase, so scripts and Claude can use it;
 `ssh-keygen -p -f ~/.ssh/touhou_ed25519` adds one). Its public half is `assets/local/ssh/marisa.pub`, which the image builder puts
-into the boot image as `/etc/ssh/authorized_keys/marisa` (`assets/local/` is never committed). So after flashing, or on an installed
+into the boot image as `/Hakurei/etc/ssh/authorized_keys/marisa` (`assets/local/` is never committed). So after flashing, or on an installed
 system:
 
 ```
@@ -60,11 +60,11 @@ private key like a root password. `reimu`, the default desktop account, may log 
 
 ## Who may come in
 
-A key logs in as NAME when its line is in `/etc/ssh/authorized_keys/NAME` or in `~NAME/.ssh/authorized_keys`:
+A key logs in as NAME when its line is in `/Hakurei/etc/ssh/authorized_keys/NAME` or in `~NAME/.ssh/authorized_keys`:
 
 | File | Kept across restarts | Must belong to | Written by |
 |------|----------------------|----------------|------------|
-| `/etc/ssh/authorized_keys/NAME` | no, it comes from the boot image | root | the image builder, from `assets/local/ssh/NAME.pub` |
+| `/Hakurei/etc/ssh/authorized_keys/NAME` | no, it comes from the boot image | root | the image builder, from `assets/local/ssh/NAME.pub` |
 | `~NAME/.ssh/authorized_keys` | yes, on the HUMANVILLAGE volume | NAME or root | the resident, or `marisa` over ssh |
 
 A file that others can write, or that belongs to someone else, is ignored with a line in the log. Only `ssh-ed25519` lines are
@@ -79,8 +79,21 @@ ssh marisa@ADDRESS 'mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys' < other_ke
 `assets/local/ssh/marisa.pub` and build a new image. (The image copy is the one that comes back after every reflash, so a key that
 must be gone for good has to leave the image too.)
 
-`root` is refused whatever the files say, and so is a resident whose shell does not exist. An unknown name and a key that is not
-listed look the same from outside (a refused key), so the server does not tell which residents exist.
+Whatever the files say, only a resident who could also log in at the console comes in (`lookup_account` in `auth.c`, since 2026-12-01):
+
+- never `root`: log in as a resident and use `sudo`;
+- the uid is a resident's, 1000 to 59999 (what `adduser` gives and the HUMANVILLAGE volume maps). The system accounts below 1000, and the ones a Linux
+  distribution brings (`linuxroot` adds `daemon`, `bin`, ..., `_apt`, and `nobody` at 65534, with homes inside the distribution's own files), are refused
+  even with a key in their home ([reviews/2026-12-01-unify.md](reviews/2026-12-01-unify.md), F2);
+- the account is not locked: its `/etc/shadow` entry exists and its password field does not begin with `!` or `*` (an empty field, "no password", is
+  fine). `login` and `su` turn the same accounts away. `adduser -L` makes a locked account, so a resident who is to log in by key only needs a password
+  (`passwd`) first;
+- the shell is a login shell: a regular file that can be run, and not `nologin`, `false` or `true` (under its own name or the name a link leads to).
+  `login` and `su` start the shell, and such a program refuses by itself there; `ssh -N`, `ssh -W` and `sftp` never start it, so the server refuses first.
+
+The log line of a refused account says why (`failed publickey for review from 10.0.2.2 port 51250 (uid 997 is a system account's, not a resident's (1000
+to 59999))`). From outside, an unknown name, a refused account and a key that is not listed look the same (a refused key), so the server does not tell
+which residents exist.
 
 ## The host key
 
@@ -117,7 +130,7 @@ kept in RAM and says so in the log, because a silently new key would make every 
   Re-keying (the client does it after 1 GB, or `-o RekeyLimit=`) is done in the middle of a transfer.
 - Flow control follows the protocol's windows (64 KiB toward the program); a program that does not read its input slows the sender
   down instead of losing data. A terminal session loses input only the way a terminal does.
-- The login shell is the resident's (`/bin/gapsh -l`); a command runs as `SHELL -c COMMAND`. The environment is rebuilt from
+- The login shell is the resident's (`/ScarletDevilMansion/bin/gapsh -l`); a command runs as `SHELL -c COMMAND`. The environment is rebuilt from
   scratch (`HOME USER LOGNAME SHELL PATH HOSTNAME TERM SSH_CONNECTION SSH_CLIENT SSH_TTY`).
 - When the **console** session of a resident ends, every process of that resident is sent home (init does that, so that nothing
   of a previous user lingers): that includes their ssh sessions. Using `marisa` over ssh while someone else holds the console is fine.
@@ -153,7 +166,7 @@ ssh -N -R 9000:localhost:8000 marisa@ADDRESS                                 # t
 | `sshd.remoteforward=off` | **the default**: `ssh -R` is refused |
 | `sshd.remoteforward=local` | `ssh -R` listens on `127.0.0.1` only, whatever address the client asks for ("every address" gets the loopback, as OpenSSH's own server does without `GatewayPorts`; any other address is refused), never on a port below 1024, at most four ports per connection; port 0 lets the server pick one, which the client prints |
 | `sshd.forwardmax=N` | forwarded channels (both kinds) per connection: 16 unless said, at most 32 (`0` means the most, 32) |
-| `sshd.forwardtotal=N` | forwarded channels of the whole server: 64 unless said, `0` for no such cap. The connections are processes of their own, so the count is kept in slot files in `/var/run/sshd` (root's, 0700); the listening process cleans up after a connection that died |
+| `sshd.forwardtotal=N` | forwarded channels of the whole server: 64 unless said, `0` for no such cap. The connections are processes of their own, so the count is kept in slot files in `/run/sshd` (root's, 0700; `/run` is the kernel's, and sshd makes nothing in `/var`, where a Linux distribution puts its `var/run -> /run` link); the listening process cleans up after a connection that died |
 
 The policy is checked on the address that is actually connected to, after a name was looked up: a name whose address is elsewhere is refused
 under `local` like the address itself, before anything is connected. A refused open reaches the client as the protocol's reason, and OpenSSH
@@ -270,7 +283,9 @@ where it is missing; `sshcrypto_known_answers` needs nothing. The `ssh_forward_*
 |------|---------------|
 | `sshcrypto_known_answers` | the crypto library and the kernel generator, inside the OS |
 | `ssh_login_and_exec` | the real OpenSSH client logs in with its key, runs commands, gets the exit status and stderr; the log names the key |
-| `ssh_refusals` | a key nobody listed, an unknown resident, `root`, a resident without keys, a key file others can write or the resident owns in `/etc`: all refused; the right key then works |
+| `ssh_refusals` | a key nobody listed, an unknown resident, `root`, a resident without keys, a key file others can write or the resident owns in `/Hakurei/etc`: all refused; the right key then works |
+| `review_unify_sshd_who_may_log_in` (in `tests/case_review_unify.py`) | each rule of "Who may come in" with a listed key: locked (`!`, `*`), no shadow line, shell `false`, shell a directory, uid 500, uid 65000, `root`: refused with the reason in the log; a new resident and `marisa` come in; `su` gives the `false` account nothing either |
+| `review_unify_ssh_key_of_added_account` (same file) | a key a distribution archive put in the home of the system account `linuxroot` added does not log in, `marisa`'s still does; the archive's `var/run -> /run` link is installed |
 | `ssh_pty_shell` | `ssh -tt`: prompt, environment, Ctrl+C reaching the foreground job, a second session at the same time, `exit` |
 | `ssh_bulk_and_rekey` | 3 MB up and 3 MB down, intact, with the client re-keying every 256 KB |
 | `ssh_host_key_and_home_keys_persist` | the host key is kept on the volume (and is what a client sees), the same after a restart; a key in `~/.ssh/authorized_keys` on the FAT volume works |

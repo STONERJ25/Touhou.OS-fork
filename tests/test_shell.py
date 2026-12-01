@@ -51,7 +51,7 @@ CHECKS = [
     # open(2): O_CREAT through a dangling symbolic link creates the file it names (a relative target from the link's directory); EEXIST before 2026-11-30
     ("ln -s dangled /tmp/dlnk && echo through > /tmp/dlnk && cat /tmp/dangled && cat /tmp/dlnk", "through\nthrough", 0),
     ("ls /", "Hakurei", 0),
-    ("ls -l /Hakurei/etc | grep passwd", "passwd", 0),
+    ("ls -l /etc | grep passwd", "passwd", 0),
     ("touch /tmp/x1 /tmp/x2; ls /tmp/x*", "/tmp/x1", 0),
     ("chmod 600 /tmp/a; stat /tmp/a", "600", 0),
     # --- pipelines and text tools
@@ -79,7 +79,7 @@ CHECKS = [
     ("env | grep ^USER=", "USER=reimu", 0),
     ("dmesg | head -3", "[", 0),
     ("mount", "tmpfs", 0),
-    ("which ls", "/bin/ls", 0),
+    ("which ls", "/ScarletDevilMansion/bin/ls", 0),
     # --- grep
     ("printf 'apple\\nbanana\\ncherry\\n' | grep an", "banana", 0),
     ("printf 'apple\\nbanana\\ncherry\\n' | grep -v an | wc -l", "2", 0),
@@ -90,7 +90,7 @@ CHECKS = [
     ("echo abc | grep -q b; echo q=$?", "q=0", 0),
     ("echo abc | grep -q z; echo q=$?", "q=1", 0),
     ("printf 'a\\nb\\nc\\nd\\ne\\n' | grep -n -C1 c", "2-b", 0),
-    ("grep -rl reimu /Hakurei/etc | sort", "/Hakurei/etc/passwd", 0),
+    ("grep -rl reimu /etc | sort", "/etc/passwd", 0),
     ("printf 'one two\\n' | grep -w two", "one two", 0),
     ("printf 'ab\\nabc\\n' | grep -x ab", "ab", 0),
     # --- sed
@@ -138,10 +138,10 @@ CHECKS = [
     ("{ echo brace-out; } > /tmp/sub4; cat /tmp/sub4", "brace-out", 0),
     ("echo w | (cat) | (cat)", "w", 0),
     # a subshell or a brace group that is a pipeline stage and starts with an external command ran only that command (the stage exec'd in place; found by the linux-python agent)
-    ("(/bin/true; echo after-true) | cat", "after-true", 0),
-    ("{ /bin/echo one; /bin/echo two; } | cat", "one\ntwo", 0),
-    ("(/bin/echo first; /bin/echo second) | wc -l", "2", 0),
-    ("/bin/echo lone | cat", "lone", 0),
+    ("(/ScarletDevilMansion/bin/true; echo after-true) | cat", "after-true", 0),
+    ("{ /ScarletDevilMansion/bin/echo one; /ScarletDevilMansion/bin/echo two; } | cat", "one\ntwo", 0),
+    ("(/ScarletDevilMansion/bin/echo first; /ScarletDevilMansion/bin/echo second) | wc -l", "2", 0),
+    ("/ScarletDevilMansion/bin/echo lone | cat", "lone", 0),
 ]
 
 

@@ -147,9 +147,15 @@ def reliability_wdt_magic_close_and_controls():
     with Qemu(cmdline="text user=root wdt=4", name="t-rel-wdt-protocol") as vm:
         vm.expect(ROOT, timeout=120)
         wait_feeder(vm)
+        # The kernel's and init's lines may come before the shell's prompt, which root() waits for and reads past (seen on 2026-12-01, when the feeder
+        # answered SIGTERM sooner): look for them in everything printed since the kill was typed, not only after the prompt.
+        mark = len(vm.text())
         root(vm, f"kill -TERM {feeder_pid(vm)}")
-        vm.expect(r"magic close: the watchdog is stopped", timeout=30)
-        vm.expect(r"the watchdog feeder was stopped", timeout=30)
+        for pattern in (r"magic close: the watchdog is stopped", r"the watchdog feeder was stopped"):
+            deadline = time.time() + scaled(30)
+            while not re.search(pattern, vm.text()[mark:]):
+                assert time.time() < deadline, f"timeout waiting for /{pattern}/:\n" + vm.text()[mark:][-2000:]
+                time.sleep(0.5)
         assert "state:    stopped" in root(vm, "cat /proc/watchdog")[0]
         stays_alive(vm, 12, "the watchdog was stopped by the magic close")
         out, rc = root(vm, "echo start 4 > /proc/watchdog; cat /proc/watchdog")

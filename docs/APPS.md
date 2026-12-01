@@ -1,7 +1,7 @@
 # Desktop applications
 
 Five applications that ship with HakureiDE, each in `user/bin/<command>/` and started from the Gensokyo menu (the menu lists
-the commands in `user/bin/hakurei-shell/launch.c` whose `/bin/<name>` exists). They are written against `kappa.h`; see
+the commands in `user/bin/hakurei-shell/launch.c` whose `/ScarletDevilMansion/bin/<name>` exists). They are written against `kappa.h`; see
 `DESKTOP.md` for the toolkit and `THEMING.md` for the names. Window titles say what the window is; the Touhou names live in
 the menu, the about boxes and the headings.
 
@@ -68,7 +68,7 @@ Window title "Control Panel". A sidebar of panes (Alt+1..7, Ctrl+1..7 or Up / Do
 work area from the window server, pixel format and pitch from `FBIOGET_INFO`, how to change the resolution), **Keyboard &
 Mouse** (a picture of the keyboard that lights up pressed keys, the last key with its code and modifiers, and a mouse test
 area with button, wheel and double-click counters; this pane takes every key so you can test them), **Devices** (disks, PCI,
-USB), **Users** (accounts, groups, and **Change password...** which opens a terminal that runs `passwd` when `/bin/passwd`
+USB), **Users** (accounts, groups, and **Change password...** which opens a terminal that runs `passwd` when `/ScarletDevilMansion/bin/passwd`
 exists; `KAPPA_PASSWD` can point it elsewhere), **Power** (Shut down and Restart, each after a confirmation, with a `sync`
 first; `--dry-run` only prints what would happen) and **Appearance** (the theme palette, the 12 / 24 hour clock, and the **Wallpaper**: a picture
 from the file dialog, one of five fit modes, or Reimu's night scene again; see [MEDIA.md](MEDIA.md)).

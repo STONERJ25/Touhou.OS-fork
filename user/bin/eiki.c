@@ -9,9 +9,9 @@
 #include <shadow.h>
 #include <gensokyo.h>
 
-/* /etc/sudoers: "user", "user NOPASSWD", "%group", "%group NOPASSWD"; # starts a comment */
+/* /Hakurei/etc/sudoers (TouhouOS's own format, not a distribution's): "user", "user NOPASSWD", "%group", "%group NOPASSWD"; # starts a comment */
 static bool listed(const char *user, gid_t gid, bool *nopasswd) {
-    FILE *f = fopen("/etc/sudoers", "r");
+    FILE *f = fopen("/Hakurei/etc/sudoers", "r");
     if (!f) return false;
     char line[256];
     bool ok = false;

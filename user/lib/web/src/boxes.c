@@ -657,6 +657,8 @@ static void fix_box(L *l, LBox *b, int depth) {
 
 LBox *boxes_build(L *l) {
     WebDoc *d = l->d;
+    /* clear stale box pointers (first: the arena they pointed into is gone even when the viewport box cannot be had) */
+    for (WebNode *n = d->root->first; n; n = dom_next(n, d->root)) n->box = NULL;
     LBox *vp = box_new(l, BK_VIEWPORT, NULL, style_initial(d));
     if (!vp) return NULL;
     vp->flags |= BF_BFC;
@@ -664,8 +666,6 @@ LBox *boxes_build(L *l) {
     memset(&bd, 0, sizeof bd);
     bd.l = l;
     bd.list_item = atom_get(&d->atoms, "list-item", 9);
-    /* clear stale box pointers */
-    for (WebNode *n = d->root->first; n; n = dom_next(n, d->root)) n->box = NULL;
     WebNode *root = web_doc_element(d);
     if (root) build_node(&bd, root, vp);
     fix_box(l, vp, 0);

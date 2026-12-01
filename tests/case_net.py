@@ -759,7 +759,7 @@ def net_dhcp_hold_ends_at_the_limit_without_netconf():
     from case_storage import Image, MIB, hv_part
     conf = b"eth0 static 10.0.2.77/24 gateway 10.0.2.2\n"
     with Image("net-limit", 64 * MIB, [hv_part({"/.system/etc/network.conf": conf})]) as img:
-        with Qemu(cmdline="text bootlog=off netconf.wait=4 init=/bin/cat", disk=img.path, net="e1000", name="t-net-limit") as vm:
+        with Qemu(cmdline="text bootlog=off netconf.wait=4 init=/ScarletDevilMansion/bin/cat", disk=img.path, net="e1000", name="t-net-limit") as vm:
             wait_seen(vm, LEASE, 120)
             log = vm.text()
             assert "(at most 4 s after init starts" in log, log[-1500:]

@@ -10,7 +10,7 @@ There are two ways in, and both are built. **Pushing over ssh** needs the develo
 |---|---|---|
 | Who starts it | the development PC: `python tools/push-update.py --host ADDRESS` | the OS: `update pull URL`, or by itself with `update.pull=URL` on its command line ([below](#pulling-from-a-server)) |
 | Transport | the OS's own SSH server ([SSH.md](SSH.md)): encrypted, and only a listed key gets in | HTTP or HTTPS from any web server: `tools/serve-update.py serve`, or the folder `serve-update.py export DIR` writes |
-| What makes it trustworthy | the login key; every file is also checked against the hash that was sent with it | an ECDSA P-256 signature over the manifest, checked with the public key in the image (`/etc/update/pubkey`), and the anti-rollback number `issued` |
+| What makes it trustworthy | the login key; every file is also checked against the hash that was sent with it | an ECDSA P-256 signature over the manifest, checked with the public key in the image (`/Hakurei/etc/update/pubkey`), and the anti-rollback number `issued` |
 | State | **done**, QEMU-tested with the real OpenSSH client | **done** in QEMU (`update_pull_`); not tried on the Dell yet |
 | Loader fallback to the previous kernel | **done** (`boot/update.c`) | the same |
 | Writing the ESP safely | **done** (the ESP write grant, `espgrant.h`) | the same |
@@ -166,6 +166,9 @@ The installed machine's ESP (`nvme0n1p4`) is 64 MiB. `update recv` stages the ne
 current one beside the current one. `espgrant.c` checks that before it writes anything: "not enough room on the ESP: N KiB needed, M KiB free (nothing was changed)", exit status 1 of `push-update.py`. Measured on the Dell on 2026-11-03: 44345 KiB needed
 against 44187 KiB free when a 24 MB set was pushed over a 20 MB one (it was refused, nothing changed). So a set (`kernel.elf` + `initrd.img` + `cmdline.txt`) larger than about 21 MiB can never be pushed, and the limit drops if anything else lives on the ESP.
 `tools/build.py` prints the size at the end of the build ("a push to the installed 64 MiB ESP needs three sets to fit") and says when it is close or too big.
+The check counts the previous `.old` set as free, and when the copies need that room the whole previous set is removed before the copy is written (`drop_previous`;
+until 2026-12-01 only the `.old` of the file being copied went, so an update the check had let through could still stop with "No space left on device" in the middle
+of `initrd.old.new`: the update tests' pulls of plain-tar sets of 21 MiB did, `espgrant_kept_copies_take_the_whole_previous_generation` pins it).
 
 What brought the image to the limit that day: the library archives of the system root carried their debug sections (11.8 MB of the initrd for 3.4 MB of code; `tools/mccroot.py` now strips them on their way into the image, the guest only links with them), and the
 web and JavaScript engines ship in the initrd although no program uses them yet. **Since 2026-11-03 the initrd is compressed** ([below](#the-compressed-initrd)): the set
@@ -244,7 +247,7 @@ case where the C code and zlib disagreed about a stream or about the bytes it de
 
 | Test | What it shows |
 |---|---|
-| `update_push_and_confirm` | the whole way with the real tool, the pushed initrd a gzip member: push, restart on trial, ssh again, confirm; the new kernel runs (size in the loader's line, `/etc/update-marker`), the ESP holds the new pair, `kernel.old` / `initrd.old` the old one, no `update.try`, clean file system |
+| `update_push_and_confirm` | the whole way with the real tool, the pushed initrd a gzip member: push, restart on trial, ssh again, confirm; the new kernel runs (size in the loader's line, `/Hakurei/etc/update-marker`), the ESP holds the new pair, `kernel.old` / `initrd.old` the old one, no `update.try`, clean file system |
 | `update_unconfirmed_falls_back` | a pushed command line too (`update.watchdog=20`): the watchdog restarts twice, the third start is the previous kernel, initrd **and command line**; `update status` says so; `update rollback` makes it permanent and the next start is plain |
 | `update_hung_kernel_falls_back` | a kernel that hangs in its first instruction: the reset button (QMP `system_reset`) twice and the previous system returns |
 | `update_refusals_and_rules` | nine kinds of bad push (and five of bad gzip initrd: cut short, wrong CRC, a bit flipped, bytes after it, no tar inside) change nothing; an identical push does nothing; an update on trial blocks the next, `--no-trial` cannot end it, `confirm` without a restart is refused, `--replace-trial` puts a newer build over it and keeps the original previous set; the pair kept as `.old` is always the pair installed before |
@@ -274,7 +277,7 @@ set, `update.try`), then restarts on trial. The loader's count, the watchdog and
 ```
 python tools/serve-update.py keygen                                     # once, on the development PC: ~/.touhou-os/update-signing-key.pem (private; back it up)
 python tools/serve-update.py pubkey --format hex --out assets/local/update/pubkey.hex   # the public half, for the image
-python tools/build.py                                                   # the image now carries /etc/update/pubkey (build.py copies the file in)
+python tools/build.py                                                   # the image now carries /Hakurei/etc/update/pubkey (build.py copies the file in)
 python tools/push-update.py --host ADDRESS --cmdline "...the machine's line... update.pull=http://SERVER/touhou"   # once, the old way: an image with the key and the word
 ```
 
@@ -289,14 +292,14 @@ python tools/serve-update.py export OUTDIR --cmdline "...the same line, with upd
 `export` writes exactly what `serve` answers with (the same signing, `--src`, `--cmdline`, `--no-cmdline`, `--version`, `--issued`), each file under a temporary name and renamed,
 the manifest last. Any static web server works (a PC on the LAN, a public file host that serves the bytes unchanged: no compression, no HTML wrapper); `serve` itself still works
 for a quick test. **The image's key** comes from `$TOUHOU_UPDATE_PUBKEY_FILE`, else `assets/local/update/pubkey.hex` (130 hex digits, `04 || X || Y`); an image built without
-either has no `/etc/update/pubkey` and pulls nothing ("no signing key in this image"): there is never a built-in key. `cmdline.txt` in the manifest replaces the installed command
+either has no `/Hakurei/etc/update/pubkey` and pulls nothing ("no signing key in this image"): there is never a built-in key. `cmdline.txt` in the manifest replaces the installed command
 line, so it must carry `update.pull=` itself, or the next start stops pulling; `--no-cmdline` leaves the installed one alone.
 
 ### `update pull URL [--now] [--no-reboot] [--power-off-after] [--loader]`
 
 As root. In this order, and **nothing is written to the ESP before every byte is verified**:
 
-1. Refused on a start that fell back (`update.fellback`). The image's key is read from `/etc/update/pubkey`.
+1. Refused on a start that fell back (`update.fellback`). The image's key is read from `/Hakurei/etc/update/pubkey`.
 2. `GET URL/manifest` (http or https; at most 4096 bytes, a larger answer is cut off and refused; 60 s for the whole fetch, 20 s of silence at most). Parsed strictly by the
    grammar below (any byte sequence `serve-update.py` would not write is refused); the `key` line must be this image's key id ("signed by key X, not by this image's key Y"),
    then ECDSA P-256 over SHA-256 of the body with libtls's `tlsc_ecdsa_verify`.
@@ -405,7 +408,7 @@ up its network, complete an HTTP exchange and verify a P-256 signature correctly
   staged file and change nothing else on a wrong size or hash, and hand the staged entries to `esp_update()`: the order of `update.iss`, `update.try`, the kept set and the renames stays as it is.
 - The self-confirmation proves the network stack, HTTP, SHA-256 and ECDSA of the new build and nothing else (a broken desktop confirms itself; the `.old` set stays for `update rollback`).
 - The files are held in memory while they are fetched (not in `/tmp`, which is RAM as well): a 24 MB set needs that much free memory.
-- HTTPS uses the image's trust store (`/etc/ssl/cacert.pem`); plain HTTP is as safe for integrity, since the signature covers everything.
+- HTTPS uses the image's trust store (`/Hakurei/etc/ssl/cacert.pem`); plain HTTP is as safe for integrity, since the signature covers everything.
 
 Pulls go through libhttp, which since 2026-11-24 speaks IPv6 too: a server name with AAAA and A records is tried over both families with a fallback (docs/NETWORK.md, "Names and families in the programs"), and `http://[addr]:port/` URLs parse.
 
@@ -419,7 +422,7 @@ writes `PATH.new` during the download, and asks for the confirmation by `espgran
 The signing key of the owner's machine was made on the development PC on 2026-11-29 (`serve-update.py keygen`, with the owner's go): key id `33e0cd73ec421632`.
 Its private half is `~/.touhou-os/update-signing-key.pem` on that PC (not encrypted, so that a build can be signed without a passphrase; back it up: without it
 the machine accepts no pulled update until a push brings it another public key); its public half is `assets/local/update/pubkey.hex` (git-ignored, like all of
-`assets/local`), which `tools/build.py` puts into every image as `/etc/update/pubkey`. The Dell carries it since the push of `16a8b9f`. Neither half is in the
+`assets/local`), which `tools/build.py` puts into every image as `/Hakurei/etc/update/pubkey`. The Dell carries it since the push of `16a8b9f`. Neither half is in the
 repository or in the public export.
 
 ### Tried on the Dell (2026-11-29)

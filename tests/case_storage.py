@@ -731,7 +731,7 @@ def storage_4096_byte_sectors():
 
 @test
 def storage_posix_semantics():
-    """/bin/fstest (380 checks of errno values, open-unlinked files, renames, names, holes, 700-entry directories) on three FAT geometries."""
+    """/ScarletDevilMansion/bin/fstest (380 checks of errno values, open-unlinked files, renames, names, holes, 700-entry directories) on three FAT geometries."""
     for tag, size, part, root in (("c512", 80 * MIB, hv_part(), False), ("c4k", 320 * MIB, hv_part(cluster=4096), True),
                                   ("fat16", 80 * MIB, hv_part(kind="fat16"), True)):
         with Image("posix-" + tag, size, [part]) as img:

@@ -114,7 +114,7 @@ its node and the directory entry, at FAT's resolution of two seconds for the mod
 Start menu: "Gensokyo Gallery" (Programs). `gallery [FILE | FOLDER]`: opens the picture (and walks the pictures of its folder, sorted by name with numbers
 compared as numbers) or the first picture of the folder; with nothing it opens the newest picture in `~/Pictures` if there is one (screenshots are named by
 date, so that is the latest one), and Ctrl+O opens any other. The Explorer opens every picture it recognises by extension with
-`execv("/bin/gallery", {"gallery", path, NULL})` (and a selection of several pictures starts one Gallery, which walks the folder); there is no
+`execv("/ScarletDevilMansion/bin/gallery", {"gallery", path, NULL})` (and a selection of several pictures starts one Gallery, which walks the folder); there is no
 general file-type association table in the system yet.
 
 * Navigation: Left/Right, PageUp/PageDown, Backspace/Space, Home/End (wraps around). Zoom: `+`/`-`, the wheel around the pointer, `0`/`F` fit
@@ -130,7 +130,7 @@ general file-type association table in the system yet.
 
 `~/.config/hakurei/wallpaper` (see `kappa_media.h`): first line the full path of the picture, optional second line the mode: `cover` (default: fill, crop the edges),
 `fit` (whole picture, night-blue bars), `center`, `tile`, `stretch`. `hakurei-shell` looks at the file and the picture's modification time and size about
-every second and redraws when either changes; `hakurei-lock` uses the same setting, and the login screen (nobody is signed in) uses `/etc/hakurei/wallpaper`
+every second and redraws when either changes; `hakurei-lock` uses the same setting, and the login screen (nobody is signed in) uses `/Hakurei/etc/hakurei/wallpaper`
 if it exists. When nothing is configured, or the picture cannot be read, the procedural night scene (`k_scenery_night`) is drawn, so a missing file never
 leaves a black desktop. The picture is decoded once, scaled to the screen size (area average when shrinking), and the original freed.
 Three ways to set it: the `wallpaper` command, "Set as wallpaper" in the Gallery (`W`), and the Control Panel's Appearance pane ("Wallpaper": choose a picture

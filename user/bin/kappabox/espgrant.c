@@ -270,6 +270,20 @@ typedef struct { char *data; size_t len; char old[160]; } Kept;
 
 static unsigned long long rounded(unsigned long long n, unsigned long long bs) { return (n + bs - 1) / bs * bs; }
 
+/* The previous generation, every OLD of this update's files, makes room for the copies of the current ones. All of it goes at once, because the room check of
+ * esp_update counts all of it as free: removing only the copy of the file at hand (until 2026-12-01) left the others standing in space the check had promised,
+ * and a pull of plain-tar sets that fitted by the check failed with ENOSPC in the middle of initrd.old.new, the previous kernel.old still on the disk. Nothing is
+ * lost that would otherwise stay: each OLD is replaced by this update, and the previous set is incomplete as soon as one of its files is gone. */
+static void drop_previous(EspSession *s, const EspFile *files, int n) {
+    for (int q = 0; q < n; q++) {
+        char old[160];
+        esp_old_name(files[q].name, old, sizeof old);
+        char *p = staged(s, old, "");
+        unlink(p);
+        free(p);
+    }
+}
+
 int esp_update(EspSession *s, const EspFile *files, int n, int keep_old, void (*say)(const char *step, const char *name),
                char *err, size_t en) {
     #define SAY(step, name) do { if (say) say(step, name); } while (0)
@@ -348,13 +362,13 @@ int esp_update(EspSession *s, const EspFile *files, int n, int keep_old, void (*
             if (exists) { seterr(err, en, "cannot read %s to keep it as %s (nothing was changed)", f->name, kp->old); unstage(s, files, n); FAIL_CLEAN(); return -1; }
             continue;                                       /* nothing there yet: nothing to keep */
         }
-        char *oldnew = staged(s, kp->old, ".new"), *oldp = staged(s, kp->old, "");
+        char *oldnew = staged(s, kp->old, ".new");
         struct statfs fs;
-        if (statfs(s->dir, &fs) == 0 && fs.f_bsize && (unsigned long long)fs.f_bavail * fs.f_bsize < rounded(kp->len, fs.f_bsize)) unlink(oldp);   /* the previous generation makes room */
+        if (statfs(s->dir, &fs) == 0 && fs.f_bsize && (unsigned long long)fs.f_bavail * fs.f_bsize < rounded(kp->len, fs.f_bsize))
+            drop_previous(s, files, n);                     /* the previous generation makes room */
         unlink(oldnew);
         int wr = write_file(oldnew, kp->data, kp->len, err, en);
         free(oldnew);
-        free(oldp);
         if (wr) { unstage(s, files, n); FAIL_CLEAN(); return -1; }
         nkept++;
     }

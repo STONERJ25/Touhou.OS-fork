@@ -16,7 +16,7 @@ The kernel command-line word **`cow=off`** keeps the eager copy (`cow=on` asks f
 | fork + wait, 16 MiB touched | 9.95 ms | 1.1 ms |
 | fork + wait, 64 MiB touched | 21.4 ms | 4.2 ms |
 | free memory a living child costs, 1 / 16 / 64 MiB parent | 1260 / 16656 / 65908 kB | 72 / 104 / 204 kB |
-| 200 x fork + exec `/bin/true` (a small parent) | 565 ms | 442 ms |
+| 200 x fork + exec `/ScarletDevilMansion/bin/true` (a small parent) | 565 ms | 442 ms |
 | fork of a process holding 60% of the free memory | fails (`ENOMEM`) or the OOM killer | works |
 
 (The guest's clock ticks in milliseconds, so the small numbers are coarse. 100 x `sh -c true` on the Linux root was not

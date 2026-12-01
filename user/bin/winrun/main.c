@@ -54,7 +54,16 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: winrun [-v] PROGRAM.EXE [ARGUMENTS...]\n");
         return 2;
     }
+    /* Phase 2 of docs/UNIFIED_ROOT.md: this process looks names up the way Windows does (a name that differs only in case is found; the kernel never guesses
+     * between two), and sees drive C: (paths.c). A program named by a Windows path (C:\Users\reimu\x.exe) is found through the same mapping. */
+    long nc;
+    __asm__ volatile("syscall" : "=a"(nc) : "a"((long)SYS_namecase), "D"((long)NAMECASE_FOLD) : "rcx", "r11", "memory");
+    if (nc < 0 && winrun_verbose) fprintf(stderr, "winrun: this kernel has no SYS_namecase: names are looked up exactly\n");
+    winrun_paths_init();
     const char *path = argv[i];
+    static char native_path[1024];
+    int dev = 0;
+    if ((strchr(path, '\\') || (path[0] && path[1] == ':')) && !win_to_native(path, native_path, sizeof native_path, &dev) && !dev) path = native_path;
     int fd = open(path, O_RDONLY);
     struct stat st;
     if (fd < 0 || fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
@@ -91,10 +100,10 @@ int main(int argc, char **argv) {
         quote_arg(&cmd, &cl, &cc, argv[k]);
     }
     /* The program's own stack: 1 MiB (the default SizeOfStackReserve of the linkers), so that the TEB can name its exact bounds. The pages arrive on first
-     * touch; a C runtime's __chkstk probes them in order from the top. */
+     * touch; a C runtime's __chkstk probes them in order from the top. Below it the guard that makes running out of stack STATUS_STACK_OVERFLOW (win32.c). */
     uint64_t stack_size = 1ull << 20;
-    uint8_t *stack = mmap(NULL, stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (stack == MAP_FAILED) { fprintf(stderr, "winrun: no memory for the stack\n"); return 126; }
+    uint8_t *stack = winrun_stack_alloc(stack_size);
+    if (!stack) { fprintf(stderr, "winrun: no memory for the stack\n"); return 126; }
     win32_init(base, path, cmd, (uint64_t)stack, (uint64_t)stack + stack_size);
     free(file);                                     /* the image is in its own mapping now; pe.file is not used after this */
 
@@ -107,6 +116,7 @@ int main(int argc, char **argv) {
                                 (unsigned long long)teb, have_gs ? "set" : "NOT set: this kernel has no SYS_gsbase", (unsigned long long)stack,
                                 (unsigned long long)stack + stack_size, cmd);
     winrun_seh_init();                              /* W4: faults become Windows exceptions (seh.c) */
+    if (have_gs) winrun_seh_thread_init();          /* windows-console: the alternate signal stack, for STATUS_STACK_OVERFLOW */
     fflush(NULL);
     uint32_t rc = winrun_call_on_stack((void *)winrun_process_start, stack + stack_size);     /* the TLS and DLL attach work, then the entry */
     fflush(NULL);

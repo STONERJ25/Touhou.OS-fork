@@ -1,21 +1,33 @@
 # Keine's records: /etc that survives a restart
 
-`/etc` (really `/Hakurei/etc`) lives in the in-memory root filesystem and is rebuilt from the initrd at every boot. Since the
+`/etc` and `/Hakurei/etc` live in the in-memory root filesystem and are rebuilt from the initrd at every boot. (Until 2026-11-30 `/etc` was
+a link to `/Hakurei/etc`; since phase 1A of [UNIFIED_ROOT.md](UNIFIED_ROOT.md) `/etc` is a real directory with the files every program
+shares, and TouhouOS's own settings are in `/Hakurei/etc`: the "live file" column below.) Since the
 `cloud/persistent-etc` work the files that people change are also kept on the `HUMANVILLAGE` volume, in
 `/HumanVillage/.system/etc`, and `init` puts them back over the initrd defaults before anyone logs in. Keine keeps the Human
 Village's history, so the kept copies are "Keine's records" and her name is on the log lines.
 
-| File | Mode in `/etc` | Who changes it |
-|------|----------------|----------------|
-| `passwd` | 0644 | `adduser`, `deluser` |
-| `shadow` | **0600, root** | `passwd` (and the Control Panel's *Change password...*, which runs `passwd`), `adduser`, `deluser` |
-| `group` | 0644 | `adduser`, `deluser` |
-| `hostname` | 0644 | `hostname NAME` (root) |
-| `timezone` | 0644 | `timezone ZONE` (root) |
-| `network.conf` | 0644 | by hand today; the network tool of task 12 later (format below) |
-| `update.conf` | 0644 | by hand today; the update client of task 5 later (format below) |
+| File | Live file | Mode | Who changes it |
+|------|-----------|------|----------------|
+| `passwd` | `/etc/passwd` | 0644 | `adduser`, `deluser` |
+| `shadow` | `/etc/shadow` | **0600, root** | `passwd` (and the Control Panel's *Change password...*, which runs `passwd`), `adduser`, `deluser` |
+| `group` | `/etc/group` | 0644 | `adduser`, `deluser` |
+| `hostname` | `/etc/hostname` | 0644 | `hostname NAME` (root) |
+| `timezone` | `/Hakurei/etc/timezone` | 0644 | `timezone ZONE` (root) |
+| `network.conf` | `/Hakurei/etc/network.conf` | 0644 | by hand (format below) |
+| `update.conf` | `/Hakurei/etc/update.conf` | 0644 | by hand (format below) |
 
-`su` writes nothing. `sudoers`, `profile`, `hosts` and the rest are not kept: they come from the initrd as before. Any kept file
+The volume keeps the seven side by side under their names, as before the move (`etc_live_path()` maps a name to its live file), so the
+records of a machine that was set up before 2026-11-30 come back at their new homes. A `passwd` kept then names its shells in `/bin`.
+**The two spellings of a shell** (the lead's rule of 2026-12-01, after the review's F3 and F4, [reviews/2026-12-01-unify.md](reviews/2026-12-01-unify.md)):
+the volume keeps TouhouOS's own shells as `/bin/NAME`, the spelling a build from before the move reads, so an update that is rolled back
+still lets everyone log in; `etc_commit` and `etc_save` write `/ScarletDevilMansion/bin/NAME` (and `sbin`) as `/bin/NAME` whenever `/bin/NAME`
+does not exist. At boot `etc_migrate()` reads `/bin/NAME` and `/sbin/NAME` in the live `/etc/passwd` as `/ScarletDevilMansion/bin/NAME` when
+`/bin/NAME` does not exist and TouhouOS's program does (one log line). Every other shell stays as written: `/bin/bash` chosen with
+`adduser -s` (the distribution's bash once one is installed), `/bin/sh` (the fallback, or the distribution's dash).
+[ACCOUNTS.md](ACCOUNTS.md), "Kept across restarts".
+
+`su` writes nothing. `sudoers`, `profile` (both in `/Hakurei/etc`), `hosts` and the rest are not kept: they come from the initrd as before. Any kept file
 edited by hand (with `vi`) is kept with `sudo etckeep save FILE`.
 
 ## Where the files live, and how they get into /etc
@@ -25,21 +37,29 @@ edited by hand (with `vi`) is kept with `sudo etckeep save FILE`.
 /HumanVillage/.system/etc/    passwd shadow group hostname timezone network.conf update.conf
 ```
 
-The overlay is a **copy**, not a mount: `/etc` stays on tmpfs, and `init` copies each kept file over the initrd default after
-checking it. That keeps the modes of `/etc` exactly as before (shadow 0600 on a filesystem that has modes), lets every file fall
+The overlay is a **copy**, not a mount: `/etc` and `/Hakurei/etc` stay on tmpfs, and `init` copies each kept file over the initrd default after
+checking it. That keeps the modes of the live files exactly as before (shadow 0600 on a filesystem that has modes), lets every file fall
 back on its own, and means "no volume" changes nothing at all.
+
+**`passwd`, `group` and `shadow` are merged, not copied** (since 2026-12-01, phase 4 of UNIFIED_ROOT.md): the kept copy brings root and the people,
+and the live file keeps every other account (`etc_merge_accounts`; a name the kept copy has is never taken from the live file, and a merge that is
+not well-formed leaves the live file alone with a line). From the initrd the live file has no other account, so nothing changes there; with the
+Linux distribution's own volume (OUTSIDEWORLD), `/etc` is that volume's `etc/` (a bind mount the kernel makes before the initrd is unpacked; the
+volume's own `passwd`, `group` and `shadow` are set aside as `etc/.outside-NAME` and merged back by init before this restore), whose accounts (the
+distribution's and those its packages' `useradd` added) outlive a restart there, while root and the people come from here. `etckeep` then says those
+accounts are kept on the OUTSIDEWORLD volume rather than in RAM only.
 
 **Boot order** (`kernel/main.c`, `user/sbin/init.c`):
 
 1. The kernel mounts the root tmpfs and, once the internal disks are known, the `HUMANVILLAGE` volume on `/HumanVillage`
    (`storage_mount_boot_volumes()`). A USB stick is mounted by the hot-plug thread a moment later.
-2. The initrd is unpacked: `/etc` holds the defaults.
+2. The initrd is unpacked: `/etc` and `/Hakurei/etc` hold the defaults.
 3. `usb_wait_settled(8000)`: a stick's volume is normally mounted by now (bounded at 8 s).
-4. `init` starts. Before the clock, the door or any session: `etc_snapshot()` notes size and time of every `/etc` file, then
+4. `init` starts. Before the clock, the door or any session: `etc_snapshot()` notes size and time of every live file, then
    `etc_restore()` copies each kept file that passes its check; `etc_reload_homes()` tells the volume who owns which home.
-   Only then `setup_clock()` reads the (possibly restored) `/etc/timezone`.
+   Only then `setup_clock()` reads the (possibly restored) `/Hakurei/etc/timezone`.
 5. **A stick that comes later** (slower than the 8 s wait): before each new session, `init` looks again. It restores only files
-   whose `/etc` copy is still what the initrd put there (the snapshot), so a change made in the meantime is not undone.
+   whose live copy is still what the initrd put there (the snapshot), so a change made in the meantime is not undone.
    Sessions that already run keep what they read; new processes see the restored files.
 
 The log says what happened, one line per decision:
@@ -49,6 +69,8 @@ The log says what happened, one line per decision:
 [Keine] no records kept in /HumanVillage/.system/etc: /etc keeps the initrd defaults
 [Keine] /HumanVillage/.system/etc/passwd is damaged (line 2: 3 fields, a passwd line has 7): Keine falls back to the initrd default
 [Keine] /HumanVillage/.system/etc/group is damaged (...): the complete group.new written just before is used
+[Keine] /HumanVillage/.system/etc/passwd names 4 of TouhouOS's shells as /bin/NAME, the spelling an older build reads: /etc/passwd has them in /ScarletDevilMansion
+[Keine] /HumanVillage/.system/etc/passwd: its shells cannot be read as TouhouOS's own (File too large): /etc/passwd names them as kept
 ```
 
 The lines go into the kernel log (so `dmesg` and the ledger `TOUHOU.LOG` on the volume have them); `init` borrows Keine's name
@@ -60,12 +82,16 @@ Every tool goes through `etc_commit(name, text, len)` in libgap (`user/libc/src/
 
 1. **Check** the new text with the same rules the boot uses (below). A text that would not survive the next boot is refused, and
    nothing changes.
-2. **`/etc`**: write `/etc/NAME.new`, born with its final mode (0600 for shadow, so it is never readable for a moment), close,
-   rename over `/etc/NAME`.
+2. **The live file** (`/etc/NAME` or `/Hakurei/etc/NAME`): write `NAME.new` beside it, born with its final mode (0600 for shadow, so it is
+   never readable for a moment), close, rename over `NAME`. `NAME.new` is always made anew: whatever is there goes first and the file is
+   created with `O_CREAT | O_EXCL | O_NOFOLLOW`, so a symbolic link at `/etc/passwd.new` (a distribution's archive once brought one, the
+   review's F1) is never written through, and a directory there refuses the write.
 3. **The volume**, when one is mounted on `/HumanVillage`: make `.system/etc` if needed, write `NAME.new`, close, `sync()`,
-   rename over `NAME`, `sync()`.
+   rename over `NAME`, `sync()`. This copy holds root and the people only (uids 1000 to 59999; groups: root's, that range and `shrine`;
+   shadow: the lines of the users kept): the system accounts a Linux distribution or its packages' `useradd` add live in RAM only
+   (`etc_volume_text()`; the lead's rule of 2026-12-01, UNIFIED_ROOT.md). `passwd` keeps TouhouOS's shells as `/bin/NAME` (above).
 
-Results: 0 done; 1 "`/etc` changed, but the volume could not keep it" (read-only volume, full volume, ...): the tools then say
+Results: 0 done; 1 "the live file changed, but the volume could not keep it" (read-only volume, full volume, ...): the tools then say
 `passwd: the new password lasts only until the next restart: the HUMANVILLAGE volume is mounted read-only (...)`; -1 nothing
 changed. With no volume at all (`nohumanvillage`, a machine without one) a change is silently RAM-only, as it always was.
 
@@ -137,7 +163,7 @@ Both are line-based text, `#` starts a comment line, blank lines are ignored. Th
 `check_update()` in `etcstore.c`; the tools of tasks 12 and 5 should write through `etc_commit()` so the boot never finds a file
 they would not accept.
 
-**`/etc/network.conf`** (task 12; the shape settled on the `parked/network-https` branch, plus `mac`):
+**`/Hakurei/etc/network.conf`** (task 12; the shape settled on the `parked/network-https` branch, plus `mac`):
 
 ```
 IFACE dhcp [mac XX:XX:XX:XX:XX:XX]
@@ -158,7 +184,7 @@ IFACE static6 ADDR/PREFIX [gateway GW] [mac XX:XX:XX:XX:XX:XX]
   one `IFACE` are allowed when their `mac` differ (one stick, several machines); the same `IFACE` and `mac` twice is damage.
   A line without `mac` applies to whatever card has that name.
 
-**`/etc/update.conf`** (task 5):
+**`/Hakurei/etc/update.conf`** (task 5):
 
 ```
 url=http://192.168.1.10:8080/
@@ -193,9 +219,9 @@ know:
 
 | Command | What it does |
 |---------|--------------|
-| `etckeep` | which files are kept, and whether `/etc` and the kept copy agree (root sees everything; others are told that only root can look) |
-| `etckeep check [FILE...]` | runs the boot's checks over `/etc/FILE` and the kept copy, with the reason for anything damaged |
-| `sudo etckeep save FILE...` | keeps the current `/etc/FILE` (after a hand edit) |
+| `etckeep` | which files are kept, where each lives, and whether the live file and the kept copy agree (root sees everything; others are told that only root can look) |
+| `etckeep check [FILE...]` | runs the boot's checks over the live file and the kept copy, with the reason for anything damaged |
+| `sudo etckeep save FILE...` | keeps the current live file (after a hand edit) |
 | `sudo etckeep forget FILE...` | removes the kept copy: the initrd default returns at the next boot |
 | `timezone [ZONE]` | shows the zone in effect; root sets it (`timezone JST-9`). A zone the C library cannot read is refused |
 | `hostname [NAME]` | shows the name; root sets it. `gethostname()` and `uname()` in libgap read `/etc/hostname` (the kernel's `gensokyo` is the fallback) |
@@ -217,6 +243,9 @@ adduser(8), deluser(8), timezone(5), accounts(7).
 | `etc_shadow_permissions` | a resident cannot list `.system`, read the kept shadow, read `/etc/shadow` or the raw partition |
 | `etc_nohumanvillage` | `nohumanvillage`: kept files ignored, changes stay in RAM, the disk image is byte-identical afterwards |
 | `etc_usb_stick` | the records on a USB stick are restored before the first session |
+| `accounts_persist_before_the_move` | a passwd and shadow kept before the programs moved (shells `/bin/gapsh`, `/bin/sh`): `/bin/gapsh` is read as `/ScarletDevilMansion/bin/gapsh` in `/etc/passwd` with one Keine line, `/bin/sh` stays, the kept copy is left as it was, the kept password logs in, a password changed afterwards survives a restart |
+| `review_unify_bin_bash_shell_kept` | `adduser -s /bin/bash` survives a restart as `/bin/bash`; the volume keeps TouhouOS's shells as `/bin/gapsh` and the restart reads them back as `/ScarletDevilMansion/bin/gapsh` |
+| `review_unify_new_file_link_gives_shadow_to_a_user` | (with the archive part) a link at `/etc/group.new` is not followed by `adduser`; a directory at `/etc/shadow.new` makes it refuse before any file changed |
 
 ## State when paused
 

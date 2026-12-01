@@ -46,10 +46,10 @@ Other lines: `network time: 192.168.1.1: it asks us to stay away (kiss-o'-death)
 
 ## The clock chip, Windows and `rtc=local`
 
-**The chip is not touched by default**: the Dell dual-boots Windows, which keeps *local* time in the chip and corrects it itself. The system clock is UTC always; the zone (`tz=`, `/etc/timezone`) only decides how it is shown.
+**The chip is not touched by default**: the Dell dual-boots Windows, which keeps *local* time in the chip and corrects it itself. The system clock is UTC always; the zone (`tz=`, `/Hakurei/etc/timezone`) only decides how it is shown.
 
 `ntp.rtc=1` writes the chip after every sync, as `hwclock -w` would: UTC, or - with `rtc=local` on the command line - the local time of the zone at that instant (the kernel evaluates the POSIX zone rule itself for this,
-`tz=` first, then the first line of `/etc/timezone`; `ntp_proto.c` agrees with the C library and with the tz database for every transition between 2025 and 2036, tested on the host). The log says `clock chip written too: local time, -5 h 00 min from UTC`.
+`tz=` first, then the first line of `/Hakurei/etc/timezone`; `ntp_proto.c` agrees with the C library and with the tz database for every transition between 2025 and 2036, tested on the host). The log says `clock chip written too: local time, -5 h 00 min from UTC`.
 
 **`rtc=local` and `init`.** `init` corrects a local-time chip once, early (`setup_clock`: the system clock was read as UTC and is shifted by the zone's offset). The lease usually arrives *before* `init` starts, so the first answer can set the clock
 right and `init` then "corrects" a clock that is already right. The client therefore watches the clock (the wall clock minus the uptime changes only when somebody sets it): **if anyone sets the clock during the first five minutes of uptime it asks again a second later**:
@@ -149,4 +149,4 @@ correction from spoiling the first answer, and the quick resync after a cable is
 
 The clock chip said 10 May 2025; 8 seconds after the network came up `/proc/ntp` showed `ntp: synced`, `server: time.cloudflare.com (162.159.200.123)`, `source: builtin`, stratum 3, delay 9 ms, a step of +46771597 s, `syncs: 1`, `failures: 0`, next sync in 14391 s, and `date` read the right day. The router's DHCP offered no NTP server (`dhcp_servers: 0`).
 The hardware clock was left alone (`rtc: untouched (ntp.rtc=0)`), so after the next restart the chip still starts stale and the sync repeats; `hwclock -w` once, or `ntp.rtc=1` on the command line, would write the chip. That is the owner's choice.
-Certificates now check out without a manual `sntp -s`: `https_get` has the right date from the first minute (it still needs `/etc/ssl/cacert.pem` copied in after each start).
+Certificates now check out without a manual `sntp -s`: `https_get` has the right date from the first minute (it still needs `/Hakurei/etc/ssl/cacert.pem` copied in after each start).

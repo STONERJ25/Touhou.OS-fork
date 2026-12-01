@@ -82,7 +82,7 @@ void audio_gen_noise(AudioOsc *o, int16_t *out, size_t frames, double amp);
 
 typedef enum { AUDIO_EV_LOGIN, AUDIO_EV_DIALOG, AUDIO_EV_ERROR, AUDIO_EV_SHUTDOWN, AUDIO_EV_COUNT } AudioEvent;
 
-bool audio_events_enabled(void);            /* $HAKUREI_SOUNDS, /etc/hakurei/sounds, "nosounds" on the kernel command line */
+bool audio_events_enabled(void);            /* $HAKUREI_SOUNDS, /Hakurei/etc/hakurei/sounds, "nosounds" on the kernel command line */
 const char *audio_event_name(AudioEvent e);
 int  audio_event_by_name(const char *name); /* -1 if unknown */
 /* Plays a short original sound and returns at once (what is queued keeps playing after close). `force` ignores the switch. */

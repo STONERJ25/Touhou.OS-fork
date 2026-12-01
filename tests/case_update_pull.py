@@ -3,10 +3,11 @@ number, the push's own ESP sequence and trial, and the self-confirmation of a pu
 
 The guest is the installed NVMe image of case_update.py. The server is tools/serve-update.py's own, run in this process on 127.0.0.1 (the guest reaches it at
 10.0.2.2 through QEMU's user network) with a throwaway signing key made here; the real key (~/.touhou-os) is never read. The installed image has no key: the
-tests put the throwaway public key into the running system's /etc/update/pubkey (root may, as root may write the ESP anyway) and into the new initrd.
+tests put the throwaway public key into the running system's /Hakurei/etc/update/pubkey (root may, as root may write the ESP anyway) and into the new initrd.
 
   python tools/qemu-slot.py -- python tests/run_all.py update_pull_
 """
+import gzip
 import importlib.util
 import io
 import re
@@ -32,7 +33,10 @@ PUB_HEX = su.public_point(KEY).hex()
 
 
 def pull_system(tag, hang=False):
-    """case_update's pretend next version, with this run's public key in its initrd (the new system must verify the manifest again to confirm itself)."""
+    """case_update's pretend next version, with this run's public key in its initrd (the new system must verify the manifest again to confirm itself). The initrd
+    is compressed afterwards, as the build's own is and as remote-update.py publishes it: a pull keeps the current set beside the new one and a copy of it, and
+    three sets of the plain tar (21 MiB each on 2026-12-01, at the limit docs/UPDATE.md gives for the 64 MiB ESP) left no room to grow (the pulls failed with
+    ENOSPC once browser-js added 1 MB to the initrd); compressed a set is about 14 MiB, as a real one is."""
     src = new_system(tag, hang=hang)
     rd = src / "initrd.img"
     with tarfile.open(rd, "a", format=tarfile.USTAR_FORMAT) as t:
@@ -40,6 +44,7 @@ def pull_system(tag, hang=False):
         info = tarfile.TarInfo("Hakurei/etc/update/pubkey")
         info.size, info.mode = len(data), 0o644
         t.addfile(info, io.BytesIO(data))
+    rd.write_bytes(gzip.compress(rd.read_bytes(), 6, mtime=0))
     return src
 
 
@@ -74,7 +79,7 @@ def plain_cmdline(g):
 
 
 def put_key(g):
-    out, rc = g.run(f"mkdir -p /etc/update && echo {PUB_HEX} > /etc/update/pubkey && echo key-ok")
+    out, rc = g.run(f"mkdir -p /Hakurei/etc/update && echo {PUB_HEX} > /Hakurei/etc/update/pubkey && echo key-ok")
     assert "key-ok" in out, out
 
 
@@ -87,7 +92,7 @@ def update_pull_whole_way():
     with UpdateGuest("update-pull") as g:
         old_len = kernel_bytes_in_log(g)[-1]
         # (a build in the owner's checkout carries the owner's public key since 2026-11-29: assets/local/update/pubkey.hex; the test makes its own image keyless)
-        out, rc = g.run("rm -f /etc/update/pubkey; update pull http://10.0.2.2:1/ --no-reboot")
+        out, rc = g.run("rm -f /Hakurei/etc/update/pubkey; update pull http://10.0.2.2:1/ --no-reboot")
         assert rc != 0 and "no signing key in this image" in out, out
         put_key(g)
         issued = int(time.time())
@@ -107,7 +112,7 @@ def update_pull_whole_way():
             g.vm.expect(r"confirmed: the new files are the installed system", timeout=60)
             # (the prompt and the lease came before the confirmation, which needs the network: nothing more to wait for)
             assert kernel_bytes_in_log(g)[-1] == len(files["kernel.elf"]) != old_len
-            out = g.run("cat /etc/update-marker; update status")[0]
+            out = g.run("cat /Hakurei/etc/update-marker; update status")[0]
             assert "pushed pull1" in out and "version pull-v1" in out and "update.try: absent" in out and "previous kernel and initrd kept: yes" in out, out
             out, rc = g.run(f"update pull http://10.0.2.2:{port}/ --no-reboot")
             assert rc == 0 and "nothing new" in out and "result: unchanged" in out, out

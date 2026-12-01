@@ -4,7 +4,7 @@
 *adduser* [*-c* _FULLNAME_] [*-s* _SHELL_] [*-L*] [*--no-seat*] _NAME_
 
 # DESCRIPTION
-`adduser` creates an account. It adds a line for _NAME_ to `/Hakurei/etc/passwd`, `/Hakurei/etc/shadow` and `/Hakurei/etc/group` and makes the home directory `/HumanVillage/`_NAME_. The user and a group of the same name get the next free number from 1000 upward. Only root may do it (try `sudo adduser`).
+`adduser` creates an account. It adds a line for _NAME_ to `/etc/passwd`, `/etc/shadow` and `/etc/group` and makes the home directory `/HumanVillage/`_NAME_. The user and a group of the same name get the next free number from 1000 upward. Only root may do it (try `sudo adduser`).
 
 Unless `-L` is given, `adduser` asks for a password twice; an empty answer means an account without a password. If the two answers differ nothing is created.
 
@@ -16,7 +16,7 @@ The new account joins the group `shrine`, which is what gives a user a seat at t
 @ *-c* _FULLNAME_
     The full name, kept in the comment field of the user database. The default is _NAME_ with a capital first letter.
 @ *-s* _SHELL_
-    The login shell. The default is `/bin/gapsh`.
+    The login shell. The default is `/ScarletDevilMansion/bin/gapsh`.
 @ *-L*
     Create the account locked: no password is asked for and nobody can log in to it until a password is set.
 @ *--no-seat*
@@ -30,7 +30,7 @@ The new account joins the group `shrine`, which is what gives a user a seat at t
     sudo adduser -L --no-seat nobody2
 
 # FILES
-@ /Hakurei/etc/passwd, /Hakurei/etc/shadow, /Hakurei/etc/group
+@ /etc/passwd, /etc/shadow, /etc/group
     The databases that are edited. Each is replaced in one step and, with a HUMANVILLAGE volume, kept on it as well (etckeep(8)), so the change survives a restart.
 @ /HumanVillage
     Where home directories are made.

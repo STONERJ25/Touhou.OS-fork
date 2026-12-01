@@ -7,13 +7,13 @@
 # DESCRIPTION
 `gapsh` is the command interpreter. Every command passes through a gap in the Boundary, which is why it is called that. It reads commands from the terminal, from a script file or from the `-c` option, and runs them. The language is a practical subset of the Bourne shell family; see gapsh-language(7). The builtin commands are listed in gapsh-builtins(7).
 
-Programs are looked up in the directories of `PATH`, which the login profile sets to `/bin:/sbin:/usr/bin`. A command that cannot be found is reported with the name of the closest program in `/bin`, if there is one: `Did Yukari's gap lead you astray? Perhaps you meant 'ls'.`
+Programs are looked up in the directories of `PATH`, which the login profile sets to `/ScarletDevilMansion/bin:/ScarletDevilMansion/sbin:/usr/bin:/usr/sbin`: TouhouOS's programs first, a Linux distribution's (when one is installed) after them. A command that cannot be found is reported with the name of the closest program in `/ScarletDevilMansion/bin`, if there is one: `Did Yukari's gap lead you astray? Perhaps you meant 'ls'.`
 
 # OPTIONS
 @ *-c* _COMMAND_
     Run _COMMAND_ and exit. Extra operands set `$0` and the positional parameters.
 @ *-l*
-    Act as a login shell: read `/Hakurei/etc/profile` and show `/Hakurei/etc/motd` on starting.
+    Act as a login shell: read `/Hakurei/etc/profile` and show `/etc/motd` on starting.
 @ *-i*
     Behave as an interactive shell even without a terminal on the error output.
 @ *-s*, *-e*, *-x*
@@ -22,7 +22,7 @@ Programs are looked up in the directories of `PATH`, which the login profile set
 Without `-c` and without a script the shell reads standard input; it is interactive if that is a terminal.
 
 # STARTUP
-A login shell reads `/Hakurei/etc/profile`. The interactive and the login shell then read `~/.gaprc` if it exists. A script is run without either. The `/etc/profile` of this system sets `PATH`, `TERM`, `EDITOR` (pnote) and `PAGER` (patchouli-pager) and defines the aliases `ll`, `la`, `l`, `..`, `grep`, `cls`, `shutdown`, `exorcise`, `spellcards` and `netherworld`; see profile(5).
+A login shell reads `/Hakurei/etc/profile`. The interactive and the login shell then read `~/.gaprc` if it exists. A script is run without either. The `/Hakurei/etc/profile` of this system sets `PATH`, `TERM`, `EDITOR` (pnote) and `PAGER` (patchouli-pager) and defines the aliases `ll`, `la`, `l`, `..`, `grep`, `cls`, `shutdown`, `exorcise`, `spellcards` and `netherworld`; see profile(5).
 
 # THE PROMPT
 The default prompt is `reimu@gensokyo ~ $`, the user in shrine red, the host in white, the directory in cyan, with the previous exit status in front when it was not zero. The sigil is `#` for root. Set `PS1` to change it; these escapes are understood in its value: `\u` user, `\h` host, `\w` directory (with `~` for home), `\W` its last component, `\$` the sigil, `\n` a newline, `\e` the escape character, `\\` a backslash. A continuation line (after an unfinished quote or `if`) is prompted with `>`.
@@ -64,7 +64,7 @@ The status of the last command; 127 if a script cannot be read; 2 for a bad opti
 # FILES
 @ /Hakurei/etc/profile
     Read by login shells.
-@ /Hakurei/etc/motd
+@ /etc/motd
     Shown by login shells. A `\e` in it is the escape character, so it can carry colours.
 @ ~/.gaprc
     Read by interactive shells.

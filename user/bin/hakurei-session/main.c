@@ -20,10 +20,10 @@ static pid_t spawn(const char *path) {
 /* hakurei-session            the desktop: window server + hakurei-shell
  * hakurei-session --greeter  the login screen: window server + hakurei-greeter (run by init as root) */
 int main(int argc, char **argv) {
-    const char *front = "/bin/hakurei-shell";
-    if (argc > 1 && !strcmp(argv[1], "--greeter")) front = "/bin/hakurei-greeter";
+    const char *front = "/ScarletDevilMansion/bin/hakurei-shell";
+    if (argc > 1 && !strcmp(argv[1], "--greeter")) front = "/ScarletDevilMansion/bin/hakurei-greeter";
     gap_setname("session");
-    pid_t server = spawn("/bin/fairyd");
+    pid_t server = spawn("/ScarletDevilMansion/bin/fairyd");
     if (server < 0) { perror("hakurei-session: fork"); return 1; }
     struct stat st;
     int waited = 0;

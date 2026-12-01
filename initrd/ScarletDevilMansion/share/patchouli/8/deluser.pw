@@ -4,7 +4,7 @@
 *deluser* [*--remove-home*] [*--force*] _NAME_
 
 # DESCRIPTION
-`deluser` removes the account _NAME_: its lines in `/Hakurei/etc/passwd` and `/Hakurei/etc/shadow`, its group of the same name, and its name in the member lists of the other groups. Only root may do it (try `sudo deluser`).
+`deluser` removes the account _NAME_: its lines in `/etc/passwd` and `/etc/shadow`, its group of the same name, and its name in the member lists of the other groups. Only root may do it (try `sudo deluser`).
 
 Accounts with a number below 1000 belong to the shrine itself and are refused unless `--force` is given. The home directory is left alone unless `--remove-home` is given; it is only removed if it lies below `/HumanVillage`.
 
@@ -22,7 +22,7 @@ Accounts with a number below 1000 belong to the shrine itself and are refused un
     sudo deluser --remove-home alice
 
 # FILES
-@ /Hakurei/etc/passwd, /Hakurei/etc/shadow, /Hakurei/etc/group
+@ /etc/passwd, /etc/shadow, /etc/group
     The databases that are edited. Each is replaced in one step and, with a HUMANVILLAGE volume, kept on it as well (etckeep(8)), so the change survives a restart.
 
 # SEE ALSO

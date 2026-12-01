@@ -4,7 +4,7 @@
  *
  * http:// is spoken by the code in this file, on its own sockets. https:// goes through libhttp and libtls, the client that
  * https_get(1) uses (and shows more of): the server's certificate chain, its dates and its name are verified against the trust
- * store ($SSL_CERT_FILE, else /etc/ssl/cacert.pem, or the file named by --cacert), and a connection whose certificate is refused is
+ * store ($SSL_CERT_FILE, else /Hakurei/etc/ssl/cacert.pem, or the file named by --cacert), and a connection whose certificate is refused is
  * never used. -k (--no-check-certificate) switches the verification off and says so on standard error, whatever -q says.
  * A redirect from http to https continues over TLS; one from https to http continues in the clear after a warning (libhttp's rule).
  * Neither path asks for compressed bodies: what the server sends is what is written.

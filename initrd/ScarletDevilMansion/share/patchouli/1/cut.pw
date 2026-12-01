@@ -22,10 +22,10 @@ A _LIST_ is made of numbers and ranges separated by commas: `3`, `2-5`, `4-` (fr
     Select byte positions. (Characters are not distinguished from bytes: a multibyte UTF-8 character occupies several positions.)
 
 # EXAMPLES
-    cut -d: -f1,6 /Hakurei/etc/passwd
+    cut -d: -f1,6 /etc/passwd
     cut -c1-8 listing.txt
     echo "a,b,c" | cut -d, -f2-
-    cut -d: -f1 --output-delimiter=' / ' /Hakurei/etc/group
+    cut -d: -f1 --output-delimiter=' / ' /etc/group
 
 # SEE ALSO
 paste(1), sort(1), tr(1)

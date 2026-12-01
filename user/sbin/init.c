@@ -12,11 +12,12 @@
  *                        update.trial=N  (set by the loader) the new kernel is on trial: restart unless `update confirm` runs (docs/UPDATE.md)
  *                        update.watchdog=SECONDS   how long that takes (default 300)
  *                        wdt=SECONDS|off the hardware watchdog (docs/RELIABILITY.md): init's feeder writes to /dev/watchdog once a second
- *                        kerneltest=NAME ktargs=k:v,...   run /usr/lib/kernel-tests/NAME (sysfuzz, memhog, ...) as root, power off with its status
+ *                        kerneltest=NAME ktargs=k:v,...   run /ScarletDevilMansion/lib/kernel-tests/NAME (sysfuzz, memhog, ...) as root, power off with its status
  *
- * Before anything else init puts the /etc files kept on the HUMANVILLAGE volume over the initrd defaults (Keine's records,
+ * Before anything else init puts the files of /etc and /Hakurei/etc kept on the HUMANVILLAGE volume over the initrd defaults (Keine's records,
  * docs/PERSISTENT_ETC.md); a stick that is only mounted later is looked at again before the next session starts.
  */
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +29,7 @@
 #include <signal.h>
 #include <time.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
 #include <pwd.h>
 #include <grp.h>
 #include <gensokyo.h>
@@ -103,7 +105,7 @@ static void base_environment(const char *user, const char *home, const char *she
     setenv("USER", user, 1);
     setenv("LOGNAME", user, 1);
     setenv("SHELL", shell, 1);
-    setenv("PATH", "/bin:/sbin:/usr/bin", 1);
+    setenv("PATH", "/ScarletDevilMansion/bin:/ScarletDevilMansion/sbin:/usr/bin:/usr/sbin", 1);
     char host[64];
     setenv("HOSTNAME", gethostname(host, sizeof host) == 0 ? host : "gensokyo", 1);
     setenv("TERM", "xterm", 1);
@@ -121,7 +123,7 @@ static pid_t spawn_session(const Account *a, bool desktop) {
     if (a->uid) setuid((uid_t)a->uid);
     base_environment(a->name, a->home, a->shell);
     if (desktop) {
-        execl("/bin/hakurei-session", "hakurei-session", (char *)NULL);
+        execl("/ScarletDevilMansion/bin/hakurei-session", "hakurei-session", (char *)NULL);
         perror("init: cannot start the desktop");
         _exit(127);
     }
@@ -137,8 +139,8 @@ static pid_t spawn_text_login(void) {
     setpgid(0, 0);
     tcsetpgrp(0, getpid());
     signal(SIGINT, SIG_DFL);
-    base_environment("root", "/root", "/bin/gapsh");
-    execl("/sbin/login", "login", (char *)NULL);
+    base_environment("root", "/root", "/ScarletDevilMansion/bin/gapsh");
+    execl("/ScarletDevilMansion/sbin/login", "login", (char *)NULL);
     perror("init: cannot start login");
     _exit(127);
 }
@@ -154,9 +156,9 @@ static pid_t spawn_greeter(int *read_end) {
         if (fds[1] != 3) { dup2(fds[1], 3); close(fds[1]); }
         setpgid(0, 0);
         signal(SIGINT, SIG_DFL);
-        base_environment("root", "/root", "/bin/gapsh");
+        base_environment("root", "/root", "/ScarletDevilMansion/bin/gapsh");
         setenv("GREETER_FD", "3", 1);
-        execl("/bin/hakurei-session", "hakurei-session", "--greeter", (char *)NULL);
+        execl("/ScarletDevilMansion/bin/hakurei-session", "hakurei-session", "--greeter", (char *)NULL);
         perror("init: cannot start the login screen");
         _exit(127);
     }
@@ -176,7 +178,8 @@ static bool read_greeted(int fd, char *name, size_t n) {
 }
 
 /* Keine's records (docs/PERSISTENT_ETC.md): passwd, shadow, group, hostname, timezone, network.conf and update.conf kept in
- * /HumanVillage/.system/etc replace the initrd defaults in /etc. Lines go to the kernel log (and so into TOUHOU.LOG on the volume)
+ * /HumanVillage/.system/etc replace the initrd defaults in /etc and /Hakurei/etc (a passwd kept before the move of the programs gets its
+ * shells moved too: etc_migrate). Lines go to the kernel log (and so into TOUHOU.LOG on the volume)
  * under Keine's name, who keeps the Human Village's history. */
 static EtcSnapshot g_etc_snap;
 static bool g_etc_done;
@@ -185,6 +188,69 @@ static void keine_says(const char *line) {
     gap_setname("Keine");
     gap_log(line);
     gap_setname("init");
+}
+
+/* The Outside World (docs/UNIFIED_ROOT.md, phase 4). When the kernel found the Linux distribution's volume, /usr, /var, /opt, /srv and /etc are bind mounts of
+ * its directories already, made before the initrd's files arrived: those (the files TouhouOS shares with every program, rule 4) are in the volume's etc/ now. The
+ * kernel set the volume's passwd, group and shadow aside first (/etc/.outside-NAME), as the initrd's land on theirs; the two are merged here, before Keine's
+ * records are restored: root and the people from the initrd (Keine's records come after, by the same rule: etc_restore), every other account from the volume,
+ * which keeps the accounts of the distribution and of its packages from one start to the next. A file that cannot be merged keeps its copy set aside (the next
+ * start merges it again: the kernel never sets a second one aside over it), the initrd's is used until then, and the log says so. Nothing here moves /etc: the
+ * kernel's DHCP writes resolv.conf into the same directory before and after (it waits for init to exist). */
+static char *slurp_small(const char *path, size_t *len) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return NULL;
+    size_t cap = ETC_MAX_BYTES + 1, n = 0;
+    char *buf = malloc(cap + 1);
+    ssize_t r = 0;
+    while (buf && n < cap && (r = read(fd, buf + n, cap - n)) > 0) n += (size_t)r;
+    close(fd);
+    if (!buf || r < 0 || n > ETC_MAX_BYTES) { free(buf); return NULL; }
+    buf[n] = 0;
+    *len = n;
+    return buf;
+}
+
+static void outside_world_accounts(void) {
+    static const char *const accounts[] = { "passwd", "group", "shadow" };              /* passwd first: shadow is sorted by it */
+    char line[240], *pw = NULL;
+    bool pw_failed = false;
+    int merged_files = 0, failed = 0;
+    for (int i = 0; i < 3; i++) {
+        char live[64], aside[64], why[120];
+        snprintf(live, sizeof live, "/etc/%s", accounts[i]);
+        snprintf(aside, sizeof aside, "/etc/.outside-%s", accounts[i]);
+        size_t plen = 0, slen = 0, mlen = 0, wlen = 0;
+        char *system = slurp_small(aside, &slen);
+        if (!system) continue;                                            /* nothing set aside (no volume, or a volume without the file): the initrd's is the file */
+        if (i == 2 && pw_failed) {                                        /* shadow is sorted by the merged passwd: without it, it waits for the next start too */
+            free(system);
+            failed++;
+            continue;
+        }
+        if (i == 2 && !pw) pw = slurp_small("/etc/passwd", &wlen);        /* passwd had nothing set aside: the live one sorts */
+        char *people = slurp_small(live, &plen);
+        char *merged = people ? etc_merge_accounts(accounts[i], people, plen, system, slen, pw ? pw : "", &mlen) : NULL;
+        free(people);
+        free(system);
+        bool ok = merged && etc_validate(accounts[i], merged, mlen, why, sizeof why) == 0;
+        if (!merged) snprintf(why, sizeof why, "%s cannot be read", live);
+        if (ok && etc_write_atomic(live, merged, mlen, etc_file_mode(accounts[i]), 0) < 0) { snprintf(why, sizeof why, "cannot write %s: %s", live, strerror(errno)); ok = false; }
+        if (!ok) {
+            snprintf(line, sizeof line, "the Outside World: %s cannot be merged (%s): the initrd's is used until the next start, which merges %s again", accounts[i], why, aside);
+            keine_says(line);
+            free(merged);
+            failed++;
+            if (i == 0) pw_failed = true;
+            continue;
+        }
+        unlink(aside);
+        merged_files++;
+        if (i == 0) pw = merged;
+        else free(merged);
+    }
+    free(pw);
+    if (merged_files && !failed) keine_says("the Outside World: /etc is the volume's, its accounts merged with root's and the people's");
 }
 
 static void restore_etc(bool late) {
@@ -196,7 +262,7 @@ static void restore_etc(bool late) {
     if (late && n > 0) tzset();
 }
 
-/* Time zone: tz=... on the command line wins over /etc/timezone (which libc reads by itself). If the clock chip keeps local
+/* Time zone: tz=... on the command line wins over /Hakurei/etc/timezone (which libc reads by itself). If the clock chip keeps local
  * time (rtc=local: a PC that also runs Windows does that) the kernel read it as UTC, so correct the system clock. */
 static void setup_clock(void) {
     char tz[96];
@@ -217,12 +283,12 @@ static long g_sshd_started_ms;
 static int g_sshd_quick_deaths;
 
 static void start_sshd(void) {
-    if (cmdline_has("nosshd") || access("/sbin/sshd", X_OK) != 0) return;
+    if (cmdline_has("nosshd") || access("/ScarletDevilMansion/sbin/sshd", X_OK) != 0) return;
     pid_t pid = fork();
     if (pid == 0) {
         signal(SIGINT, SIG_DFL);
         setsid();
-        execl("/sbin/sshd", "sshd", (char *)NULL);
+        execl("/ScarletDevilMansion/sbin/sshd", "sshd", (char *)NULL);
         _exit(127);
     }
     if (pid > 0) { g_sshd = pid; g_sshd_started_ms = mono_ms(); }
@@ -240,13 +306,13 @@ static void sshd_ended(int status) {
     start_sshd();
 }
 
-/* /etc/network.conf (network.conf(5)): a card with a "static" line gets its address before the first session; the others ask DHCP as they always did. When the kept file has
+/* /Hakurei/etc/network.conf (network.conf(5)): a card with a "static" line gets its address before the first session; the others ask DHCP as they always did. When the kept file has
  * a static line the kernel's DHCP client waits to be told here that netconf is done, whatever came of it (missing, crashed, finished), so that a card that is static never asks. */
 static void run_netconf(void) {
-    if (access("/bin/netconf", X_OK) == 0) {
+    if (access("/ScarletDevilMansion/bin/netconf", X_OK) == 0) {
         pid_t pid = fork();
         if (pid == 0) {
-            execl("/bin/netconf", "netconf", (char *)NULL);
+            execl("/ScarletDevilMansion/bin/netconf", "netconf", (char *)NULL);
             _exit(127);
         }
         int st;
@@ -264,13 +330,13 @@ static void start_update_watch(void) {
     char n[16], secs[16] = "300";
     if (cmdline_has("update.fellback"))
         printf(TAG " the last update did not come up in time: the previous kernel and initrd were started instead (update status; update rollback keeps them)\n");
-    if (!cmdline_get("update.trial=", n, sizeof n) || access("/bin/update", X_OK) != 0) return;
+    if (!cmdline_get("update.trial=", n, sizeof n) || access("/ScarletDevilMansion/bin/update", X_OK) != 0) return;
     cmdline_get("update.watchdog=", secs, sizeof secs);
     printf(TAG " the new kernel and initrd are on trial (start %s): the machine restarts in %s seconds unless 'sudo update confirm' is run\n", n, secs);
     pid_t pid = fork();
     if (pid == 0) {
         setsid();
-        execl("/bin/update", "update", "watchdog", secs, (char *)NULL);
+        execl("/ScarletDevilMansion/bin/update", "update", "watchdog", secs, (char *)NULL);
         _exit(127);
     }
 }
@@ -279,10 +345,10 @@ static void start_update_watch(void) {
  * on a start that fell back; the self-confirmation on a trial start; otherwise a pull after update.pull.delay seconds), so the desktop and the shell do not wait. */
 static void start_update_pull(void) {
     char url[8];
-    if (!cmdline_get("update.pull=", url, sizeof url) || access("/bin/update", X_OK) != 0) return;
+    if (!cmdline_get("update.pull=", url, sizeof url) || access("/ScarletDevilMansion/bin/update", X_OK) != 0) return;
     if (fork() == 0) {
         setsid();
-        execl("/bin/update", "update", "auto", (char *)NULL);
+        execl("/ScarletDevilMansion/bin/update", "update", "auto", (char *)NULL);
         _exit(127);
     }
 }
@@ -367,23 +433,24 @@ int main(void) {
     if (cmdline_has("utest")) {
         printf("[Hakurei] running the user-space test suite\n");
         pid_t pid = fork();
-        if (pid == 0) { execl("/bin/utest", "utest", (char *)NULL); _exit(127); }
+        if (pid == 0) { execl("/ScarletDevilMansion/bin/utest", "utest", (char *)NULL); _exit(127); }
         int status = 0;
         waitpid(pid, &status, 0);
         gap_reboot(0x100 | (WIFEXITED(status) ? WEXITSTATUS(status) : 99));
     }
 
     start_feeder();                                                       /* first: from here on a hung user space restarts the machine */
-    etc_snapshot(&g_etc_snap);                                            /* what the initrd put into /etc */
-    restore_etc(false);                                                   /* before the clock: /etc/timezone may come from the volume */
+    outside_world_accounts();                                             /* the distribution's volume: its accounts and the initrd's merged (phase 4) */
+    etc_snapshot(&g_etc_snap);                                            /* what the initrd put into /etc and /Hakurei/etc */
+    restore_etc(false);                                                   /* before the clock: /Hakurei/etc/timezone may come from the volume */
     run_netconf();
-    /* kerneltest=NAME ktargs=k:v,k:v  runs /usr/lib/kernel-tests/NAME --config ARGS as root and powers off with its exit status
+    /* kerneltest=NAME ktargs=k:v,k:v  runs /ScarletDevilMansion/lib/kernel-tests/NAME --config ARGS as root and powers off with its exit status
      * (the fuzzers and stress programs of docs/HARDENING.md; the command line cannot carry spaces, hence the comma list) */
     char ktname[40], ktargs[200];
     if (cmdline_get("kerneltest=", ktname, sizeof ktname)) {
         if (!cmdline_get("ktargs=", ktargs, sizeof ktargs)) ktargs[0] = 0;
         char path[96];
-        snprintf(path, sizeof path, "/usr/lib/kernel-tests/%s", ktname);
+        snprintf(path, sizeof path, "/ScarletDevilMansion/lib/kernel-tests/%s", ktname);
         printf("[Hakurei] running %s %s\n", path, ktargs);
         pid_t pid = fork();
         if (pid == 0) {
@@ -402,7 +469,7 @@ int main(void) {
     setup_clock();
     printf(TAG " the shrine opens for the day (init, pid %d)\n", getpid());
     start_sshd();
-    if (cmdline_has("vnc") && access("/bin/vncd", X_OK) == 0 && fork() == 0) { signal(SIGINT, SIG_DFL); setsid(); execl("/bin/vncd", "vncd", (char *)NULL); _exit(127); }   /* the VNC server, only with "vnc" (docs/VNC.md; it restarts itself) */
+    if (cmdline_has("vnc") && access("/ScarletDevilMansion/bin/vncd", X_OK) == 0 && fork() == 0) { signal(SIGINT, SIG_DFL); setsid(); execl("/ScarletDevilMansion/bin/vncd", "vncd", (char *)NULL); _exit(127); }   /* the VNC server, only with "vnc" (docs/VNC.md; it restarts itself) */
     start_update_watch();
     start_update_pull();
 
@@ -419,8 +486,8 @@ int main(void) {
 
     /* Boot into the desktop when there is a screen to draw on, unless "text" is on the command line. A desktop that dies
      * (rather than being logged out of) drops back to the text shell so the machine is never left without a console. */
-    bool in_desktop = access("/dev/fb0", F_OK) == 0 && access("/bin/hakurei-session", X_OK) == 0 && !cmdline_has("text") && !cmdline_has("nogui");
-    bool have_greeter = in_desktop && access("/bin/hakurei-greeter", X_OK) == 0;
+    bool in_desktop = access("/dev/fb0", F_OK) == 0 && access("/ScarletDevilMansion/bin/hakurei-session", X_OK) == 0 && !cmdline_has("text") && !cmdline_has("nogui");
+    bool have_greeter = in_desktop && access("/ScarletDevilMansion/bin/hakurei-greeter", X_OK) == 0;
     bool text_login = cmdline_has("login") || !strcmp(autologin, "none");       /* the text door stays open for later arrivals */
     int greeter_failures = 0;
     bool text_door_once = false;                                         /* the login screen's "Text console" button */

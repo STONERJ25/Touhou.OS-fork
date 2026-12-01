@@ -1870,7 +1870,7 @@ static pid_t spawn_cmd(const char *cmd, int *fd_parent, int for_write) {
         close(fds[0]);
         close(fds[1]);
         close_io_in_child();
-        execl("/bin/gapsh", "gapsh", "-c", cmd, (char *)NULL);
+        execl("/ScarletDevilMansion/bin/gapsh", "gapsh", "-c", cmd, (char *)NULL);
         _exit(127);
     }
     close(for_write ? fds[0] : fds[1]);

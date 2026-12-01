@@ -827,7 +827,7 @@ APPLET(top) {
 APPLET(which) {
     int rc = 0;
     const char *path = getenv("PATH");
-    if (!path) path = "/bin:/sbin";
+    if (!path) path = "/ScarletDevilMansion/bin:/ScarletDevilMansion/sbin:/usr/bin:/usr/sbin";
     for (int i = 1; i < argc; i++) {
         int found = 0;
         if (strchr(argv[i], '/')) { if (access(argv[i], X_OK) == 0) { puts(argv[i]); found = 1; } }

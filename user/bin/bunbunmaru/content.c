@@ -345,7 +345,7 @@ const char *const g_tips[] = {
     "Press Space in the Pocket Watch's stopwatch tab to start and stop, and L for a lap. Nitori approves.",
     "In the Spell Manager, click a column header to sort, and type in the filter box to find a spell by name, owner or number.",
     "Ctrl+Alt+Backspace takes the screen back from the window server, in case the fairies have dropped the pixels.",
-    "Every program under /bin is a spell you can cast from the terminal. Try 'omikuji' for today's fortune.",
+    "Every program under /ScarletDevilMansion/bin is a spell you can cast from the terminal. Try 'omikuji' for today's fortune.",
     "The Gensokyo Explorer sends deleted files to the Netherworld. Yuyuko keeps them for a while, so you can ask for them back.",
     "This paper is rewritten every day, and its system pages are written from the real state of your machine, as it is right now.",
 };

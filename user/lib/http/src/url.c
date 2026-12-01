@@ -244,8 +244,9 @@ long http_request_build(char *buf, size_t cap, const char *method, const HttpUrl
     else snprintf(hostport, sizeof hostport, "%s", h);
     /* a caller that sends its own User-Agent (fetch -U) replaces ours: two of them is a request some servers refuse */
     const char *agent = extra && has_header(extra, "user-agent:") ? "" : "User-Agent: libhttp/1.0 (TouhouOS)\r\n";
-    int n = snprintf(buf, cap, "%s %s HTTP/1.1\r\nHost: %s\r\n%sAccept: */*\r\n%sConnection: close\r\n%s\r\n",
-                     method, u->path, hostport, agent, decode ? "Accept-Encoding: gzip, deflate\r\n" : "", extra ? extra : "");
+    const char *accept = extra && has_header(extra, "accept:") ? "" : "Accept: */*\r\n";          /* likewise a page's own Accept (fetch) */
+    int n = snprintf(buf, cap, "%s %s HTTP/1.1\r\nHost: %s\r\n%s%s%sConnection: close\r\n%s\r\n",
+                     method, u->path, hostport, agent, accept, decode ? "Accept-Encoding: gzip, deflate\r\n" : "", extra ? extra : "");
     return n < 0 || (size_t)n >= cap ? -1 : n;
 }
 

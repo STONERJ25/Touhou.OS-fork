@@ -1,0 +1,5 @@
+; The ole32.dll names the phase 2 test programs import (the memory SHGetKnownFolderPath hands out), for llvm-dlltool.
+LIBRARY ole32.dll
+EXPORTS
+CoTaskMemAlloc
+CoTaskMemFree

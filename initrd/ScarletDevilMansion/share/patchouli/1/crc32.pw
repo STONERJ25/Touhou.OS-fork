@@ -8,7 +8,7 @@
 
 # EXAMPLES
     echo -n abc | crc32
-    crc32 /Hakurei/etc/passwd
+    crc32 /etc/passwd
 
 # EXIT STATUS
 0, or 1 if a file could not be read.

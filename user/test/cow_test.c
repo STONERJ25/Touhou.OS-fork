@@ -122,10 +122,10 @@ static void fork_exec(void) {
     for (int i = 0; i < 100; i++) {
         pid_t p = fork();
         if (p < 0) { bad++; break; }
-        if (p == 0) { execl("/bin/true", "true", (char *)NULL); _exit(99); }
+        if (p == 0) { execl("/ScarletDevilMansion/bin/true", "true", (char *)NULL); _exit(99); }
         if (wait_status(p) != 0) bad++;
     }
-    result("fork_exec_100", !bad, "a child did not exec /bin/true");
+    result("fork_exec_100", !bad, "a child did not exec true");
 }
 
 /* Parent, child and grandchild all map the same page at first; each writes its own letter and must keep it. */

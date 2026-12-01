@@ -211,7 +211,9 @@ the last entry *and* the last open descriptor (an unlinked-but-open file reports
 `/tmp` and `/dev` are tmpfs instances, each its own mount, so a link across them fails with `EXDEV`. FAT has no hard links.
 The `ln` applet makes them without `-s`. Like Linux's `protected_hardlinks`, a user other than root may only link files they
 own or could already read *and* write, and never set-user-id or set-group-id programs (`EPERM`): a link would keep an old
-vulnerable copy of `su` alive after the owner replaced it.
+vulnerable copy of `su` alive after the owner replaced it. The rule is asked after the mount, as Linux asks it (since
+2026-12-01): `link("/etc/passwd", "/tmp/x")` by a user is `EXDEV`, `/tmp` being a mount of its own, and `jctest` tries the
+rule in `/Netherworld`, on the root with `/etc` (WSL's Ubuntu answers the same two ways for `/dev/shm` and `/tmp`).
 
 ## /proc/<pid>/fd, cwd and exe
 

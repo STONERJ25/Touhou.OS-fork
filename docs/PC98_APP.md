@@ -1,6 +1,6 @@
 # The PC-98 application ("Yukari's Gap to PC-98"): the games in a window on the desktop
 
-Branch `agent/pc98-app` (M8 of [PC98.md](PC98.md)). Source: `user/bin/pc98app/` (`/bin/pc98app`, also `/bin/pc98`). The emulator itself is the library `user/lib/pc98` ("Hakurei emulator":
+Branch `agent/pc98-app` (M8 of [PC98.md](PC98.md)). Source: `user/bin/pc98app/` (`/ScarletDevilMansion/bin/pc98app`, also `/ScarletDevilMansion/bin/pc98`). The emulator itself is the library `user/lib/pc98` ("Hakurei emulator":
 [PC98.md](PC98.md), [PC98_BIOS.md](PC98_BIOS.md), [PC98_GFX.md](PC98_GFX.md), [PC98_SOUND.md](PC98_SOUND.md)); this page covers what the application adds, how to use it, what is tested and how to resume.
 
 **The rule, again:** the owner's disk images, font ROM and drum samples are read at run time from where the owner put them (their own volume, `assets/local/` on the development PC)

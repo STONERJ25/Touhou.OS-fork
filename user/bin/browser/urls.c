@@ -4,6 +4,8 @@
 #include "urls.h"
 #include "browser.h"
 
+#include <http.h>
+
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -228,4 +230,47 @@ void br_url_display(const char *url, char *out, size_t cap, size_t max_chars) {
         while (cut > 0 && ((unsigned char)out[cut] & 0xC0) == 0x80) cut--;
         strcpy(out + cut, "...");
     }
+}
+
+/* ---------------------------------------------------------------- origins and sites (HTML 7.1.1, RFC 6265bis 5.2) */
+
+void br_origin_http(const HttpUrl *u, char *out, size_t cap) {
+    bool v6 = strchr(u->host, ':') != NULL;
+    int def = strcmp(u->scheme, "https") == 0 ? 443 : 80;
+    if (u->port == def) snprintf(out, cap, "%s://%s%s%s", u->scheme, v6 ? "[" : "", u->host, v6 ? "]" : "");
+    else snprintf(out, cap, "%s://%s%s%s:%d", u->scheme, v6 ? "[" : "", u->host, v6 ? "]" : "", u->port);
+}
+
+bool br_origin(const char *url, char *out, size_t cap) {
+    HttpUrl u;
+    if (!url || http_url_parse(url, &u) != 0) { snprintf(out, cap, "null"); return false; }
+    br_origin_http(&u, out, cap);
+    return true;
+}
+
+/* the registrable domain, without the public suffix list: an address is itself, a name its last two labels */
+static const char *registrable(const char *host) {
+    bool addr = strchr(host, ':') != NULL;
+    if (!addr) {
+        addr = true;
+        for (const char *p = host; *p; p++) if (!(isdigit((unsigned char)*p) || *p == '.')) addr = false;
+    }
+    if (addr) return host;
+    const char *last = strrchr(host, '.');
+    if (!last) return host;
+    const char *p = last;
+    while (p > host && p[-1] != '.') p--;
+    return p;
+}
+
+bool br_same_site_http(const char *a, const HttpUrl *ub) {
+    HttpUrl ua;
+    if (!a || !ub || http_url_parse(a, &ua) != 0) return false;
+    return strcmp(ua.scheme, ub->scheme) == 0 && strcmp(registrable(ua.host), registrable(ub->host)) == 0;
+}
+
+bool br_same_site(const char *a, const char *b) {
+    HttpUrl ub;
+    if (!b || http_url_parse(b, &ub) != 0) return false;
+    return br_same_site_http(a, &ub);
 }

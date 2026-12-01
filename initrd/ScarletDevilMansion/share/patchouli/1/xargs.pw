@@ -22,7 +22,7 @@
 0 when every run succeeded, 123 when some run exited with a nonzero status, 127 when the command was not found, 126 when it could not be started.
 
 # EXAMPLES
-    ls /bin | xargs echo
+    ls /ScarletDevilMansion/bin | xargs echo
     echo a b c | xargs -n1 echo
     printf 'x\ny\n' | xargs -I{} echo got-{}
     find . -name '*.tmp' -print0 | xargs -0 rm

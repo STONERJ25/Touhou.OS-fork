@@ -1,0 +1,51 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Hostile scripts</title></head>
+<body>
+<div id="box"><p id="p">text</p></div>
+<form id="f" action="js-form-done.html"><input name="x" value="1"></form>
+<script>
+/* each block does something a careless or hostile page does; none may take the browser down, and the page goes on */
+var done = [];
+function attempt(name, fn) { try { fn(); done.push(name + ":ok"); } catch (e) { done.push(name + ":" + e.name); } }
+
+attempt("recursion", function () { (function f() { f(); })(); });
+var box = document.getElementById("box"), p = document.getElementById("p");
+attempt("cycle", function () { p.appendChild(box); });
+attempt("self", function () { box.appendChild(box); });
+attempt("document child", function () { document.appendChild(document.createElement("div")); });
+attempt("bad tag", function () { document.createElement("a b"); });
+attempt("bad selector", function () { document.querySelectorAll("!!"); });
+attempt("not a node", function () { box.appendChild({}); });
+attempt("wrong this", function () { Node.prototype.appendChild.call({}, p); });
+attempt("illegal constructor", function () { new HTMLElement(); });
+attempt("click recursion", function () { p.addEventListener("click", function () { p.click(); }); p.click(); });
+attempt("dispatch recursion", function () { box.addEventListener("x", function () { box.dispatchEvent(new Event("x")); }); box.dispatchEvent(new Event("x")); });
+attempt("remove during dispatch", function () {
+  var a = document.createElement("span"); box.appendChild(a);
+  a.addEventListener("y", function () { box.remove(); a.remove(); });
+  a.dispatchEvent(new Event("y", { bubbles: true }));
+  document.body.appendChild(box);
+});
+attempt("big innerHTML", function () { var s = ""; for (var i = 0; i < 2000; i++) s += "<div class=k><b>" + i + "</b></div>"; p.innerHTML = s; p.innerHTML = ""; });
+attempt("deep tree", function () { var n = box; for (var i = 0; i < 3000; i++) { var d = document.createElement("div"); n.appendChild(d); n = d; } });
+attempt("deep layout", function () { box.lastChild.cloneNode(true); box.offsetWidth; box.innerHTML.length; box.lastChild.remove(); });
+attempt("removed element", function () {
+  var r = document.createElement("div");
+  r.style.width = "10px";
+  document.body.appendChild(r);
+  if (r.offsetWidth !== 10) throw new Error("no layout");
+  r.remove();
+  for (var i = 0; i < 3; i++) { document.body.appendChild(document.createElement("p")).textContent = "x"; document.body.offsetWidth; getComputedStyle(document.body).color; }
+  if (r.getBoundingClientRect().width !== 0 || r.offsetWidth !== 0 || getComputedStyle(r).color !== "") throw new Error("a removed element kept its box or style");
+  document.body.appendChild(r);
+  if (r.offsetWidth !== 10) throw new Error("not laid out again");
+});
+attempt("many timers", function () { for (var i = 0; i < 12000; i++) setTimeout(function () {}, 100000); });
+attempt("submit twice", function () { var f = document.getElementById("f"); f.submit(); f.submit(); });
+attempt("style garbage", function () { box.style.width = "banana"; box.style.cssText = "}}}{{{;;;"; box.style.setProperty("--x", "1"); });
+attempt("attribute garbage", function () { box.setAttribute("onclick", "}}}("); box.click(); });
+done.push("end");
+document.title = "Hostile done";
+console.log(done.join(" "));
+</script>
+</body></html>

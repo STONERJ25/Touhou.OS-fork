@@ -500,7 +500,7 @@ bool wm_key_shortcut(uint8_t code, uint8_t down) {
     if (alt && code == KEY_TAB && down) { if (down == 1 || S.switching) wm_switcher_cycle(S.mods & MOD_SHIFT); return true; }
     if (down == 1) {
         if (alt && code == KEY_F4 && S.focus) { wm_request_close(S.focus); return true; }
-        if (ctrl && alt && code == KEY_T) { if (!S.clients) spawn("/bin/gapterm"); else server_send_hotkey(FH_TERMINAL); return true; }
+        if (ctrl && alt && code == KEY_T) { if (!S.clients) spawn("/ScarletDevilMansion/bin/gapterm"); else server_send_hotkey(FH_TERMINAL); return true; }
         if (ctrl && alt && code == KEY_DELETE) { server_send_hotkey(FH_TASKS); return true; }
         if (ctrl && code == KEY_F12) { comp_screenshot(""); return true; }
         if (alt && code == KEY_F2) { server_send_hotkey(FH_RUN); return true; }

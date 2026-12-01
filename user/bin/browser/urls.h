@@ -42,4 +42,14 @@ void br_url_display(const char *url, char *out, size_t cap, size_t max_chars);
 /* Percent-decodes in place; returns the new length. */
 size_t br_percent_decode(char *s);
 
+/* The origin of a URL as the HTML standard serialises it ("https://example.org", "http://10.0.2.2:8080"); "null" (and false)
+ * for the opaque origins (file:, data:, about:). br_origin_http: the same for a URL libhttp has parsed (a request's URL). */
+struct HttpUrl;
+bool br_origin(const char *url, char *out, size_t cap);
+void br_origin_http(const struct HttpUrl *u, char *out, size_t cap);
+/* Whether two URLs are same-site (RFC 6265bis, "schemeful"): the same scheme and the same registrable domain, which without the
+ * public suffix list is the host's last two labels (an address: the whole host). br_same_site_http: b already parsed. */
+bool br_same_site(const char *a, const char *b);
+bool br_same_site_http(const char *a, const struct HttpUrl *b);
+
 #endif

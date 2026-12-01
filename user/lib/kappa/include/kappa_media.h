@@ -6,7 +6,7 @@
  * Wallpaper setting: ~/.config/hakurei/wallpaper is a text file. The first line is the path of the picture, the optional second
  * line the mode: cover (fill the screen, cropping the edges: the default), fit (whole picture, bars around it), center (original
  * size), tile (repeated), stretch (fill, ignoring the proportions). Blank lines and lines starting with # are ignored. When
- * the file is missing the system-wide /etc/hakurei/wallpaper is tried (the login screen uses that one, since nobody is signed in
+ * the file is missing the system-wide /Hakurei/etc/hakurei/wallpaper is tried (the login screen uses that one, since nobody is signed in
  * yet), and when neither names a readable picture the procedural night scene (k_scenery_night) is drawn.
  */
 #ifndef KAPPA_MEDIA_H

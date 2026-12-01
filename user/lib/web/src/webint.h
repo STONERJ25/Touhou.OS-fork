@@ -184,6 +184,7 @@ bool dom_set_data(WebNode *t, const char *s, size_t n);
 void dom_append(WebNode *parent, WebNode *child);                   /* raw: no checks, no notifications */
 void dom_insert_before(WebNode *parent, WebNode *child, WebNode *ref);
 void dom_remove(WebNode *child);
+void dom_forget_rendering(WebNode *n);      /* a subtree left the document: no pointers into the layout and style arenas */
 WebAttr *dom_attr(const WebNode *el, WebAtom name);                  /* attribute in no namespace */
 const char *dom_attr_val(const WebNode *el, WebAtom name);           /* NULL when absent */
 bool dom_add_attr(WebNode *el, WebAtom name, const char *v, size_t n, int ns, WebAtom prefix);   /* appends, no checks */

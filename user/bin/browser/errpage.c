@@ -231,7 +231,7 @@ char *br_home_page(size_t *len, const char *home) {
     put(&b, "<li><a href=\"file:///ScarletDevilMansion/share/\">the shared files of the library (fonts and manual pages)</a></li>"
             "<li><a href=\"about:browser\">the keys and the limits of this browser</a></li>"
             "<li><a href=\"about:blank\">a blank page</a></li></ul>"
-            "<p class=\"small\">Pages are read through Hatate, the engine; secure addresses are checked against the root certificates in /etc/ssl/cacert.pem.</p>"
+            "<p class=\"small\">Pages are read through Hatate, the engine; secure addresses are checked against the root certificates in /Hakurei/etc/ssl/cacert.pem.</p>"
             "</div></body></html>");
     if (len) *len = b.n;
     return b.p;

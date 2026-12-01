@@ -1,0 +1,11 @@
+Package: shrine-bell
+Version: 1.0
+Architecture: all
+Maintainer: TouhouOS tests <tests@touhouos.invalid>
+Installed-Size: 1
+Section: misc
+Priority: optional
+Depends: hello-gensokyo (>= 1.0)
+Description: a test package with a service for apt on TouhouOS
+ It depends on hello-gensokyo and brings an init script that its postinst
+ starts through invoke-rc.d, which a policy-rc.d can forbid.

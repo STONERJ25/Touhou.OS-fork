@@ -54,7 +54,7 @@ The desktop (HakureiDE) is a wallpaper with a few icons, a panel along the botto
 | narrow button at the right edge | show the desktop: minimises every window, a second click brings them back |
 
 **The start menu** has the sections *Programs*, *Games*, *System* and *Session* (Lock screen, Shut down...). An application only appears in it when
-its program is installed in `/bin`.
+its program is installed in `/ScarletDevilMansion/bin`.
 
 **Desktop icons** (double-click to open): *Home* (your home folder in the Explorer), *Netherworld* (the trash), *Terminal*, *Explorer* (the
 whole file system, from `/`), *Notebook*, *Spell Manager*.
@@ -172,16 +172,20 @@ the last command in front when it was not zero).
 - **Completion**: Tab completes a command name or a file name; a second Tab lists the choices.
 - **Typos**: a command that does not exist gets a suggestion ("Did Yukari's gap lead you astray? Perhaps you meant 'ls'.").
 - **Help**: `help` lists the builtins, `man NAME` shows a manual page (`q` leaves it, `/` searches), `man -k WORD` searches all pages,
-  `kappabox --list` lists the about 140 small commands in `/bin` (`ls`, `cp`, `grep`, `sed`, `awk`, `find`, `tar`, `ps`, `top`, `df`, `ping` ...).
-- **Ready-made aliases** (from `/etc/profile`): `ll`, `la`, `l`, `..`, `cls`, `shutdown` (= `poweroff`), `exorcise` (= `kill -9`),
+  `kappabox --list` lists the about 140 small commands in `/ScarletDevilMansion/bin` (`ls`, `cp`, `grep`, `sed`, `awk`, `find`, `tar`, `ps`, `top`, `df`, `ping` ...).
+- **Ready-made aliases** (from `/Hakurei/etc/profile`): `ll`, `la`, `l`, `..`, `cls`, `shutdown` (= `poweroff`), `exorcise` (= `kill -9`),
   `spellcards` (= `ps`), `netherworld` (= `ls /Netherworld`), `desktop` and `startx` (start the desktop from a text console).
 - **Your own settings**: `~/.gaprc` is read by every interactive shell.
 - **Jobs**: `command &` runs it in the background; **Ctrl+Z** stops the foreground job and gives you the prompt back; `jobs` lists them, `fg`
   brings one to the foreground, `bg` lets a stopped one go on in the background, `kill %N` ends one ([JOBCONTROL.md](JOBCONTROL.md)).
 - **Other systems' programs**: an x86-64 Linux program runs by its name, like a native one (the official jq release, for example:
   `fetch -O /tmp/jq https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64`, `chmod +x /tmp/jq`, `/tmp/jq --version`);
-  one that uses shared libraries needs a Linux root you supply, and `linux PROGRAM` runs a program the system cannot place as a Linux one
-  ([COMPAT.md](COMPAT.md)). `winrun PROGRAM.EXE` (or `./PROGRAM.EXE`) runs a 64-bit Windows console program ([WINDOWS.md](WINDOWS.md)).
+  one that uses shared libraries needs a Linux distribution you supply: `sudo linuxroot /HumanVillage/linux-root.tar` installs one (an
+  archive of a Ubuntu, such as `tools/make-linux-root.py` makes) into the system's own `/usr`, `/var` and `/etc`, next to TouhouOS's files,
+  and from then on `bash`, `python3` and the like run by their names and see your home as `~`, as native programs do. It lives in memory:
+  install it again after a restart, or take it away with `sudo linuxroot -d` (`man linuxroot`, [UNIFIED_ROOT.md](UNIFIED_ROOT.md)).
+  `linux PROGRAM` runs a program the system cannot place as a Linux one ([COMPAT.md](COMPAT.md)). `winrun PROGRAM.EXE` (or
+  `./PROGRAM.EXE`) runs a 64-bit Windows console program ([WINDOWS.md](WINDOWS.md)).
 - **Editors in the terminal**: `pnote FILE` (Ctrl+S save, Ctrl+X exit, Ctrl+G help), `vi FILE` (a first version: the basics work).
   `less` / `more` page through text.
 - Small pleasures: `omikuji` (today's fortune slip), `fortune`, `saisen` (the offering box), `reimusay`, `kappasay`.
@@ -191,25 +195,29 @@ There is no scrollback there; pipe long output through `less` (`dmesg | less`). 
 
 ## Files and where they live
 
-The directories are named after places in Gensokyo; the usual Unix names are links to them, so both work:
+The directories are named after places in Gensokyo and hold everything that is TouhouOS's own. The usual Unix names `/usr`, `/bin`, `/sbin`,
+`/lib` and `/lib64` are kept free for a Linux distribution (see [UNIFIED_ROOT.md](UNIFIED_ROOT.md)); `/home` and `/tmp` are links to the
+Gensokyo names, and `/etc` holds the files every program shares:
 
 | Path | What it holds | Also known as |
 |------|---------------|---------------|
 | `/HumanVillage/NAME` | home folders (`reimu`, `marisa`, `sakuya`, `sumireko`) | `/home`, `~` |
-| `/Hakurei/etc` | system settings: accounts, passwords, time zone, `profile`, `motd` | `/etc` |
-| `/ScarletDevilMansion` | programs' data and the manual pages (`share/patchouli`) | `/usr` |
+| `/etc` | the shared settings: accounts and passwords (`passwd`, `group`, `shadow`), the computer's name, `hosts`, `resolv.conf`, `motd` | |
+| `/Hakurei/etc` | TouhouOS's own settings: `profile`, `sudoers`, the time zone, `network.conf`, `update.conf`, the ssh keys | |
+| `/ScarletDevilMansion/bin`, `/ScarletDevilMansion/sbin` | the programs (in `PATH`, before `/usr/bin` and `/usr/sbin`) | |
+| `/ScarletDevilMansion` | the programs' data, libraries and the manual pages (`share/patchouli`) | |
 | `/BambooForest` | temporary files | `/tmp` |
 | `/Netherworld` | the trash | |
-| `/bin`, `/sbin` | the programs | |
+| `/usr`, `/bin`, `/sbin`, `/var`, `/opt` | a Linux distribution's, once `linuxroot` has installed one (with its own files in `/etc`, all but the shared ones above); without one, only `/usr/bin/sh` and `/usr/bin/env` (for scripts that name them) | |
 | `/dev`, `/proc` | devices and live kernel information (`cat /proc/meminfo`, `cat /proc/mounts`, `cat /proc/usb`) | |
 | `/mnt` | an empty folder for mounting another volume by hand | |
 
 **What survives a restart.** Almost everything above lives in memory and is rebuilt from the boot image at every start.
 The exception is the **HUMANVILLAGE volume**: a FAT32 partition (or disk) whose label is `HUMANVILLAGE`. The kernel looks for it at boot
 and when a USB stick is plugged in, and mounts it read-write on `/HumanVillage`, so the home folders and everything in them are on that
-volume and survive. It also keeps copies of the settings in `/etc` that people change (passwords, accounts, the computer's name, the time
+volume and survive. It also keeps copies of the settings in `/etc` and `/Hakurei/etc` that people change (passwords, accounts, the computer's name, the time
 zone) in a root-only folder, `/HumanVillage/.system`, and they are put back at every start ([PERSISTENT_ETC.md](PERSISTENT_ETC.md)).
-Without such a volume, the home folders and `/etc` are in memory and are lost at power-off.
+Without such a volume, the home folders, `/etc` and `/Hakurei/etc` are in memory and are lost at power-off.
 
 - **On a boot stick** made with `tools/mkimage.py` the big second partition is the HUMANVILLAGE volume, so your files are on the stick.
   It is ordinary FAT32: any Windows, macOS or Linux computer can read the files (the homes are the folders `reimu/`, `marisa/` ...).
@@ -240,7 +248,7 @@ gone after a restart**. `rm` deletes for good without the Netherworld.
 | Account | Who | Notes |
 |---------|-----|-------|
 | `reimu` (1000) | Reimu Hakurei | the default resident: her desktop opens at boot |
-| `marisa` (1001) | Marisa Kirisame | may use `sudo` (she is in `/etc/sudoers`) |
+| `marisa` (1001) | Marisa Kirisame | may use `sudo` (she is in `/Hakurei/etc/sudoers`) |
 | `sakuya` (1002) | Sakuya Izayoi | |
 | `sumireko` (1003) | Sumireko Usami | an outsider: not in the group `shrine`, so no desktop and no power button |
 | `root` (0) | "Yukari Yakumo" | locked: nobody logs in as root |
@@ -256,7 +264,7 @@ and mouse and to power off or restart the machine. Full details: [ACCOUNTS.md](A
   (or just Enter for an account without one).
 - **Passwords**: `passwd` (or the Control Panel's Users pane). Leaving the new password empty removes it.
 - **Becoming someone else**: `su NAME` (asks for that resident's password if they have one). Root's account is locked, so `su` alone does
-  not work: to run something as root, become `marisa` and use `sudo COMMAND`. Anyone not in `/etc/sudoers` is refused with "*reimu is not in
+  not work: to run something as root, become `marisa` and use `sudo COMMAND`. Anyone not in `/Hakurei/etc/sudoers` is refused with "*reimu is not in
   the sudoers file. This incident will be reported to Eiki.*" and a line in the kernel log.
 - **New residents**: `sudo adduser NAME` (and `sudo deluser NAME`).
 - **What lasts**: with a HUMANVILLAGE volume, new passwords and accounts (and `sudo timezone ZONE`, `sudo hostname NAME`) are kept on it
@@ -280,7 +288,7 @@ There is no suspend or hibernate.
 - **Sound** (Intel HDA and AC'97 sound cards): `volume` shows or sets the master volume (`volume 40`, `volume mute`); it starts at 60 at each
   boot. `beep` plays a tone, `play FILE.wav` plays a WAV file. There is no volume control in the panel yet.
 - **Network**: when a network cable is plugged in, the kernel asks the network for an address by itself (DHCP). `ifconfig` or `ip addr` show
-  the state, `ping`, `nslookup`, `fetch URL` / `wget URL` (`http://` and `https://`; an https server's certificate is checked against `/etc/ssl/cacert.pem` or `--cacert FILE`, see `man tls`), `sntp SERVER` shows how far off the
+  the state, `ping`, `nslookup`, `fetch URL` / `wget URL` (`http://` and `https://`; an https server's certificate is checked against `/Hakurei/etc/ssl/cacert.pem` or `--cacert FILE`, see `man tls`), `sntp SERVER` shows how far off the
   clock is and `sudo sntp -s SERVER` sets it. There is no network panel; see [NETWORK.md](NETWORK.md) and `man network`.
 - **Pictures**: screenshots with Ctrl+F12, *Take screenshot* in the desktop menu or `screenshot`; the wallpaper with the Gallery's W key, the
   Control Panel (Appearance) or `wallpaper PICTURE` (`wallpaper -c` goes back to the drawn night scene). `imginfo` and `convert` work on picture
@@ -319,7 +327,7 @@ More words, for diagnosing a PC that does not boot, are in [REAL_HARDWARE.md](RE
 
 ## Limits and known problems
 
-- Without a HUMANVILLAGE volume, settings in `/etc` (passwords, new accounts) are forgotten at every restart. With one, only the files listed
+- Without a HUMANVILLAGE volume, settings in `/etc` and `/Hakurei/etc` (passwords, new accounts) are forgotten at every restart. With one, only the files listed
   in [PERSISTENT_ETC.md](PERSISTENT_ETC.md) are kept; `sudoers` and the rest come from the boot image each time.
 - On a large monitor (2560x1440 or more) the desktop is drawn twice as large by itself (`ui.scale=` in [Boot options](#boot-options)); interface text is set in Gensokyo Sans at twice the size (real detail, not enlarged dots); the terminal, text areas and games keep the 8x16 bitmap font with every dot doubled. Danmaku, Snake, Minesweeper, the Sketchbook and the Gallery are enlarged as a whole, so
   photos in the Gallery are not shown with every screen pixel. The text console before the desktop starts stays small.

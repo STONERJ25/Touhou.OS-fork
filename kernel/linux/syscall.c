@@ -485,23 +485,53 @@ static long do_faccessat(int dirfd, u64 upath, int mode, int flags) {
 static long lnx_faccessat(TrapFrame *tf) { return do_faccessat((int)A0(tf), A1(tf), (int)A2(tf), 0); }
 static long lnx_faccessat2(TrapFrame *tf) { return do_faccessat((int)A0(tf), A1(tf), (int)A2(tf), (int)A3(tf)); }
 
-/* pread64 and pwrite64: the ordinary read or write at an explicit offset that leaves the file position alone. Only files that have positions. */
-static long do_pio(TrapFrame *tf, int native_nr) {
+/* Positional reads and writes (pread64 and pwrite64 here, preadv and pwritev in l3.c): n bytes of user memory at the file offset *pos, which moves past what was
+ * read or written. The open file's own position is never touched: it is shared by the threads of the process and by the processes that inherited the descriptor,
+ * and POSIX gives a positional call an offset of its own (vfs_pread, vfs_pwrite). Until 2026-12-01 these calls stored the offset in the file's position, made the
+ * ordinary call and put the old position back, so two threads with one descriptor read and wrote at each other's offsets (the ext4 review, F16). Only files
+ * with positions: ESPIPE before EBADF, as Linux checks them; a call of 0 bytes is checked the same way. */
+long lnx_pio(File *f, u64 ubuf, u64 n, u64 *pos, bool write) {
+    VNode *v = f->vn;
+    if (f->fops || !v || !(S_ISREG(v->mode) || S_ISDIR(v->mode))) return -ESPIPE;
+    if ((f->flags & O_ACCMODE) == (write ? O_RDONLY : O_WRONLY)) return -EBADF;
+    if (S_ISDIR(v->mode)) return -EISDIR;
+    if (!user_range_ok((const void *)ubuf, n)) return -EFAULT;
+    size_t chunk = (size_t)MIN(n, (u64)65536);
+    u8 *kbuf = n ? kmalloc(chunk) : NULL;
+    if (n && !kbuf) return -ENOMEM;
+    long total = 0, err = 0;
+    while ((u64)total < n) {
+        size_t want = (size_t)MIN(n - (u64)total, (u64)chunk);
+        ssize_t r;
+        if (write) {
+            if (copy_from_user(kbuf, (const void *)(ubuf + (u64)total), want)) { err = -EFAULT; break; }
+            r = vfs_pwrite(f, kbuf, want, *pos);
+        } else {
+            r = vfs_pread(f, kbuf, want, *pos);
+            if (r > 0 && copy_to_user((void *)(ubuf + (u64)total), kbuf, (size_t)r)) { err = -EFAULT; break; }
+        }
+        if (r < 0) { err = r; break; }
+        if (r == 0) break;
+        total += r;
+        *pos += (u64)r;
+        if ((size_t)r < want) break;
+    }
+    kfree(kbuf);
+    return total ? total : err;
+}
+
+static long do_pio(TrapFrame *tf, bool write) {
+    if ((s64)A3(tf) < 0) return -EINVAL;
     File *f = fd_get_ref(me(), (int)A0(tf));
     if (!f) return -EBADF;
-    if (!f->vn || !S_ISREG(f->vn->mode)) { file_put(f); return -ESPIPE; }
-    if ((s64)A3(tf) < 0) { file_put(f); return -EINVAL; }
-    SyscallFn one = syscall_native(native_nr);
-    u64 saved = f->off;
-    f->off = A3(tf);
-    long r = one ? one(tf) : -ENOSYS;
-    f->off = saved;
+    u64 pos = A3(tf);
+    long r = lnx_pio(f, A1(tf), A2(tf), &pos, write);
     file_put(f);
     return r;
 }
 
-static long lnx_pread64(TrapFrame *tf) { return do_pio(tf, SYS_read); }
-static long lnx_pwrite64(TrapFrame *tf) { return do_pio(tf, SYS_write); }
+static long lnx_pread64(TrapFrame *tf) { return do_pio(tf, false); }
+static long lnx_pwrite64(TrapFrame *tf) { return do_pio(tf, true); }
 
 /* ------------------------------------------------------------------ directories */
 
@@ -723,6 +753,24 @@ long lnx_iov(TrapFrame *tf, int native_nr) {
     return total;
 }
 
+/* preadv and pwritev at an offset (l3.c): the vectors one after the other through lnx_pio, from pos on; the file's position stays as it is. */
+long lnx_piov(TrapFrame *tf, File *f, u64 pos, bool write) {
+    u64 cnt = A2(tf);
+    if (cnt > 1024) return -EINVAL;
+    long total = lnx_pio(f, 0, 0, &pos, write);                         /* the checks of the descriptor, also for no vector at all */
+    if (total < 0) return total;
+    for (u64 i = 0; i < cnt; i++) {
+        struct lnx_iovec v;
+        if (copy_from_user(&v, (const struct lnx_iovec *)A1(tf) + i, sizeof v)) return total ? total : -EFAULT;
+        if (v.len == 0) continue;
+        long r = lnx_pio(f, v.base, v.len, &pos, write);
+        if (r < 0) return total ? total : r;
+        total += r;
+        if ((u64)r < v.len) break;
+    }
+    return total;
+}
+
 static long lnx_readv(TrapFrame *tf) { return lnx_iov(tf, SYS_read); }
 static long lnx_writev(TrapFrame *tf) { return lnx_iov(tf, SYS_write); }
 
@@ -752,7 +800,7 @@ static const LinuxCall g_calls[LINUX_NSYSCALLS] = {
     [LNX_set_robust_list] = OWN(lnx_unsupported), [LNX_get_robust_list] = OWN(lnx_unsupported), [LNX_rseq] = OWN(lnx_unsupported),
     [LNX_prlimit64] = NATIVE(SYS_prlimit), [LNX_getrandom] = OWN(lnx_getrandom),
     [LNX_pread64] = OWN(lnx_pread64), [LNX_pwrite64] = OWN(lnx_pwrite64), [LNX_madvise] = OWN(lnx_madvise), [LNX_mremap] = OWN(lnx_mremap), [LNX_clone] = OWN(lnx_clone),
-    [LNX_flock] = OWN(lnx_zero), [LNX_fsync] = OWN(lnx_zero), [LNX_fdatasync] = OWN(lnx_zero), [LNX_getcwd] = NATIVE(SYS_getcwd),
+    [LNX_flock] = OWN(lnx_flock), [LNX_fsync] = OWN(lnx_fsync), [LNX_fdatasync] = OWN(lnx_fsync), [LNX_getcwd] = NATIVE(SYS_getcwd),
     [LNX_creat] = OWN(lnx_creat), [LNX_gettimeofday] = OWN(lnx_gettimeofday), [LNX_sync] = NATIVE(SYS_sync), [LNX_time] = OWN(lnx_time),
     [LNX_openat] = OWN(lnx_openat), [LNX_mkdirat] = OWN(lnx_mkdirat), [LNX_unlinkat] = OWN(lnx_unlinkat), [LNX_renameat] = OWN(lnx_renameat),
     [LNX_symlinkat] = OWN(lnx_symlinkat), [LNX_faccessat] = OWN(lnx_faccessat), [LNX_dup3] = OWN(lnx_dup3), [LNX_pipe2] = OWN(lnx_pipe2),
@@ -800,6 +848,7 @@ static const LinuxCall g_calls[LINUX_NSYSCALLS] = {
     [LNX_preadv] = OWN(lnx_preadv), [LNX_pwritev] = OWN(lnx_pwritev), [LNX_preadv2] = OWN(lnx_preadv2), [LNX_pwritev2] = OWN(lnx_pwritev2),
     [LNX_fallocate] = OWN(lnx_fallocate), [LNX_copy_file_range] = OWN(lnx_copy_file_range), [LNX_splice] = OWN(lnx_splice), [LNX_mknod] = OWN(lnx_mknod), [LNX_mknodat] = OWN(lnx_mknodat),
     [LNX_memfd_create] = OWN(lnx_memfd_create), [LNX_getcpu] = OWN(lnx_getcpu),
+    [LNX_sync_file_range] = OWN(lnx_sync_file_range),             /* phase 4: dpkg's writeback hint (kernel/linux/fsops.c) */
     [LNX_close_range] = OWN(lnx_close_range), [LNX_fchmodat2] = OWN(lnx_fchmodat2),
     [LNX_sched_setparam] = OWN(lnx_sched_setparam), [LNX_sched_getparam] = OWN(lnx_sched_getparam), [LNX_sched_setscheduler] = OWN(lnx_sched_setscheduler),
     [LNX_sched_getscheduler] = OWN(lnx_sched_getscheduler), [LNX_sched_get_priority_max] = OWN(lnx_sched_get_priority_max),

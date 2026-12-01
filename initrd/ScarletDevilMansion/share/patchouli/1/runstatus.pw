@@ -56,7 +56,7 @@ _EXIT_ and _SIGNAL_ are numbers, `-` for the one that does not apply. _FLAGS_ is
 First form: the program's own status, 128 plus the signal number after a signal, 124 after a time-out or an output cap, 126 or 127 when the program could not be started (127 when it was not found), 125 when `runstatus` itself was misused. Second form: 0 once every job has been run, whatever became of the programs; 125 when the manifest cannot be read.
 
 # EXAMPLES
-    runstatus /bin/false
+    runstatus /ScarletDevilMansion/bin/false
     runstatus -t 2 sleep 60
     runstatus -o /tmp/out.txt ./a.out one two
     runstatus -b /tmp/rig/manifest -w /tmp/rig/w -m build

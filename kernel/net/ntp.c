@@ -32,6 +32,7 @@
 #include "process.h"
 #include "random.h"
 #include "initcall.h"
+#include "syspaths.h"
 
 #define TAG "Sakuya"
 
@@ -369,9 +370,9 @@ static NtpZone load_zone(void) {
     zt.tz[0] = 0;
     zt.found = false;
     NtpZone z;
-    if (!cmdline_value("tz", zt.tz, sizeof zt.tz) || !zt.tz[0]) {   /* tz= on the command line wins over /etc/timezone, as init arranges for the C library */
+    if (!cmdline_value("tz", zt.tz, sizeof zt.tz) || !zt.tz[0]) {   /* tz= on the command line wins over /Hakurei/etc/timezone, as init arranges for the C library */
         zt.tz[0] = 0;
-        each_line("/etc/timezone", timezone_line, &zt);
+        each_line(GAP_TIMEZONE, timezone_line, &zt);               /* TouhouOS's own setting (a POSIX TZ string; Debian's /etc/timezone is a zone name) */
     }
     ntp_zone_parse(zt.tz, &z);                                      /* (a zone that is not understood is UTC, as in the C library) */
     return z;

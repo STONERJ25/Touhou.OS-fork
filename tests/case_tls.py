@@ -9,8 +9,10 @@ fetches the test CA over plain HTTP with fetch (which case_net.py covers). The s
 The test CA and the good certificates are made by the openssl command in WSL; the deliberately broken ones (expired, not yet
 valid, a bad signature, an unknown CA) by Python's cryptography, signed with that CA's key.
 
-Every https_get runs with --ca /tmp/ca.pem (no trust store is shipped). The guest clock may run slower than wall time: nothing
-here sleeps and then expects an effect. Run through the limiter: python tools/qemu-slot.py -- python tests/run_all.py tls_
+Every https_get runs with --ca /tmp/ca.pem. A guest starts without a default trust store whether or not the image ships one (Setup
+removes it, see there), so the results do not depend on the checkout; the checks of a default store put a known one in its place
+(one that does not hold the test CA: the caller's roots must replace it, not join it). The guest clock may run slower than wall time:
+nothing here sleeps and then expects an effect. Run through the limiter: python tools/qemu-slot.py -- python tests/run_all.py tls_
 """
 import datetime
 import gzip
@@ -103,6 +105,7 @@ class Pki:
         self.broken("badsig", now - day, now + 30 * day, corrupt=True)
         other_key = ec.generate_private_key(ec.SECP256R1())
         other = self.make(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Somebody Else's Root")]), other_key, other_key, None, now - day, now + 30 * day, ca=True)
+        (self.dir / "decoy-roots.pem").write_bytes(other.public_bytes(serialization.Encoding.PEM))     # a default store without the test CA
         self.broken("unknownca", now - day, now + 30 * day, issuer=(other, other_key))
         self.broken("selfsigned", now - day, now + 30 * day, self_signed=True)
 
@@ -307,8 +310,26 @@ class Setup:
         self.g = Guest(self.name, net="virtio-net-pci", root=True).__enter__()
         self.run("echo '10.0.2.2 tls.test wrong.test' >> /etc/hosts")
         out, rc = self.run(f"fetch -q -O /tmp/ca.pem http://10.0.2.2:{self.files.port}/ca.pem && grep -c BEGIN /tmp/ca.pem", timeout=120)
-        assert rc == 0 and "1" in out, out
+        assert rc == 0 and out.strip() == "1", out
+        # The tests must not depend on the build: an image made where assets/local/ssl/cacert.pem exists ships a default trust store,
+        # one made elsewhere does not. Every guest here starts without one (removed from this boot's memory: /Hakurei/etc is rebuilt
+        # from the initrd at every boot), and the checks that want a default store put a known one there (default_store).
+        out, rc = self.run("if [ -e /Hakurei/etc/ssl/cacert.pem ]; then rm -f /Hakurei/etc/ssl/cacert.pem && echo shipped; fi; "
+                           "test -e /Hakurei/etc/ssl/cacert.pem && echo store-left || echo store-gone")
+        assert rc == 0 and out.strip().endswith("store-gone"), out
+        if "shipped" in out:
+            print("     (the image ships a trust store: this guest runs without it)")
         return self
+
+    def default_store(self, name):
+        """makes a file of the PKI the guest's default trust store (/Hakurei/etc/ssl/cacert.pem); None: no default store"""
+        if name is None:
+            out, rc = self.run("rm -f /Hakurei/etc/ssl/cacert.pem; test -e /Hakurei/etc/ssl/cacert.pem && echo store-left || echo store-gone")
+            assert out.strip().endswith("store-gone"), out
+            return
+        out, rc = self.run(f"mkdir -p /Hakurei/etc/ssl && fetch -q -O /Hakurei/etc/ssl/cacert.pem http://10.0.2.2:{self.files.port}/{name} && "
+                           "grep -c BEGIN /Hakurei/etc/ssl/cacert.pem", timeout=120)
+        assert rc == 0 and out.strip() == "1", out
 
     def run(self, cmd, timeout=240):
         return self.g.run(cmd, timeout=timeout)
@@ -374,7 +395,8 @@ def tls_guest_handshakes():
 
 @test
 def tls_guest_refusals():
-    """fails closed (exit 3, a reason): wrong name, expired, not yet valid, unknown CA, self-signed, bad signature, no trust store, plain HTTP, a cut handshake, a stalling server; --insecure goes on, warning"""
+    """fails closed (exit 3, a reason): wrong name, expired, not yet valid, unknown CA, self-signed, bad signature, no trust store, plain HTTP, a cut handshake, a stalling server; --insecure goes on, warning;
+    a default store without the test CA refuses it, and --ca or $SSL_CERT_FILE replace that store"""
     if skip_reason():
         return
     with Setup("t-tls-refusals") as s:
@@ -408,8 +430,8 @@ def tls_guest_refusals():
                 out, rc = s.get(args)
                 assert rc == 3, (args, rc, out[-1500:])
                 assert reason in out, (args, reason, out[-1500:])
-            out, rc = s.run(f"https_get https://tls.test:{servers['ec'].port}/")                # no --ca, no /etc/ssl/cacert.pem
-            assert rc == 3 and "/etc/ssl/cacert.pem" in out and "--insecure" in out, out[-1500:]
+            out, rc = s.run(f"https_get https://tls.test:{servers['ec'].port}/")                # no --ca, no /Hakurei/etc/ssl/cacert.pem (Setup)
+            assert rc == 3 and "/Hakurei/etc/ssl/cacert.pem" in out and "--insecure" in out, out[-1500:]
             out, rc = s.run(f"SSL_CERT_FILE=/tmp/ca.pem https_get -q -o /tmp/x https://tls.test:{servers['ec'].port}/")
             assert rc == 0, out[-1500:]
             out, rc = s.run(f"https_get --insecure -o /tmp/x https://wrong.test:{servers['selfsigned'].port}/")
@@ -422,6 +444,16 @@ def tls_guest_refusals():
             assert rc == 3, out[-1500:]
             out, rc = s.run("ls /tmp/fail /tmp/fail.part 2>&1; echo listed")
             assert out.lower().count("no such") == 2, out
+            # a default store that does not hold the test CA (what a shipped Mozilla bundle is to it): refused, and the caller's roots,
+            # --ca or $SSL_CERT_FILE, replace that store instead of joining it
+            s.default_store("decoy-roots.pem")
+            out, rc = s.run(f"https_get https://tls.test:{servers['ec'].port}/")
+            assert rc == 3 and "does not lead to a trusted root" in out and "none of the 1 roots" in out, out[-1500:]
+            out, rc = s.get(f"-q -o /tmp/x https://tls.test:{servers['ec'].port}/")
+            assert rc == 0, out[-1500:]
+            out, rc = s.run(f"SSL_CERT_FILE=/tmp/ca.pem https_get -q -o /tmp/x https://tls.test:{servers['ec'].port}/")
+            assert rc == 0, out[-1500:]
+            s.default_store(None)
         finally:
             for v in servers.values():
                 v.stop()
@@ -468,7 +500,8 @@ def tls_guest_downloads():
 @test
 def tls_guest_fetch_wget():
     """fetch and wget over https: pages (plain, chunked, empty), redirects in all three directions, -i, -U and -H (one User-Agent, no Accept-Encoding),
-    wget's file names, a 404 (exit 8), no trust store and a name the certificate does not cover (exit 5), --cacert and $SSL_CERT_FILE, -k with its warning"""
+    wget's file names, a 404 (exit 8), no trust store and a name the certificate does not cover (exit 5), --cacert and $SSL_CERT_FILE (also replacing a default store
+    that lacks the CA), -k with its warning"""
     if skip_reason():
         return
     with Setup("t-tls-fetch") as s:
@@ -480,7 +513,7 @@ def tls_guest_fetch_wget():
         ca = "--cacert /tmp/ca.pem"
         want = hashlib.sha256(PAGE).hexdigest()
         try:
-            # no trust store was shipped: the verification cannot succeed, so nothing is fetched (wget's exit status 5)
+            # no default trust store (Setup removed a shipped one): the verification cannot succeed, so nothing is fetched (wget's exit status 5)
             out, rc = s.run(f"fetch -q {base}/page; echo rc=$?")
             assert "rc=5" in out and "no trusted root certificates" in out, out[-1500:]
 
@@ -497,6 +530,17 @@ def tls_guest_fetch_wget():
             for spelling in ("--ca /tmp/ca.pem", "--ca-certificate=/tmp/ca.pem"):
                 out, rc = s.run(f"fetch -q {spelling} {base}/page > /tmp/p; echo rc=$?; sha256sum /tmp/p")
                 assert "rc=0" in out and want in out, (spelling, out[-1500:])
+
+            # a default store without the test CA (as a shipped bundle is): refused (exit 5); every way of naming the roots replaces it
+            s.default_store("decoy-roots.pem")
+            out, rc = s.run(f"fetch -q {base}/page; echo rc=$?")
+            assert "rc=5" in out and "does not lead to a trusted root" in out and "none of the 1 roots" in out, out[-1500:]
+            for spelling in ("--cacert /tmp/ca.pem", "--ca /tmp/ca.pem", "--ca-certificate=/tmp/ca.pem"):
+                out, rc = s.run(f"fetch -q {spelling} {base}/page > /tmp/p; echo rc=$?; sha256sum /tmp/p")
+                assert "rc=0" in out and want in out, (spelling, out[-1500:])
+            out, rc = s.run(f"SSL_CERT_FILE=/tmp/ca.pem wget -q -O /tmp/p {base}/page; echo rc=$?; sha256sum /tmp/p")
+            assert "rc=0" in out and want in out, out[-1500:]
+            s.default_store(None)
 
             # redirects: http to https continues over TLS, https to http continues in the clear with the warning
             out, rc = s.run(f"fetch {ca} -O /tmp/p 'http://tls.test:{plain.port}/to-plain?{base}/page'; sha256sum /tmp/p")
@@ -564,8 +608,8 @@ def tls_guest_internet():
     files = Files(folder)
     try:
         with Guest("t-tls-internet", net="virtio-net-pci", root=True) as g:
-            out, rc = g.run(f"fetch -q -O /etc/ssl/cacert.pem http://10.0.2.2:{files.port}/roots.pem || "
-                            f"(mkdir -p /etc/ssl && fetch -q -O /etc/ssl/cacert.pem http://10.0.2.2:{files.port}/roots.pem)", timeout=180)
+            out, rc = g.run(f"fetch -q -O /Hakurei/etc/ssl/cacert.pem http://10.0.2.2:{files.port}/roots.pem || "
+                            f"(mkdir -p /Hakurei/etc/ssl && fetch -q -O /Hakurei/etc/ssl/cacert.pem http://10.0.2.2:{files.port}/roots.pem)", timeout=180)
             for url in ("https://example.com/", "https://www.wikipedia.org/"):
                 out, rc = g.run(f"https_get -v -o /tmp/page {url}", timeout=300)
                 assert rc in (0, 4), (url, out[-2500:])

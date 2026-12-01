@@ -20,12 +20,15 @@
 #include "linux.h"
 #include "irq.h"
 
+/* The native frame. winrun's fault handler copies it whole (192 bytes) from the alternate stack to the faulting thread's stack and returns through the copy
+ * (user/bin/winrun/seh.c, winrun_seh_signal): a change of its layout must be made there too. */
 typedef struct SigFrame {
     u64 restorer;           /* return address of the handler: user trampoline that issues SYS_sigreturn */
     TrapFrame saved;
     u32 saved_mask;
     u32 signo;
 } SigFrame;
+_Static_assert(sizeof(SigFrame) == 192, "winrun's fault handler copies the native signal frame as 192 bytes");
 
 static bool default_ignored(int sig) {
     return sig == SIGCHLD || sig == SIGCONT || sig == SIGWINCH;      /* the stop signals are not here: their default is to stop */
@@ -506,8 +509,8 @@ int signal_send_thread_info(Task *t, int sig, const SigInfo *info) {
 
 /* SA_NATIVE_FAULTS (a native sa_flags bit, 2026-11-29 for winrun's structured exception handling, docs/WINDOWS.md): the handler also runs for the program's own
  * faults, and it is called with rsi = the saved TrapFrame of its frame (what sigreturn restores: the handler may change it) and rdx = the fault address (CR2 of a
- * page fault, rip of another fault; 0 for a signal that was sent). The trap number and the error code are that TrapFrame's vector and error. */
-#define SA_NATIVE_FAULTS 0x4UL
+ * page fault, rip of another fault; 0 for a signal that was sent). The trap number and the error code are that TrapFrame's vector and error. The bit, and
+ * SA_NATIVE_ONSTACK (the frame on the alternate stack, below), are in shared/syscall.h. */
 
 /* A synchronous fault of the calling thread: the signal is aimed at that thread, with the default action. */
 void signal_force(Process *p, int sig) {
@@ -697,14 +700,17 @@ __attribute__((noinline)) static void signal_deliver_slow(TrapFrame *tf) {
                                                              * of the last one set up runs first (the signals pending together run highest number first) */
         }
 
-        /* Build the handler frame below the user's stack pointer (skipping the 128-byte red zone). */
+        /* Build the handler frame below the user's stack pointer (skipping the 128-byte red zone), or at the top of the thread's alternate stack for a handler
+         * with SA_NATIVE_ONSTACK when the thread does not run there already (2026-12-01: winrun's stack overflow; SYS_sigaltstack sets it). */
         SigFrame fr;
         fr.restorer = act->restorer;
         fr.saved = *tf;
         fr.saved_mask = (u32)(t->saved_mask_valid ? t->saved_mask : t->sig_blocked);     /* after sigsuspend the handler returns to the old mask */
         t->saved_mask_valid = false;
         fr.signo = (u32)sig;
-        u64 sp = ((tf->rsp - 128 - sizeof fr) & ~0xFUL) - 8;
+        u64 top = tf->rsp - 128;
+        if ((act->flags & SA_NATIVE_ONSTACK) && t->alt_size && !(tf->rsp >= t->alt_sp && tf->rsp - t->alt_sp < t->alt_size)) top = t->alt_sp + t->alt_size;
+        u64 sp = ((top - sizeof fr) & ~0xFUL) - 8;
         if (copy_to_user((void *)sp, &fr, sizeof fr)) {
             klog("Eiki", "'%s' (pid %d): signal frame is unreachable -- exorcised", p->name, p->pid);
             process_exit(SIGSEGV);

@@ -6,15 +6,17 @@ PROMPT = test_shell.PROMPT
 
 # (command, substring that must appear, expected exit status or None)
 CHECKS = [
-    ("ls -l /bin/eiki /bin/su /bin/passwd", "-rwsr-xr-x", 0),
-    ("ls -l /bin/sudo", "eiki", 0),
-    ("ls -l /Hakurei/etc/shadow", "-rw-------", 0),
-    ("cat /Hakurei/etc/shadow", "Permission denied", 1),
+    ("cd /ScarletDevilMansion/bin && ls -l eiki su passwd", "-rwsr-xr-x", 0),
+    ("ls -l /ScarletDevilMansion/bin/sudo", "eiki", 0),
+    ("ls -l /ScarletDevilMansion/sbin/pwcheck", "-rwsr-xr-x", 0),
+    ("ls -l /etc/shadow", "-rw-------", 0),
+    ("cat /etc/shadow", "Permission denied", 1),
+    ("ls -l /Hakurei/etc/sudoers", "-rw-r--r--", 0),                               # eiki's list lives with TouhouOS's own settings
     ("sudo id", "reimu is not in the sudoers file. This incident will be reported to Eiki.", 1),
     ("dmesg | grep Eiki", "reimu tried to borrow root's power and was refused", 0),
     ("su marisa -c id", "uid=1001(marisa) gid=1001(marisa) groups=1001(marisa),100(shrine)", 0),
     ("su marisa -c 'sudo id'", "uid=0(root) gid=0(root)", 0),
-    ("su marisa -c 'sudo cat /Hakurei/etc/shadow'", "root:!:", 0),
+    ("su marisa -c 'sudo cat /etc/shadow'", "root:!:", 0),
     ("su marisa -c 'whoami; echo $HOME; echo $SUDO_USER'", "marisa\n/HumanVillage/marisa", 0),
     ("su nobodyhome -c id", "does not exist", 1),
     ("su sumireko -c id", "uid=1003(sumireko) gid=1003(sumireko) groups=1003(sumireko)", 0),
@@ -54,7 +56,7 @@ def accounts():
 
 ADMIN_CHECKS = [
     ("su marisa -c 'sudo adduser -L -c \"Patchouli Knowledge\" patchouli'", "patchouli joins the Human Village (uid 1004)", 0),
-    ("grep ^patchouli /etc/passwd", "patchouli:x:1004:1004:Patchouli Knowledge:/HumanVillage/patchouli:/bin/gapsh", 0),
+    ("grep ^patchouli /etc/passwd", "patchouli:x:1004:1004:Patchouli Knowledge:/HumanVillage/patchouli:/ScarletDevilMansion/bin/gapsh", 0),
     ("grep ^shrine /etc/group", "patchouli", 0),                                   # a new resident gets a seat
     ("ls -ld /HumanVillage/patchouli", "patchouli patchouli", 0),
     ("su marisa -c 'sudo grep ^patchouli /etc/shadow'", "patchouli:!:", 0),         # created locked
@@ -123,7 +125,7 @@ def accounts_passwords():
         vm.expect(PROMPT, timeout=30)
 
         # the stored value is a salted hash, never the plain text
-        out, _ = test_shell.run(vm, "su marisa -c 'sudo cat /Hakurei/etc/shadow' | grep ^reimu")
+        out, _ = test_shell.run(vm, "su marisa -c 'sudo cat /etc/shadow' | grep ^reimu")
         assert "reimu:$gap$" in out, out
         assert "secret" not in out, out
         assert "secret" not in vm.text(), "getpass must not echo what was typed"

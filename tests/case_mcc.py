@@ -284,8 +284,8 @@ def mcc_on_guest():
     extra = {f"mcc-src/{n}.c": GUEST_DIR / f"{n}.c" for n in guest_programs()}
     with boot_with(extra, "t-mcc-guest") as vm:
         vm.expect(U.PROMPT, timeout=300)
-        out, rc = U.run(vm, "mcc --version; cc --version; mld --help 2>&1 | head -2; mar 2>&1 | head -1; ls -l /bin/cc /bin/mld /bin/mar", timeout=60)
-        assert "Marisa" in out and out.count("mcc 0.1") >= 2 and "/bin/mld" in out, out
+        out, rc = U.run(vm, "mcc --version; cc --version; mld --help 2>&1 | head -2; mar 2>&1 | head -1; ls -l /ScarletDevilMansion/bin/cc /ScarletDevilMansion/bin/mld /ScarletDevilMansion/bin/mar", timeout=60)
+        assert "Marisa" in out and out.count("mcc 0.1") >= 2 and "/ScarletDevilMansion/bin/mld" in out, out
         failures = guest_run_all(vm, guest_programs())
         # errors on the guest: the exit status and the message
         out, rc = U.run(vm, "echo 'int main(void) { return nope; }' > /tmp/bad.c; mcc /tmp/bad.c -o /tmp/bad; echo rc=$?; ls /tmp/bad 2>&1", timeout=60)
@@ -300,7 +300,7 @@ def mcc_on_guest():
 
 SELFHOST_STEPS = (
     "cd /ScarletDevilMansion/src/mcc && "
-    "/bin/mcc main.c -o /tmp/mcc2g && echo built-2g && "
+    "/ScarletDevilMansion/bin/mcc main.c -o /tmp/mcc2g && echo built-2g && "
     "/tmp/mcc2g main.c -o /tmp/mcc3 && echo built-3 && "
     "cmp /tmp/mcc2g /tmp/mcc3 && echo same-2g-3 && "
     "cmp /mcc-tests/mcc2 /tmp/mcc3 && echo same-host-2-and-3"
@@ -330,8 +330,8 @@ def mcc_selfhost():
                 except AssertionError as e:
                     failures.append(str(e))
             # the clang-built compiler and stage 3 write the very same object files and executables
-            out, rc = U.run(vm, "cd /tmp && for n in algo crypt structs varargs; do /bin/mcc -c /mcc-src/$n.c -o $n.a.o && /tmp/mcc3 -c /mcc-src/$n.c -o $n.b.o "
-                                "&& cmp $n.a.o $n.b.o && /bin/mcc /mcc-src/$n.c -o $n.a && /tmp/mcc3 /mcc-src/$n.c -o $n.b && cmp $n.a $n.b || echo DIFFERENT $n; done; echo checked", timeout=600)
+            out, rc = U.run(vm, "cd /tmp && for n in algo crypt structs varargs; do /ScarletDevilMansion/bin/mcc -c /mcc-src/$n.c -o $n.a.o && /tmp/mcc3 -c /mcc-src/$n.c -o $n.b.o "
+                                "&& cmp $n.a.o $n.b.o && /ScarletDevilMansion/bin/mcc /mcc-src/$n.c -o $n.a && /tmp/mcc3 /mcc-src/$n.c -o $n.b && cmp $n.a $n.b || echo DIFFERENT $n; done; echo checked", timeout=600)
             if "DIFFERENT" in out or "checked" not in out:
                 failures.append("stage 3 and the clang-built mcc disagree:\n" + out)
     assert not failures, "\n\n".join(failures)
@@ -349,7 +349,7 @@ def mcc_kappabox():
     rc, so, se = U.host("mcc", [*inc, *srcs, "build/gen/kappabox_table.c", *U.syslibs(), "-o", "build/mcc-out/kappabox"], timeout=600)
     assert rc == 0, so + se
     failures = []
-    with boot_with({"bin/kappabox": U.OUT / "kappabox"}, "t-mcc-kappabox") as vm:
+    with boot_with({"ScarletDevilMansion/bin/kappabox": U.OUT / "kappabox"}, "t-mcc-kappabox") as vm:
         vm.expect(U.PROMPT, timeout=300)
         for cmd, expect, status in test_shell.CHECKS:
             try:
@@ -381,13 +381,13 @@ def mld_relinks_clang():
     extra = {f"mcc-tests/{n}-mld": p for n, p in progs.items()}
     with boot_with(extra, "t-mld") as vm:
         vm.expect(U.PROMPT, timeout=300)
-        out1, rc1 = U.run(vm, "/bin/hello one two", timeout=60)
+        out1, rc1 = U.run(vm, "/ScarletDevilMansion/bin/hello one two", timeout=60)
         out2, rc2 = U.run(vm, "/mcc-tests/hello-mld one two", timeout=60)
         assert rc1 == rc2 == 0, (rc1, rc2)
         # the first line carries the pid and uid, argv[0] is the program's own name: compare the rest
         rest = lambda text: [ln for ln in text.splitlines()[1:] if "argv[0]" not in ln]
         assert rest(out1) == rest(out2) and len(rest(out2)) == 2 and "uid=1000" in out2.splitlines()[0], (out1, out2)
-        out3, rc3 = U.run(vm, "/bin/fstest 2>&1 | tail -3", timeout=240)
+        out3, rc3 = U.run(vm, "/ScarletDevilMansion/bin/fstest 2>&1 | tail -3", timeout=240)
         out4, rc4 = U.run(vm, "/mcc-tests/fstest-mld 2>&1 | tail -3", timeout=240)
         assert out3 == out4, (out3, out4)
 
@@ -403,7 +403,7 @@ def mcc_libgap():
     env_root = U.wsl_path(ROOT / "build" / "mcc-root2")
     r = wslcap.run(["env", f"MCC_ROOT={env_root}", U.wsl_path(U.HOST / "mcc"), "user/bin/utest.c", *U.syslibs(), "-o", "build/mcc-out/utest"], capture_output=True, text=True, cwd=ROOT)
     assert r.returncode == 0, r.stdout + r.stderr
-    esp = U.make_esp("t-mcc-libgap", {"bin/utest": U.OUT / "utest"})
+    esp = U.make_esp("t-mcc-libgap", {"ScarletDevilMansion/bin/utest": U.OUT / "utest"})
     with Qemu(cmdline="utest", name="t-mcc-libgap", esp=esp) as vm:
         vm.expect(r"UTEST (PASS|FAIL)", timeout=240)
         text = vm.text()
@@ -461,8 +461,8 @@ def mcc_userland():
     for kind in ("bin", "sbin"):
         for p in sorted((ROOT / "build" / "mcc-user" / kind).glob("*")):
             if p.is_file():
-                repl[f"{kind}/{p.name}"] = p
-    assert len(repl) >= 40 and "sbin/init" in repl and "bin/gapsh" in repl and "bin/fairyd" in repl, sorted(repl)
+                repl[f"ScarletDevilMansion/{kind}/{p.name}"] = p          # where tools/build.py installs them
+    assert len(repl) >= 40 and all(f"ScarletDevilMansion/{p}" in repl for p in ("sbin/init", "bin/gapsh", "bin/fairyd")), sorted(repl)
     esp = U.make_esp("t-mcc-userland", repl)
     # 1. the desktop: compositor, wallpaper, panel
     with Qemu(cmdline="", name="t-mcc-userland", esp=esp, mem="768M") as vm:

@@ -23,8 +23,8 @@ A word is a run of characters that are not white space.
 When exactly one count is requested for one file only the bare number is printed.
 
 # EXAMPLES
-    wc -l /Hakurei/etc/passwd
-    ls /bin | wc -l
+    wc -l /etc/passwd
+    ls /ScarletDevilMansion/bin | wc -l
     echo "naïve" | wc -m -c
 
 # EXIT STATUS

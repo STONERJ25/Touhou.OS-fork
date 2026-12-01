@@ -41,7 +41,7 @@ TABLE = [
     ("js -e 'function* g() { yield 1; yield 2 } console.log([...g()], Object.entries({ a: 1 }))'", "=[ 1, 2 ] [ [ 'a', 1 ] ]", 0),
     # --- programs, arguments, standard input and output
     ("""printf 'console.log("hi", process.argv.slice(2).join());\\n' > /tmp/a.js; js /tmp/a.js x y""", "=hi x,y", 0),
-    ("""printf '#!/bin/js\\nconsole.log("shebang");\\n' > /tmp/sb.js; js /tmp/sb.js""", "=shebang", 0),
+    ("""printf '#!/ScarletDevilMansion/bin/js\\nconsole.log("shebang");\\n' > /tmp/sb.js; js /tmp/sb.js""", "=shebang", 0),
     ("js -p 'process.argv.length' a b c", "=4", 0),
     ("""printf 'one\\ntwo\\n' | js -e 'var l; while ((l = readLine()) !== null) print(l.toUpperCase())'""", "=ONE\nTWO", 0),
     ("""printf 'a b c' | js -p 'readStdin().split(" ").length'""", "=3", 0),
@@ -83,7 +83,7 @@ TABLE = [
     ("""js -m 8 -e 'var a = []; try { for (;;) a.push(new Array(1e5).fill(1)); } catch (e) { a = null; console.log("caught", e.name); }'""", "=caught RangeError", 0),
     ("js -e 'function f() { return f() + 1 } try { f() } catch (e) { console.log(e.name) }'", "=RangeError", 0),
     # --- the toolbox and the manual
-    ("ls -l /bin/js", "kappabox", 0),
+    ("ls -l /ScarletDevilMansion/bin/js", "kappabox", 0),
     ("kappabox --list | grep -w js", "js", 0),
     ("patchouli js | head -6", "JavaScript", 0),
     ("patchouli --check-all", "0 problems", 0),

@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ] && ! grep -q '^kappad:' /etc/passwd; then
+    useradd --system --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin kappad
+fi
+echo "kappa-daemon postinst: $(grep '^kappad:' /etc/passwd)"

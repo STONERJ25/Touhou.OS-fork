@@ -177,7 +177,7 @@ typedef struct {
     int throttle_fails;                 /* wrong passwords from one address within a minute before it is turned away for a minute (0: never) */
     int fail_delay_ms;                  /* the wait before a wrong password is answered */
     int handshake_ms, stall_ms;
-    const char *passwd_path;            /* /etc/vnc.passwd */
+    const char *passwd_path;            /* /Hakurei/etc/vnc.passwd */
     const char *keep_path;              /* the copy on the HUMANVILLAGE volume, NULL: none */
     const char *fairy_socket;           /* /tmp/fairy/fairyd.sock */
     const char *vinput_path;            /* /dev/vinput */

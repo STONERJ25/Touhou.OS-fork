@@ -106,18 +106,22 @@ int main(int argc, char **argv, char **envp) {
         for (const char *o = argv[i] + 1; *o; o++) {
             if (*o == 'l') login = 1;
             else if (*o == 'i') force_interactive = 1;
-            else if (*o == 'c') { if (i + 1 < argc) command = argv[++i]; else { fprintf(stderr, "gapsh: -c needs an argument\n"); return 2; } break; }
+            else if (*o == 'c') {
+                if (i + 1 < argc && !strcmp(argv[i + 1], "--")) i++;           /* `sh -c -- CMD`: "--" ends the options (POSIX), as dpkg and its pager write it */
+                if (i + 1 < argc) command = argv[++i]; else { fprintf(stderr, "gapsh: -c needs an argument\n"); return 2; }
+                break;
+            }
             else if (*o == 's' || *o == 'e' || *o == 'x') { }
             else { fprintf(stderr, "gapsh: unknown option -%c\n", *o); return 2; }
         }
     }
 
     vars_init(envp);
-    if (!var_get("PATH")) { var_set("PATH", "/bin:/sbin:/usr/bin"); var_export("PATH"); }
+    if (!var_get("PATH")) { var_set("PATH", "/ScarletDevilMansion/bin:/ScarletDevilMansion/sbin:/usr/bin:/usr/sbin"); var_export("PATH"); }
     if (!var_get("HOME")) { var_set("HOME", "/"); var_export("HOME"); }
     char cwd[PATH_MAX];
     if (getcwd(cwd, sizeof cwd)) { var_set("PWD", cwd); var_export("PWD"); }
-    var_set("SHELL", "/bin/gapsh");
+    var_set("SHELL", "/ScarletDevilMansion/bin/gapsh");
     var_set("IFS", " \t\n");
     exec_init();
 
@@ -156,7 +160,7 @@ int main(int argc, char **argv, char **envp) {
     g_npos = 0;
 
     if (login || g_interactive) {
-        if (login) source_if_exists("/etc/profile");
+        if (login) source_if_exists("/Hakurei/etc/profile");          /* TouhouOS's own: a distribution's /etc/profile is for sh and bash */
         const char *home = var_get("HOME");
         if (home) {
             char *rc = xasprintf("%s/.gaprc", home);

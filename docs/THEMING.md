@@ -37,18 +37,31 @@ Kernel releases are named after Touhou game titles in release order: 0.1 *Story 
 
 ## Filesystem
 
-Thematic directories are real; conventional POSIX names are symlinks to them.
+**The thematic names are TouhouOS's own; the conventional names belong to a Linux distribution** (since 2026-11-30, phase 1A of
+[UNIFIED_ROOT.md](UNIFIED_ROOT.md); until then the thematic directories were real and `/etc` and `/usr` were links to them). Everything
+TouhouOS ships lives under a thematic name, where no distribution ever writes: its programs in `/ScarletDevilMansion/bin` and
+`/ScarletDevilMansion/sbin`, its own settings in `/Hakurei/etc`. `/usr`, `/bin`, `/sbin`, `/lib` and `/lib64` are laid out as Ubuntu's
+merged `/usr` lays them out, so that a distribution can be unpacked into `/` (phase 1B) without meeting a file of ours. Two places are shared
+rather than owned and stay links: `/home` and `/tmp`. `/etc` is a real directory with the files every program reads in the formats of
+Linux (rule 4 of UNIFIED_ROOT.md). `kernel/fs/layout.c` makes the whole skeleton, links included, at every start.
 
-| Path | Meaning | Conventional alias |
+| Path | Meaning | Conventional name |
 |------|---------|--------------------|
-| `/Hakurei` | system configuration and shrine records | `/etc` -> `/Hakurei/etc` |
-| `/HumanVillage` | user home directories | `/home` |
-| `/ScarletDevilMansion` | installed applications, libraries, docs (Patchouli's library) | `/usr` |
+| `/Hakurei/etc` | TouhouOS's own settings: `profile`, `sudoers`, `timezone`, `network.conf`, `update.conf`, `ssh/`, `ssl/`, `update/pubkey` | |
+| `/HumanVillage` | user home directories | `/home` -> `HumanVillage` |
+| `/ScarletDevilMansion` | TouhouOS's programs (`bin`, `sbin`), libraries, the compiler's headers, docs (Patchouli's library) | |
 | `/YoukaiMountain` | devices and news (Kappa workshop, Bunbunmaru) | |
-| `/BambooForest` | temporary files (you get lost in there) | `/tmp` |
+| `/BambooForest` | temporary files (you get lost in there) | `/tmp` -> `BambooForest` |
 | `/Netherworld` | trash: `trash` and the Explorer's Delete send files here; `rm` deletes for good | |
 | `/.boundary` | hidden system metadata | |
-| `/bin`, `/dev`, `/proc`, `/sys` | as usual | |
+| `/etc` | the shared files: `passwd`, `group`, `shadow`, `hostname`, `hosts`, `resolv.conf`, `motd`, `os-release` | (a real directory) |
+| `/usr` | a distribution's; without one only `/usr/bin/sh` and `/usr/bin/env` (links to TouhouOS's `gapsh` and `env`, for scripts that name them) | (a real directory) |
+| `/bin`, `/sbin`, `/lib`, `/lib64` | a distribution's | links to `usr/bin`, `usr/sbin`, `usr/lib`, `usr/lib64` |
+| `/dev`, `/proc`, `/sys`, `/mnt`, `/root`, `/var` | as usual | |
+
+The native `PATH` is `/ScarletDevilMansion/bin:/ScarletDevilMansion/sbin:/usr/bin:/usr/sbin`: TouhouOS's tools first, a distribution's after
+them. A program of ours names another by its full thematic path (`/ScarletDevilMansion/bin/gapsh`, never `/bin/sh`), and our own scripts
+start with `#!/ScarletDevilMansion/bin/gapsh`.
 
 ## People
 
@@ -61,7 +74,7 @@ Prompt: `reimu@gensokyo ~ $`. See [ACCOUNTS.md](ACCOUNTS.md).
 
 - Page fault in kernel: `BOUNDARY VIOLATION: ...`; any fatal kernel error: `*** INCIDENT: KERNEL PANIC ***` plus a quip that
   matches the fault (null pointer, stack overflow, out of memory, ...). The register dump and backtrace always follow.
-- `sudo` (it is called `eiki`) for someone not in `/etc/sudoers`: `reimu is not in the sudoers file. This incident will be reported to Eiki.`
+- `sudo` (it is called `eiki`) for someone not in `/Hakurei/etc/sudoers`: `reimu is not in the sudoers file. This incident will be reported to Eiki.`
   and a line `[Eiki] reimu tried to borrow root's power and was refused` in the kernel log.
 - A wrong password at the login screen: the card shakes its head, "Login incorrect / Eiki has made a note of it."
 - `init` logs in the voice of the shrine: `the shrine opens for the day`, `reimu left the shrine; the gate closes behind them`.

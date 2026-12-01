@@ -10,7 +10,7 @@ in, and what stops them stepping on each other.
 |------------|------|----------------------------------------------------------------------|
 | `root`     | 0    | Yukari Yakumo, the boundary itself. Locked: nobody logs in as root.  |
 | `reimu`    | 1000 | Reimu Hakurei, the default resident (autologin, no password)         |
-| `marisa`   | 1001 | Marisa Kirisame; in `/etc/sudoers`: she borrows everything anyway    |
+| `marisa`   | 1001 | Marisa Kirisame; in `/Hakurei/etc/sudoers`: she borrows everything anyway |
 | `sakuya`   | 1002 | Sakuya Izayoi                                                        |
 | `sumireko` | 1003 | Sumireko Usami, an outsider: no seat at the shrine (see below)       |
 
@@ -19,7 +19,7 @@ Group `shrine` (gid 100) is the *seat* group: members may use the display and in
 desktop) and may restart or power off the machine. Everyone except Sumireko is a member.
 
 The default accounts have **empty passwords** so the system boots straight into a usable desktop; set real ones with
-`passwd` (see below). `/etc` lives in the in-memory root filesystem and is rebuilt from the initrd on every boot; when a
+`passwd` (see below). `/etc` (and `/Hakurei/etc`, TouhouOS's own settings) live in the in-memory root filesystem and are rebuilt from the initrd on every boot; when a
 HUMANVILLAGE volume is mounted, `passwd`, `shadow` and `group` (with the host name, the time zone and the network and update
 settings) are also kept on it in `/HumanVillage/.system/etc` and put back by `init` before anyone logs in, so passwords and
 accounts survive a restart. Without a volume they last until the next restart, as the homes do. See "Kept across restarts" below
@@ -33,7 +33,13 @@ and [PERSISTENT_ETC.md](PERSISTENT_ETC.md).
   SHA-256 over salt and password. An **empty** hash means "no password needed", `!` means the account is locked.
   This is a single salted SHA-256: enough to keep the residents out of each other's accounts, not a defence against
   an attacker with a copy of the file and time. It does not pretend to be more.
-* `/etc/sudoers` -- one rule per line: `name`, `name NOPASSWD`, `%group`, `%group NOPASSWD`, `ALL`; `#` starts a comment.
+* `/Hakurei/etc/sudoers` -- one rule per line: `name`, `name NOPASSWD`, `%group`, `%group NOPASSWD`, `ALL`; `#` starts a comment.
+  It lives with TouhouOS's own settings, not in `/etc`, because a distribution's `sudo` reads `/etc/sudoers` in another format
+  ([UNIFIED_ROOT.md](UNIFIED_ROOT.md), rule 4).
+
+`passwd`, `group` and `shadow` are in `/etc`, in the formats of Linux, because every program reads them (a Linux program through glibc
+too). The login shell of the shipped accounts and the default of `adduser` is `/ScarletDevilMansion/bin/gapsh`: since 2026-11-30 TouhouOS's
+programs live in `/ScarletDevilMansion/bin` and `/ScarletDevilMansion/sbin`, and `/bin` is a link to `usr/bin`, a distribution's.
 
 ## Kept across restarts
 
@@ -46,6 +52,17 @@ mounted read-only after an unclean shutdown) the tool says that the change lasts
 At boot `init` checks every kept file before it replaces the initrd default; a damaged one is skipped with one line in the log
 (`[Keine] /HumanVillage/.system/etc/passwd is damaged (line 2: ...): Keine falls back to the initrd default`). Each file falls
 back on its own, so a damaged `shadow` brings back the default (empty) passwords of the residents.
+
+The volume keeps TouhouOS's own shells in the spelling of the systems from before the programs moved, `/bin/gapsh` (since 2026-12-01, the
+lead's rule after the review's F3 and F4): whatever writes `passwd` to the volume (`adduser`, `deluser`, `sudo etckeep save passwd`) writes
+`/ScarletDevilMansion/bin/NAME` as `/bin/NAME` when `/bin/NAME` does not exist, so an update that is rolled back to such a system still lets
+everyone log in. `init` reads them back on the way into `/etc/passwd`: `/bin/NAME` or `/sbin/NAME` becomes `/ScarletDevilMansion/bin/NAME`
+(`sbin`) when `/bin/NAME` does not exist and TouhouOS's program does (`etc_migrate()` in `user/libc/src/etcstore.c`), with one line
+(`[Keine] /HumanVillage/.system/etc/passwd names 4 of TouhouOS's shells as /bin/NAME, the spelling an older build reads: /etc/passwd has them
+in /ScarletDevilMansion`). Any other shell stays as written: `adduser -s /bin/bash` gets the distribution's bash (it logs in once a distribution
+is installed), and `/bin/sh` stays `/bin/sh` (TouhouOS's fallback to gapsh, or the distribution's dash). A copy kept by such an older system
+is read the same way. `shadow` and `group` need nothing: their contents name no programs. Tests: `accounts_persist_before_the_move` in
+`tests/case_etc.py`, `review_unify_bin_bash_shell_kept` in `tests/case_review_unify.py`.
 
 The kept `shadow` stays root's although FAT stores no permissions: the FAT driver presents a top-level `.system` directory as
 root's with modes 0700/0600 on every mount, so `ls /HumanVillage/.system` and `cat /HumanVillage/.system/etc/shadow` are refused
@@ -71,7 +88,7 @@ entries but only the entry's owner, the directory's owner or root remove or rena
 * `login` -- asks for a name and password on the console, drops privileges and becomes the resident's login shell.
 * `su [-c command] [user]` -- become another user (root by default). Setuid root. No password for accounts that have
   none, otherwise three tries.
-* `eiki` (and `sudo`, a link to it) -- run a command as root or another user, if `/etc/sudoers` allows it. Anyone
+* `eiki` (and `sudo`, a link to it) -- run a command as root or another user, if `/Hakurei/etc/sudoers` allows it. Anyone
   else gets the traditional answer: *"reimu is not in the sudoers file. This incident will be reported to Eiki."*
   and a line in the kernel log (`[Eiki] reimu tried to borrow root's power and was refused`). Setuid root.
 * `passwd [user]` -- change a password (asks for the current one first if there is one). Leaving the new password
@@ -83,7 +100,7 @@ entries but only the entry's owner, the directory's owner or root remove or rena
 
 ## The door: how init lets people in
 
-`/sbin/init` decides who is at the console and what they get:
+`/ScarletDevilMansion/sbin/init` decides who is at the console and what they get:
 
 1. **Autologin** (the default): `reimu`'s desktop opens straight away, as before.
 2. **Ask at the door**, with `login` on the kernel command line (or `autologin=none`): on a machine with a display
@@ -111,7 +128,7 @@ row) `init` falls back to the text prompt for good, so the machine is never left
 *Start -> Lock screen*, the desktop menu, or **Super+L** runs `hakurei-lock`: a full-screen window flagged `FW_LOCK`
 that the window server treats as the only thing on the machine. While it exists no other window can take the keyboard,
 every shortcut (Alt+Tab, Ctrl+Alt+T, the launcher) is switched off, and nothing is drawn in front of it. It shows the
-resident's avatar and a password field; the password is checked by `/sbin/pwcheck`, a tiny setuid-root helper that
+resident's avatar and a password field; the password is checked by `/ScarletDevilMansion/sbin/pwcheck`, a tiny setuid-root helper that
 answers only for the user who runs it (so the lock itself never reads `/etc/shadow`). A wrong password shakes the card
 and shuts the gate for a moment; an account without a password just needs *Enter*.
 

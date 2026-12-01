@@ -10,6 +10,7 @@
 #include "numbers.h"
 #include "netabi.h"
 #include "ext4.h"
+#include "filelock.h"
 
 static inline Process *me(void) { return current->proc; }
 
@@ -394,6 +395,20 @@ long lnx_flistxattr(TrapFrame *tf) { return (int)A0(tf) < 0 ? -EBADF : listxattr
 /* posix_fadvise and msync are hints: the page cache and the write-back do not exist, so there is nothing to advise or flush. */
 long lnx_hint(TrapFrame *tf) { (void)tf; return 0; }
 
+/* fsync(fd) and fdatasync(fd) (fsync(2)): the filesystem of the file writes back what it holds for it (VNodeOps.sync: ext4 commits its journal, which on this
+ * driver covers the whole volume; FAT writes the file's clusters and its directory entry); a filesystem without the operation keeps nothing back (tmpfs).
+ * EBADF for a descriptor that is not open, EINVAL for one with no file behind it (a pipe or a socket), as Linux answers. fdatasync is fsync here: the metadata a
+ * fdatasync could leave out is committed with the rest anyway. */
+long lnx_fsync(TrapFrame *tf) {
+    File *f = fd_get_ref(me(), (int)A0(tf));
+    if (!f) return -EBADF;
+    long rc = 0;
+    if (!f->vn) rc = -EINVAL;
+    else if (f->vn->ops && f->vn->ops->sync) rc = f->vn->ops->sync(f->vn);
+    file_put(f);
+    return rc;
+}
+
 long lnx_getpgrp(TrapFrame *tf) { (void)tf; return me()->pgid; }
 
 long lnx_getsid(TrapFrame *tf) {
@@ -402,20 +417,41 @@ long lnx_getsid(TrapFrame *tf) {
     return t && t->state != PROC_ZOMBIE ? t->sid : -ESRCH;
 }
 
+/* flock(fd, op): the whole file for the open file (flock(2)), in the table the native flock uses too (kernel/fs/filelock.c). */
+long lnx_flock(TrapFrame *tf) { return filelock_flock(me(), (int)A0(tf), (int)A1(tf)); }
+
+/* sync_file_range(fd, offset, nbytes, flags): a hint about writing back part of a file, which dpkg gives for every file it unpacks before it calls fsync. The answers
+ * are sync_file_range(2)'s, in Linux's order (tests/linux/src/apt_calls.c): a descriptor that is not open is EBADF before anything else; unknown flags, a negative
+ * offset or length, or a range past the largest offset are EINVAL; a file that is not a regular file, a directory, a block device or a symbolic link (a pipe, a
+ * socket, a character device) is ESPIPE. Then the call succeeds, as fsync does in this personality today: when fsync learns to wait for a volume (the ext4
+ * journal's work), this hint should follow it. */
+#define LNX_SYNC_FILE_RANGE_FLAGS 7u                /* WAIT_BEFORE 1, WRITE 2, WAIT_AFTER 4 */
+long lnx_sync_file_range(TrapFrame *tf) {
+    File *f = fd_get_ref(me(), (int)A0(tf));
+    if (!f) return -EBADF;
+    s64 off = (s64)A1(tf), n = (s64)A2(tf);
+    u32 mode = f->vn ? f->vn->mode : 0;
+    long rc = 0;
+    if (((u32)A3(tf) & ~LNX_SYNC_FILE_RANGE_FLAGS) || off < 0 || n < 0 || (u64)off + (u64)n > 0x7fffffffffffffffull) rc = -EINVAL;     /* flags is an unsigned int */
+    else if (!S_ISREG(mode) && !S_ISDIR(mode) && !S_ISBLK(mode) && !S_ISLNK(mode)) rc = -ESPIPE;
+    file_put(f);
+    return rc;
+}
+
 /* ------------------------------------------------------------------ fcntl */
 
-#define LNX_F_GETLK  5
+#define LNX_F_GETLK  5                      /* the record locks: Linux's numbers and struct flock are the native ones (shared/abi.h), one table for both (kernel/fs/filelock.c) */
 #define LNX_F_SETLK  6
 #define LNX_F_SETLKW 7
-#define LNX_F_UNLCK  2
-#define LNX_F_OFD_GETLK  36                 /* L3: open file description locks: advisory like the others, so they always succeed */
+#define LNX_F_OFD_GETLK  36                 /* open file description locks: owned by the open file, not the process */
 #define LNX_F_OFD_SETLK  37
 #define LNX_F_OFD_SETLKW 38
 #define LNX_F_ADD_SEALS  1033               /* L3: memfd seals are accepted and not enforced; no seal is ever reported */
 #define LNX_F_GET_SEALS  1034
 
-/* fcntl(fd, cmd, arg): the native commands (duplicate, descriptor flags, status flags) and what a shell adds: a close-on-exec duplicate, and the advisory record locks, which
- * always succeed here (nothing else can compete for a lock on a system whose programs share no files across machines). */
+/* fcntl(fd, cmd, arg): the native commands (duplicate, descriptor flags, status flags) and what a shell adds: a close-on-exec duplicate; and the advisory record locks of
+ * fcntl(2), the process's and the open file's, in the table the native calls share (kernel/fs/filelock.c; until 2026-12-01 they always succeeded here, which dpkg's
+ * locks of /var/lib/dpkg cannot live with once two programs meet there). */
 long lnx_fcntl(TrapFrame *tf) {
     int fd = (int)A0(tf);
     switch ((int)A1(tf)) {
@@ -427,13 +463,10 @@ long lnx_fcntl(TrapFrame *tf) {
         if (n < 0) file_put(f);
         return n;
     }
-    case LNX_F_GETLK: case LNX_F_OFD_GETLK: {
-        if (!fd_get(me(), fd)) return -EBADF;
-        short unlocked = LNX_F_UNLCK;
-        return copy_to_user((void *)A2(tf), &unlocked, sizeof unlocked);        /* l_type is the first member of struct flock */
-    }
-    case LNX_F_SETLK: case LNX_F_SETLKW: case LNX_F_OFD_SETLK: case LNX_F_OFD_SETLKW:
-        return fd_get(me(), fd) ? 0 : -EBADF;
+    case LNX_F_GETLK: case LNX_F_SETLK: case LNX_F_SETLKW:
+        return filelock_fcntl(me(), fd, (int)A1(tf), false, A2(tf));
+    case LNX_F_OFD_GETLK: case LNX_F_OFD_SETLK: case LNX_F_OFD_SETLKW:
+        return filelock_fcntl(me(), fd, (int)A1(tf) - LNX_F_OFD_GETLK + F_GETLK, true, A2(tf));
     case LNX_F_ADD_SEALS: case LNX_F_GET_SEALS:
         return fd_get(me(), fd) ? 0 : -EBADF;
     case LNX_F_GETPIPE_SZ: case LNX_F_SETPIPE_SZ: {                 /* a pipe holds 16 KiB and its size cannot change; anything else is not a pipe */

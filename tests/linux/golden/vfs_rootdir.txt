@@ -1,0 +1,7 @@
+bin in a listing of /: getdents says a symbolic link, lstat says a symbolic link
+home in a listing of /: getdents says a directory, lstat says a directory
+tmp in a listing of /: getdents says a directory, lstat says a directory
+entries of / where getdents and lstat disagree: 0
+tmp in a listing of /tmp/..: getdents says a directory, lstat says a directory
+entries of /tmp/.. where getdents and lstat disagree: 0
+exit status: 0

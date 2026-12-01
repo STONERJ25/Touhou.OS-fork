@@ -1,0 +1,33 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>A thousand elements</title>
+<style>
+body { margin: 0; font: 12px sans-serif; }
+#grid { display: flex; flex-wrap: wrap; width: 800px; }
+.cell { width: 30px; height: 14px; margin: 1px; background: #e0e8ff; font-size: 10px; }
+.cell.odd { background: #c8d8ff; }
+#took { position: fixed; right: 4px; top: 4px; margin: 0; background: #fff; }
+</style></head>
+<body>
+<p id="took">building</p>
+<div id="grid"></div>
+<script>
+/* 1000 cells made with createElement, classList, textContent and appendChild, then a second pass that reads and changes them */
+var t0 = performance.now();
+var grid = document.getElementById("grid");
+for (var i = 0; i < 1000; i++) {
+  var cell = document.createElement("div");
+  cell.className = "cell";
+  if (i % 2) cell.classList.add("odd");
+  cell.textContent = String(i);
+  cell.dataset.n = String(i);
+  grid.appendChild(cell);
+}
+var t1 = performance.now();
+var sum = 0;
+var cells = grid.querySelectorAll(".cell");
+for (var k = 0; k < cells.length; k++) { sum += Number(cells[k].dataset.n); if (k % 100 === 0) cells[k].style.background = "#00aa00"; }
+var t2 = performance.now();
+document.getElementById("took").textContent = "built " + cells.length + " in " + Math.round(t1 - t0) + " ms";
+console.log("build " + cells.length + " elements: " + (t1 - t0).toFixed(1) + " ms; read and change them: " + (t2 - t1).toFixed(1) + " ms; sum " + sum);
+</script>
+</body></html>

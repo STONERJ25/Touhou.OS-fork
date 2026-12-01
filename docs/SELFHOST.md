@@ -34,9 +34,9 @@ Inside a TouhouOS guest (nothing here needs the host):
 ```
 cd /ScarletDevilMansion/src
 make OUT=/tmp/build            # libgap, kappabox, mmake, mcc, mas: about a minute in QEMU without KVM
-make OUT=/tmp/build install DESTDIR=/tmp/newroot
+make OUT=/tmp/build install DESTDIR=/tmp/newroot   # to /tmp/newroot/ScarletDevilMansion/bin (BINDIR, where the system's programs live)
 make -n                        # what would be rebuilt
-mas -o crt0.o libc/crt0.asm    # the assembly sources are built by mas when /bin/mas exists
+mas -o crt0.o libc/crt0.asm    # the assembly sources are built by mas when /ScarletDevilMansion/bin/mas exists
 ```
 
 `/ScarletDevilMansion/src` holds the sources of libgap (`libc/`), kappabox, mmake, mas and mcc, the `Makefile` (from `user/bin/mmake/selfhost.mk`) and
@@ -52,7 +52,7 @@ guest Makefile because the command-line system does not need them.
   GNU make 4.3 and mmake give the same output and files (`tests/host/test_mmake.py`, with AddressSanitizer). Left out: parallel jobs, suffix rules, target-specific
   variables, `vpath`, `$(eval)`, secondary expansion, deletion of intermediate files. Differences found on the way and kept: a command without shell syntax is
   started directly, as GNU make does (the kernel limits one `exec` argument to about a kilobyte, so `sh -c "<a link line with 50 objects>"` fails with
-  E2BIG); a missing program falls back to `/bin/sh`.
+  E2BIG); a missing program falls back to TouhouOS's shell, `/ScarletDevilMansion/bin/gapsh`.
 - **mas** (`user/bin/mas`, manual `mas(1)`): NASM-syntax x86-64 assembler: preprocessor (`%macro %rep %assign %define %if %include`, `%+`, `%%labels`), expressions,
   sections and attributes, `global/extern/equ/db..dq/resb../incbin/align/times`, the integer instruction set of insn.inc with NASM's encoding choices
   (branch relaxation, `83 /r` immediates, accumulator forms, `mov r32, imm32`). The output is NASM's layout byte for byte (ELF header, section

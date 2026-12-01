@@ -46,9 +46,7 @@ static int g_stubs_used;                /* for every image: the program's and it
  * loaded); a function it does not export gets a stub like a built-in DLL's missing function. */
 static int resolve_one(void *vctx, const PeImport *imp) {
     Ctx *c = vctx;
-    const Win32Dll *dll = NULL;
-    for (const Win32Dll *d = win32_dlls; d->dll; d++)
-        if (!strcasecmp(d->dll, imp->dll)) dll = d;
+    const Win32Dll *dll = win32_dll_named(imp->dll);
     void *fn = NULL;
     int stub = 0;
     const char *from = "built in";

@@ -84,7 +84,7 @@ int main(int argc, char **argv) {
         if (write_file("/tmp/x", in, il) || write_file("/tmp/k", keys, kl)) { printf("ERR %d cannot write\n", idx - 1); continue; }
         pid_t pid = fork();
         if (pid == 0) {
-            execl("/bin/vi", "vi", "-s", "/tmp/k", "/tmp/x", (char *)NULL);
+            execl("/ScarletDevilMansion/bin/vi", "vi", "-s", "/tmp/k", "/tmp/x", (char *)NULL);
             _exit(127);
         }
         int st = 0, done = 0;

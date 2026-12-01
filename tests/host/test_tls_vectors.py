@@ -2315,6 +2315,28 @@ class Cookies(unittest.TestCase):
         self.assertEqual(self.get("http://10.0.2.2/x"), "ip=1")
         T().one("http_cookie_reset")
 
+    def test_rules_browsers_added(self):
+        # RFC 6265bis as browsers apply it (cookie.c, 2026-12-01): Secure only from secure origins, and plain http cannot overwrite
+        # one; SameSite=None only with Secure; the __Secure- and __Host- prefixes; control characters; 50 cookies per domain
+        T().one("http_cookie_reset")
+        self.set("http://www.example.org/", "s=1; Secure")                                    # refused: Secure from plain http
+        self.set("https://www.example.org/", "t=1; Secure")
+        self.set("http://www.example.org/", "t=2")                                            # refused: it would overwrite a Secure one
+        self.set("https://www.example.org/", "n=1; SameSite=None")                            # refused: None without Secure
+        self.set("https://www.example.org/", "m=1; SameSite=None; Secure")
+        self.set("https://www.example.org/", "__Secure-a=1")                                  # refused: the prefix needs Secure
+        self.set("https://www.example.org/", "__Secure-b=1; Secure")
+        self.set("https://www.example.org/", "__Host-c=1; Secure; Path=/; Domain=example.org")  # refused: __Host- takes no Domain
+        self.set("https://www.example.org/", "__Host-d=1; Secure; Path=/")
+        self.set("https://www.example.org/", "ctl=a\x01b")                                     # refused: a control character
+        self.assertEqual(self.get("https://www.example.org/"), "t=1; m=1; __Secure-b=1; __Host-d=1")
+        self.assertEqual(self.get("http://www.example.org/").strip(), "")                      # all of them are Secure
+        for i in range(60):
+            self.set("https://many.example.net/", "c%d=1" % i)
+        got = self.get("https://many.example.net/").split("; ")
+        self.assertEqual((len(got), got[0], got[-1]), (50, "c10=1", "c59=1"))                  # the ten oldest went
+        T().one("http_cookie_reset")
+
 
 class RawHttp(threading.Thread):
     """A small HTTP server for libhttp's client: routes[path](request bytes) returns (response bytes, close_notify)."""

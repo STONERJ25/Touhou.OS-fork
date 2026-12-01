@@ -11,8 +11,10 @@ Run just these with:  python tools/qemu-slot.py -- python tests/run_all.py ext4_
 """
 import contextlib
 import hashlib
+import os
 import random
 import re
+import shutil
 import struct
 import sys
 import time
@@ -199,9 +201,10 @@ def walk_and_compare(g, mnt, manifest, name):
 
 @test
 def ext4_mount_read_walk_and_refuse_every_write():
-    """Mount a generated ext4 volume: lsblk names it, mount -o rw is refused, a walk with find, md5sum and readlink equals the source tree (type, mode, owner, size, times, md5, hard links,
+    """Mount a generated ext4 volume: lsblk names it, a walk with find, md5sum and readlink equals the source tree (type, mode, owner, size, times, md5, hard links,
     links), real permissions are enforced, df, twelve kinds of write all fail with 'Read-only file system', busy while inside, umount; four more volumes (ext2 with 1 KiB blocks and
-    indirect maps, ext3, inline data, meta_bg) are walked the same way; every image is unchanged afterwards."""
+    indirect maps, ext3, inline data, meta_bg) are walked the same way, and mount -o rw of the ext3 one is refused (block maps: the writer writes extent trees only; until phase 3b
+    this test asked it of the ext4 volume, whose journal is written now); every image is unchanged afterwards."""
     if skip_reason():
         print("SKIP:", skip_reason())
         return
@@ -220,8 +223,8 @@ def ext4_mount_read_walk_and_refuse_every_write():
         assert re.search(r"(?m)^vdc\s+\S+\s+0\s+disk\s+ext3\s+ext3\s", lsblk), lsblk
         assert re.search(r"(?m)^vde\s+\S+\s+0\s+disk\s+ext4\s+fz-metabg\s", lsblk), lsblk
         assert "vda ext4 ext4-default" in g.ok("cat /proc/blkfs")
-        g.fails(f"mount -t ext4 -o rw /dev/vda {MNT} 2>&1", r"Read-only file system")
-        assert "refusing a read-write mount" in g.ok("dmesg")
+        g.fails(f"mount -t ext3 -o rw /dev/vdc {MNT} 2>&1", r"Read-only file system")
+        assert "refusing a read-write mount of vdc: its files are ext2/ext3 block maps" in g.ok("dmesg"), g.ok("dmesg | grep ext4")
         g.fails(f"mount -t ext4 -o ro,bogus /dev/vda {MNT} 2>&1")
         assert "unknown mount option 'bogus'" in g.ok("dmesg")
         g.fails(f"mount -t ext4 -o ro /dev/vdz {MNT} 2>&1")
@@ -476,6 +479,465 @@ def ext4_a_directory_of_twenty_thousand_files_and_a_big_file():
         g.poweroff()
     for p in (bigdir, speed):
         assert sha(p) == before[p], f"the guest wrote to {p.name}"
+
+
+# ---------------------------------------------------------------------------------------------- writing (docs/EXT4.md, "Writing")
+
+W = "/mnt/w"
+
+
+def host_fsck_and_debugfs(img, cmds):
+    """After the guest: e2fsck -fn of the image (its status and whatever it said beyond its passes) and one debugfs run of `cmds` ({command: output})."""
+    lp = ext4img.lpath(img)
+    r = ext4img.linux(f"e2fsck -fn {ext4img.sh_quote(lp)} </dev/null", check=False, capture_output=True, text=True, errors="replace", timeout=900)
+    said = [l for l in (r.stdout + r.stderr).splitlines() if l and not l.startswith(("e2fsck 1.", "Pass ")) and not (" files (" in l and " blocks" in l)]
+    cf = Path(img).with_suffix(".cmd")
+    cf.write_text("\n".join(cmds) + "\n", encoding="utf-8")
+    d = ext4img.linux(f"PAGER=cat DEBUGFS_PAGER=cat debugfs -f {ext4img.sh_quote(ext4img.lpath(cf))} {ext4img.sh_quote(lp)} </dev/null", check=False, capture_output=True, text=True, errors="replace", timeout=900)
+    out, cur = {}, None
+    for line in d.stdout.splitlines(keepends=True):
+        if line.startswith("debugfs: "):
+            cur = line[len("debugfs: "):].strip()
+            out[cur] = ""
+        elif cur is not None:
+            out[cur] += line
+    return r.returncode, said, out
+
+
+def journal_block0(img):
+    """The byte offset of the journal's first block (its superblock) in a journaled image (two reads of a few blocks: a light WSL call, no wait for the heavy slots)."""
+    lp = ext4img.sh_quote(ext4img.lpath(img))
+    cmd = f"debugfs -R 'bmap <8> 0' {lp} 2>/dev/null; dumpe2fs -h {lp} 2>/dev/null | grep '^Block size:'"
+    if sys.platform == "win32":
+        tools = str(Path(__file__).resolve().parent.parent / "tools")
+        if tools not in sys.path:
+            sys.path.insert(0, tools)
+        import wslcap
+        r = wslcap.run(["sh", "-c", cmd], light=True, check=False, capture_output=True, text=True, timeout=300)
+    else:
+        r = ext4img.linux(cmd, check=False, capture_output=True, text=True, timeout=300)
+    lines = r.stdout.splitlines()
+    return int(lines[0].strip()) * int(lines[1].split()[-1])
+
+
+def host_md5(img, path):
+    """The md5 of a file of the image, as debugfs dumps it."""
+    lp = ext4img.lpath(img)
+    r = ext4img.linux(f"T=$(mktemp); debugfs -R {ext4img.sh_quote(f'dump {path} ')}\"$T\" {ext4img.sh_quote(lp)} >/dev/null 2>&1; md5sum \"$T\"; rm -f \"$T\"",
+                      check=False, capture_output=True, text=True, timeout=900)
+    return r.stdout.split()[0] if r.stdout.strip() else None
+
+
+@test
+def ext4_write_with_native_tools_and_e2fsck_agrees():
+    """A volume of mkfs.ext4 without a journal, mounted with -o rw: the guest's own tools make directories, copy, link, move files and a directory, remove, change modes and
+    owners, fill a directory of 400 long names (a hash tree), write 100 MB from /dev/zero and copy a 100 MB file from a read-only ext4 volume (the speeds are printed); sync,
+    umount (the log says clean), a read-only mount reads it all back. Then the host: e2fsck -fn finds nothing, debugfs reads every change (modes, owners, link counts, link
+    targets, contents by md5, the moved directory's '..'). A volume whose journal has asynchronous commits (a kind this driver does not write), one with inline_data and
+    one with a ro_compat bit nobody knows are refused read-write with their reasons (the last mounts read-only as before) and are unchanged."""
+    if skip_reason():
+        print("SKIP:", skip_reason())
+        return
+    ms = ext4img.ensure(WORK, ["w_ext4", "ext4_speed", "ext4", "ext4_inline"])
+    img = WORK / "w-run.img"
+    shutil.copyfile(WORK / "w_ext4.img", img)
+    unknown = WORK / "w-unknown.img"                                            # a ro_compat bit nobody knows yet: readable, not writable
+    shutil.copyfile(WORK / "w_ext4.img", unknown)
+    with open(unknown, "r+b") as f:
+        f.seek(1024 + 0x64)
+        ro = struct.unpack("<I", f.read(4))[0]
+        f.seek(1024 + 0x64)
+        f.write(struct.pack("<I", ro | 0x40000000))
+    jasync = WORK / "w-jasync.img"                                              # a journal of a kind this driver does not write (asynchronous commits): readable only
+    shutil.copyfile(WORK / "ext4.img", jasync)
+    jsb = journal_block0(jasync)
+    with open(jasync, "r+b") as f:
+        f.seek(jsb + 0x28)
+        x = struct.unpack(">I", f.read(4))[0]
+        f.seek(jsb + 0x28)
+        f.write(struct.pack(">I", x | 0x4))
+    others = [WORK / "ext4_speed.img", jasync, WORK / "ext4_inline.img", unknown]
+    before = {p: sha(p) for p in others}
+    extra = virtio("d1", others[0]) + virtio("d2", others[1]) + virtio("d3", others[2]) + virtio("d4", others[3])
+    with boot("t-ext4-write", disk=img, extra=extra) as (g, vm):
+        g.ok(f"mkdir -p {W} /mnt/speed")
+        g.fails(f"mount -t ext4 -o rw /dev/vdc {W} 2>&1", r"Read-only file system")
+        g.fails(f"mount -t ext4 -o rw /dev/vdd {W} 2>&1", r"Read-only file system")
+        g.fails(f"mount -t ext4 -o rw /dev/vde {W} 2>&1", r"Read-only file system")
+        log = g.ok("dmesg | grep 'refusing a read-write'")
+        assert "refusing a read-write mount of vdc: its journal uses asynchronous commits" in log, log
+        assert re.search(r"refusing a read-write mount of vdd: it has features this driver does not write correctly: .*inline_data", log), log
+        assert "refusing a read-write mount of vde: it has features this driver does not write correctly: 0x40000000" in log, log
+        g.ok(f"mount -t ext4 -o ro /dev/vde {W} && cat {W}/hello.txt && umount {W}")              # read-only it mounts as before
+        g.ok(f"mount -t ext4 -o rw /dev/vda {W}")
+        assert re.search(rf"/dev/vda {W} ext4 rw", g.ok("cat /proc/mounts")), g.ok("cat /proc/mounts")
+        assert "read-write" in g.ok(f"dmesg | grep 'mounted on {W}'")
+        g.ok(f"mount -t ext4 -o ro /dev/vdb /mnt/speed")
+        df0 = g.ok(f"df {W}")
+        g.ok(f"mkdir -p {W}/new/deep/er && echo hello > {W}/new/hello.txt && cp {W}/data.bin {W}/new/data-copy.bin")
+        g.ok(f"ln -s ../hello.txt {W}/new/deep/link && ln {W}/new/hello.txt {W}/new/hard")
+        g.ok(f"mv {W}/text.txt {W}/new/moved.txt && mv {W}/dir/sub {W}/new/sub-moved && rm {W}/dir/f03.txt && rm -r {W}/emptydir")
+        g.ok(f"chmod 600 {W}/new/hello.txt && chown 1000:100 {W}/new/data-copy.bin && touch {W}/new/empty")
+        users, groups = id_maps(g)
+        owner = next(n for n, u in users.items() if u == 1000)
+        g.ok(f"mkdir {W}/userdir && chown 1000 {W}/userdir")
+        g.ok(f"su {owner} -c 'echo mine > {W}/userdir/f && mv {W}/userdir/f {W}/userdir/g && mkdir {W}/userdir/sub && ln -s g {W}/userdir/l'")   # the creator's ids
+        assert g.ok(f"cat {W}/new/deep/link") == "hello\n"
+        assert re.search(r"Links: 2\b", g.ok(f"stat {W}/new/hello.txt")), "two names for one inode"
+        g.ok(f"mkdir {W}/many; i=0; while [ $i -lt 400 ]; do echo $i > \"{W}/many/file number $i with a long name.txt\"; i=$((i+1)); done", timeout=300)
+        g.ok(f"rm \"{W}/many/file number 7 with a long name.txt\"")
+        assert g.ok(f"ls {W}/many | wc -l").strip() == "399"
+        assert g.ok(f"cat \"{W}/many/file number 333 with a long name.txt\"") == "333\n"
+        t0 = time.time()
+        out = g.ok(f"dd if=/dev/zero of={W}/zeros100 bs=1M count=100 2>&1", timeout=900)
+        t_dd = time.time() - t0
+        m_dd = re.search(r"([\d.]+) MB/s", out)
+        t0 = time.time()
+        g.ok(f"cp /mnt/speed/big100m.bin {W}/big100m.bin", timeout=900)
+        t_cp = time.time() - t0
+        assert g.ok(f"ls -l {W}/zeros100 {W}/big100m.bin").count("100000000") == 1
+        df1 = g.ok(f"df {W}")
+        t0 = time.time()
+        g.ok("sync", timeout=300)
+        t_sync = time.time() - t0
+        g.ok(f"umount {W}")
+        assert re.search(r"ext4: vda unmounted \(.* writes of \d+ KiB\), clean", g.ok("dmesg")), g.ok("dmesg | grep 'vda unmounted'")
+        g.ok(f"mount -t ext4 -o ro /dev/vda {W}")                      # everything is on the disk: a new mount reads it back
+        assert g.ok(f"cat {W}/new/hello.txt {W}/new/hard") == "hello\nhello\n"
+        out = g.ok(f"md5sum {W}/big100m.bin {W}/new/data-copy.bin", timeout=900)
+        assert out.split()[0] == ms["ext4_speed"]["files"]["/big100m.bin"]["md5"] and out.split()[2] == ms["w_ext4"]["files"]["/data.bin"]["md5"], out
+        g.ok(f"umount {W} && umount /mnt/speed")
+        k = kstats(g)
+        assert k["warnings"] == 0, f"kernel warnings: {k}"
+        g.poweroff()
+    print(f"     (writing 100 MB: dd from /dev/zero bs=1M {t_dd:.1f} s ({m_dd.group(1) if m_dd else '?'} MB/s by dd's own clock, {100e6 / t_dd / 1e6:.0f} MB/s by the wall clock); "
+          f"cp of a 100 MB file from another ext4 volume {t_cp:.1f} s; sync {t_sync:.1f} s; QEMU TCG, virtio-blk)")
+    for p in others:
+        assert sha(p) == before[p], f"the guest wrote to {p.name}, which was mounted read-only or refused"
+    cmds = ["stat /new/hello.txt", "stat /new/hard", "stat /new/data-copy.bin", "stat /new/deep/link", "stat /zeros100", "ls -l /new/sub-moved", "ls -l /new",
+            "stat /dir/f03.txt", "stat /emptydir", "stat /text.txt", "htree /many", "cat /new/hello.txt", "cat /new/sub-moved/deep/file.txt",
+            "stat /userdir/g", "stat /userdir/sub", "stat /userdir/l"]
+    rc, said, out = host_fsck_and_debugfs(img, cmds)
+    assert rc == 0 and not said, f"e2fsck -fn after the guest's writes: status {rc}\n" + "\n".join(said[:30])
+    for p in ("/userdir/g", "/userdir/sub", "/userdir/l"):
+        assert re.search(r"User:\s+1000\s", out[f"stat {p}"]), f"{p} belongs to the user who made it:\n{out[f'stat {p}']}"
+    assert re.search(r"Mode:\s+0600", out["stat /new/hello.txt"]) and re.search(r"Links: 2\b", out["stat /new/hello.txt"]), out["stat /new/hello.txt"]
+    assert re.search(r"User:\s+1000\s+Group:\s+100\b", out["stat /new/data-copy.bin"]), out["stat /new/data-copy.bin"]
+    assert "Fast link dest: \"../hello.txt\"" in out["stat /new/deep/link"], out["stat /new/deep/link"]
+    assert re.search(r"Size: 104857600\b", out["stat /zeros100"]), out["stat /zeros100"]
+    for gone in ("/dir/f03.txt", "/emptydir", "/text.txt"):                    # (debugfs says "File not found" on its stderr: nothing on stdout)
+        assert "Inode:" not in out[f"stat {gone}"], f"{gone} is still there: {out[f'stat {gone}']}"
+    new_ino = re.search(r"^\s*(\d+)\s+40\d+ \(2\).*\s\.$", out["ls -l /new"], re.M).group(1)
+    assert re.search(rf"^\s*{new_ino}\s+40\d+ \(2\).*\s\.\.$", out["ls -l /new/sub-moved"], re.M), "the moved directory's '..' names its new parent:\n" + out["ls -l /new/sub-moved"]
+    assert "Root node dump" in out["htree /many"] or "Number of entries" in out["htree /many"], "a directory of 400 long names is a hash tree:\n" + out["htree /many"][:500]
+    assert out["cat /new/hello.txt"] == "hello\n" and out["cat /new/sub-moved/deep/file.txt"] == "deep file\n"
+    assert host_md5(img, "/big100m.bin") == ms["ext4_speed"]["files"]["/big100m.bin"]["md5"], "the copy of 100 MB as debugfs reads it"
+    assert host_md5(img, "/zeros100") == hashlib.md5(bytes(100 << 20)).hexdigest()
+    assert host_md5(img, "/new/data-copy.bin") == ms["w_ext4"]["files"]["/data.bin"]["md5"]
+
+
+def df_avail(g, dev):
+    """The Available column of `df` for a device, in KiB."""
+    for line in g.ok(f"df {W}").splitlines():
+        f = line.split()
+        if f and f[0] == dev:
+            return int(f[3])
+    raise AssertionError(f"df shows no {dev}")
+
+
+def dumpe2fs_state(img):
+    r = ext4img.linux(f"dumpe2fs -h {ext4img.sh_quote(ext4img.lpath(img))} 2>/dev/null | grep '^Filesystem state:'", check=False, capture_output=True, text=True, timeout=300)
+    return r.stdout.split(":", 1)[1].strip() if ":" in r.stdout else r.stdout
+
+
+@test
+def ext4_write_open_file_without_a_name_poweroff_and_power_loss():
+    """A file removed while a process still reads it keeps its blocks until that process is gone (df shows them come back); the shutdown syncs a volume left mounted
+    read-write (no umount), so it is clean afterwards (e2fsck -fn, dumpe2fs); a volume left alone for a second is clean too (the flusher). The power going while a
+    process writes (QEMU stopped, no sync) leaves it 'not clean': the next boot refuses -o rw with the reason, -o ro reads it, and after e2fsck -fy it is clean again."""
+    if skip_reason():
+        print("SKIP:", skip_reason())
+        return
+    ms = ext4img.ensure(WORK, ["w_ext4"])
+    img = WORK / "w-crash.img"
+    shutil.copyfile(WORK / "w_ext4.img", img)
+    size_kib = ms["w_ext4"]["files"]["/data.bin"]["size"] // 1024
+    with boot("t-ext4-write-poweroff", disk=img) as (g, vm):
+        g.ok(f"mkdir -p {W} && mount -t ext4 -o rw /dev/vda {W}")
+        g.ok(f"echo one > {W}/one")
+        g.ok(f"(sleep 6 < {W}/data.bin) &")
+        g.ok("sleep 1")
+        a0 = df_avail(g, "/dev/vda")
+        g.ok(f"rm {W}/data.bin")
+        a1 = df_avail(g, "/dev/vda")
+        assert a1 == a0, f"the blocks of a file still open stay in use: {a0} -> {a1}"
+        g.fails(f"cat {W}/data.bin 2>&1", r"No such file")
+        g.ok("sleep 7")
+        a2 = df_avail(g, "/dev/vda")
+        assert a2 - a0 >= size_kib, f"at the last close the blocks come back: {a0} -> {a2} KiB, the file had {size_kib} KiB"
+        g.poweroff()                                                    # no umount: the shutdown's sync
+    assert dumpe2fs_state(img) == "clean", dumpe2fs_state(img)
+    rc, said, out = host_fsck_and_debugfs(img, ["cat /one", "stat /data.bin"])
+    assert rc == 0 and not said, f"e2fsck -fn after a poweroff without umount: status {rc}\n" + "\n".join(said[:30])
+    assert out["cat /one"] == "one\n" and "Inode:" not in out["stat /data.bin"]
+    with boot("t-ext4-write-idle-loss", disk=img) as (g, vm):
+        g.ok(f"mkdir -p {W} && mount -t ext4 -o rw /dev/vda {W}")
+        g.ok(f"echo two > {W}/two && mkdir {W}/newdir")
+        g.ok("sleep 4")                                                 # left alone: the flusher writes it back and calls it clean
+        # the power goes (QEMU stops: no sync, no shutdown, no unmount)
+    assert dumpe2fs_state(img) == "clean", "a volume left alone is clean on the disk: " + dumpe2fs_state(img)
+    rc, said, out = host_fsck_and_debugfs(img, ["cat /two", "stat /newdir"])
+    assert rc == 0 and not said and out["cat /two"] == "two\n" and "Inode:" in out["stat /newdir"], f"{rc} {said[:10]} {out}"
+    with boot("t-ext4-write-powerloss", disk=img) as (g, vm):
+        g.ok(f"mkdir -p {W} && mount -t ext4 -o rw /dev/vda {W}")
+        g.ok(f"(i=0; while true; do echo $i > {W}/busy; i=$((i+1)); done) &")   # always a change in flight
+        g.ok("sleep 2")
+        # the power goes while a process writes
+    assert dumpe2fs_state(img) == "not clean", dumpe2fs_state(img)
+    with boot("t-ext4-write-after-loss", disk=img) as (g, vm):
+        g.ok(f"mkdir -p {W}")
+        g.fails(f"mount -t ext4 -o rw /dev/vda {W} 2>&1", r"Read-only file system")
+        assert "refusing a read-write mount of vda: it was not unmounted cleanly" in g.ok("dmesg"), g.ok("dmesg | grep ext4")
+        g.ok(f"mount -t ext4 -o ro /dev/vda {W}")
+        assert g.ok(f"cat {W}/one") == "one\n"
+        g.ok(f"umount {W}")
+        g.poweroff()
+    r = ext4img.linux(f"e2fsck -fy {ext4img.sh_quote(ext4img.lpath(img))}", check=False, capture_output=True, text=True, timeout=900)
+    assert r.returncode < 4, f"e2fsck -fy: {r.returncode}\n{r.stdout[-2000:]}"
+    rc, said, out = host_fsck_and_debugfs(img, ["cat /one"])
+    assert rc == 0 and not said and dumpe2fs_state(img) == "clean", f"after e2fsck -fy: {rc} {said[:10]}"
+
+
+@test
+def ext4_write_by_linux_programs():
+    """The unified root's case: Linux programs (coreutils, dash and bash of the Linux root, itself an ext4 volume mounted read-only on /linux) write into an ext4 volume mounted
+    read-write on /tmp/w (a Linux program sees the real /tmp): mkdir -p, seq, cp, mv, ln -s, ln, chmod, touch -d @SECONDS, rm, cp -r of /etc, 300 files from a shell loop and their
+    removal, dd of 20 MB, cat back. After the unmount the host's e2fsck -fn finds nothing and debugfs reads it all (contents by md5, modes, the time touch set, link counts)."""
+    import case_linux_dyn as dyn
+    if skip_reason() or dyn.skip_reason():
+        print("SKIP:", skip_reason() or dyn.skip_reason())
+        return
+    root = root_image(dyn.build_root())
+    ext4img.ensure(WORK, ["w_ext4"])
+    img = WORK / "w-linux.img"
+    shutil.copyfile(WORK / "w_ext4.img", img)
+    root_sha = sha(root)
+    with boot("t-ext4-write-linux", disk=root, extra=virtio("d1", img), mem="1G") as (g, vm):
+        g.ok("mkdir -p /linux && mount -t ext4 -o ro /dev/vda /linux")
+        g.ok("mkdir -p /tmp/w && mount -t ext4 -o rw /dev/vdb /tmp/w")
+        g.ok("linux /bin/mkdir -p /tmp/w/lx/a/b/c", timeout=120)
+        out = g.ok("linux /bin/sh -c 'cd /tmp/w/lx && seq 1 3000 > nums && cp nums nums2 && mv nums2 a/b/moved && ln -s ../nums a/sym && ln nums hard && "
+                   "chmod 640 nums && touch -d @1577934245 hard && rm -f a/nothing && echo done'", timeout=180)
+        assert out.strip().endswith("done"), out
+        g.ok("linux /bin/cp -r /etc /tmp/w/lx/etc", timeout=300)
+        out = g.ok("linux /bin/sh -c 'cd /tmp/w/lx && mkdir many && cd many && for i in $(seq 1 300); do echo $i > file-number-$i; done; ls | wc -l'", timeout=300)
+        assert out.strip().endswith("300"), out
+        out = g.ok("linux /bin/sh -c 'cd /tmp/w/lx/many && rm file-number-1* && ls | wc -l'", timeout=120)
+        assert out.strip().endswith(str(300 - 111)), out                    # 1, 10-19, 100-199
+        out = g.ok("linux /bin/dd if=/dev/zero of=/tmp/w/lx/zero bs=1M count=20 2>&1", timeout=300)
+        want = hashlib.md5("".join(f"{i}\n" for i in range(1, 3001)).encode()).hexdigest()
+        for p in ("nums", "a/b/moved"):                                    # read back by a Linux cat (the root has no md5sum: the native one counts)
+            out = g.ok(f"linux /bin/cat /tmp/w/lx/{p} | md5sum", timeout=120)
+            assert out.split()[0] == want, f"{p}: {out}"
+        t0 = time.time()
+        g.ok("linux /bin/cp -dR --preserve=mode,timestamps,links /usr /tmp/w/usr-copy", timeout=900)     # a whole distribution's /usr, by its own cp
+        t_cp = time.time() - t0
+        n_files = g.ok("find /tmp/w/usr-copy | wc -l").strip()
+        g.ok("sync", timeout=120)                                            # (the root has no sync program)
+        g.ok("umount /tmp/w && umount /linux")
+        assert re.search(r"ext4: vdb unmounted \(.*\), clean", g.ok("dmesg")), g.ok("dmesg | grep 'vdb unmounted'")
+        g.poweroff()
+    assert sha(root) == root_sha, "the Linux root was mounted read-only"
+    cmds = ["stat /lx/nums", "stat /lx/hard", "stat /lx/a/sym", "ls -l /lx/many", "stat /lx/zero", "stat /lx/etc/os-release", "stat /lx/a/b/moved"]
+    rc, said, out = host_fsck_and_debugfs(img, cmds)
+    assert rc == 0 and not said, f"e2fsck -fn after the Linux programs: status {rc}\n" + "\n".join(said[:30])
+    assert re.search(r"Mode:\s+0640", out["stat /lx/nums"]) and re.search(r"Links: 2\b", out["stat /lx/nums"]), out["stat /lx/nums"]
+    assert "mtime: 0x5e0d5da5" in out["stat /lx/hard"], "touch -d @1577934245 set the time:\n" + out["stat /lx/hard"]
+    assert 'Fast link dest: "../nums"' in out["stat /lx/a/sym"], out["stat /lx/a/sym"]
+    assert re.search(r"Size: 20971520\b", out["stat /lx/zero"]), out["stat /lx/zero"]
+    assert "Inode:" in out["stat /lx/etc/os-release"] and "Inode:" in out["stat /lx/a/b/moved"]
+    names = [l.split()[-1] for l in out["ls -l /lx/many"].splitlines() if l.strip() and l.split()[-1] not in (".", "..")]
+    assert len(names) == 189 and not any(n.startswith("file-number-1") for n in names), f"{len(names)} names"
+    assert host_md5(img, "/lx/nums") == hashlib.md5("".join(f"{i}\n" for i in range(1, 3001)).encode()).hexdigest()
+    # the copy of /usr against the original, both as debugfs dumps them: every file's bytes, every link's target, the same names
+    q = ext4img.sh_quote
+    r = ext4img.linux(f"set -e; A=$(mktemp -d); B=$(mktemp -d); debugfs -R 'rdump /usr '$A {q(ext4img.lpath(root))} >/dev/null 2>&1; "
+                      f"debugfs -R 'rdump /usr-copy '$B {q(ext4img.lpath(img))} >/dev/null 2>&1; chmod -R u+rwX $A $B; "
+                      f"diff -r --no-dereference $A/usr $B/usr-copy && echo SAME; find $A/usr | wc -l; rm -rf $A $B", check=False, capture_output=True, text=True, timeout=1200)
+    assert "SAME" in r.stdout, f"the copy of /usr differs from the original:\n{r.stdout[-3000:]}{r.stderr[-1000:]}"
+    print(f"     (the Linux root's /usr copied by its own cp -dR onto the writable volume: {n_files} names in {t_cp:.1f} s; debugfs reads both trees the same)")
+
+
+OPS = Path(__file__).resolve().parent / "host" / "ext4ops.py"
+GUEST_WORK = "/tmp/touhou-ext4-guest"                       # the model: a Linux directory in WSL (names a Windows directory cannot hold)
+
+
+@test
+def ext4_write_randomized_through_system_calls():
+    """The randomized operation sequences of the host tests (tests/host/ext4ops.py), this time through a running kernel: a static Linux program
+    (tests/host/ext4ops_run.c) does 4000 random operations (create, mkdir, symlink, link, unlink, rmdir, rename over anything, writes with holes, truncate, chmod,
+    chown, utime, a file written after its last name went, sync) on a volume mounted -o rw, through the Linux personality, the VFS and the driver's glue; every
+    answer must be the one Linux gave for the same operation (errno included), but for two errors of the VFS known to differ (tests/host/ext4ops.py,
+    vfs_difference: O_CREAT|O_EXCL over a symbolic link, link of a directory onto a name), and no operation names a path longer than this kernel's PATH_MAX lets it
+    (1024 bytes; Linux's is 4096). Then the host: e2fsck -fn finds nothing and debugfs reads the model back (names, kinds, contents, link targets, modes, owners,
+    sizes, link counts)."""
+    guest_random("t-ext4-write-rand", "-O ^has_journal")
+
+
+def guest_random(name, mkfs):
+    """The guest's randomized run on a fresh volume of `mkfs` (tests/host/ext4ops.py --guest-prepare and --guest-check around a boot)."""
+    if skip_reason():
+        print("SKIP:", skip_reason())
+        return
+    WORK.mkdir(parents=True, exist_ok=True)
+    steps = int(os.environ.get("TOUHOU_EXT4_GUEST_STEPS", "4000"))                 # (longer runs by hand; the seed too: TOUHOU_EXT4_GUEST_SEED)
+    seed = int(os.environ.get("TOUHOU_EXT4_GUEST_SEED", "61"))
+    r = ext4img.linux(f"python3 {ext4img.sh_quote(ext4img.lpath(OPS))} - {GUEST_WORK} --guest-prepare {ext4img.sh_quote(ext4img.lpath(WORK))} --steps {steps} --seed {seed} "
+                      f"--size {256 if steps <= 4000 else 1024} --mkfs {ext4img.sh_quote(mkfs)}", check=False, capture_output=True, text=True, errors="replace", timeout=900)
+    assert r.returncode == 0, f"ext4ops.py --guest-prepare: {r.returncode}\n{r.stdout[-2000:]}{r.stderr[-3000:]}"
+    img, carrier = WORK / "g-rand.img", WORK / "g-carrier.img"
+    with boot(name, disk=img, extra=virtio("d1", carrier)) as (g, vm):
+        g.ok(f"mkdir -p {W} /mnt/s && mount -t ext4 -o rw /dev/vda {W} && mount -t ext4 -o ro /dev/vdb /mnt/s")
+        t0 = time.time()
+        out, rc = g.run(f"linux /mnt/s/ext4ops-run {W} /mnt/s/round.ops /mnt/s/pool.bin /mnt/s/expected.txt", timeout=1800)
+        t_ops = time.time() - t0
+        assert rc == 0 and "answers differ from Linux's" in out, f"the guest's answers against Linux's (status {rc}):\n{out[-4000:]}"
+        g.ok("sync", timeout=300)
+        g.ok(f"umount {W} && umount /mnt/s")
+        assert re.search(r"ext4: vda unmounted \(.*\), clean", g.ok("dmesg")), g.ok("dmesg | grep 'vda unmounted'")
+        k = kstats(g)
+        assert k["warnings"] == 0, f"kernel warnings: {k}"
+        g.poweroff()
+    r = ext4img.linux(f"python3 {ext4img.sh_quote(ext4img.lpath(OPS))} - {GUEST_WORK} --guest-check {ext4img.sh_quote(ext4img.lpath(WORK))}",
+                      check=False, capture_output=True, text=True, errors="replace", timeout=1800)
+    assert r.returncode == 0, f"after the guest: {r.returncode}\n{r.stdout[-3000:]}{r.stderr[-4000:]}"
+    print(f"     ({out.strip().splitlines()[-1]} in {t_ops:.1f} s; {r.stdout.strip().splitlines()[-1]})")
+
+
+@test
+def ext4_journal_randomized_through_system_calls():
+    """The same randomized run through the system calls (ext4_write_randomized_through_system_calls), on a volume with mkfs.ext4's own features: a journal, with
+    checksums v3 once mounted. Every commit (the runner's syncs, the flusher's) goes through the journal; after the unmount e2fsck -fn finds nothing, the journal is
+    empty and debugfs reads the model back."""
+    guest_random("t-ext4-journal-rand", "-t ext4")
+
+
+@test
+def ext4_journal_power_loss_replays():
+    """A journaled volume (mkfs.ext4's defaults) mounted -o rw: the native tools write and `sync` commits; then a process keeps renaming and writing files for seven
+    seconds (the flusher commits meanwhile) and the power goes (QEMU stopped, no sync, no unmount). The next boot's `mount -o rw` writes what the journal holds to the
+    disk and frees the orphans (the log says so when there were any); everything of the sync is there; the unmount leaves a volume that e2fsck -fn calls clean. A copy of
+    the same lost-power image is replayed by Linux's e2fsck instead (`e2fsck -y -E journal_only`), and is clean for e2fsck -fn too."""
+    if skip_reason():
+        print("SKIP:", skip_reason())
+        return
+    ext4img.ensure(WORK, ["ext4"])
+    img = WORK / "j-loss.img"
+    shutil.copyfile(WORK / "ext4.img", img)
+    with boot("t-ext4-journal-loss", disk=img) as (g, vm):
+        g.ok(f"mkdir -p {W} && mount -t ext4 -o rw /dev/vda {W}")
+        assert "read-write (journaled" in g.ok(f"dmesg | grep 'mounted on {W}'")
+        g.ok(f"mkdir -p {W}/j/a/b && echo committed > {W}/j/a/b/f && cp -r {W}/dir {W}/j/dircopy && dd if=/dev/zero of={W}/j/z bs=64k count=32 2>&1")
+        g.ok("sync")
+        g.ok(f"(i=0; while true; do echo $i > {W}/j/busy$((i % 50)); mv {W}/j/busy$((i % 50)) {W}/j/moved$((i % 7)); if [ $((i % 2)) = 0 ]; then sync; fi; "
+             f"i=$((i+1)); done) &")                                    # (a sync every other turn: the power often goes inside a commit)
+        g.ok("sleep 7")
+        # the power goes while the loop runs
+    lost = WORK / "j-loss-linux.img"
+    shutil.copyfile(img, lost)
+    with boot("t-ext4-journal-replay", disk=img) as (g, vm):
+        g.ok(f"mkdir -p {W} && mount -t ext4 -o rw /dev/vda {W}")
+        log = g.ok(f"dmesg | grep -E 'journal recovery|orphan list|mounted on {W}' || true")
+        assert "read-write (journaled" in log, log
+        assert g.ok(f"cat {W}/j/a/b/f") == "committed\n"
+        assert g.ok(f"ls -l {W}/j/z").split()[4] == "2097152"
+        g.ok(f"umount {W}")
+        assert re.search(r"ext4: vda unmounted \(.*journal commits\), clean", g.ok("dmesg")), g.ok("dmesg | grep 'vda unmounted'")
+        g.poweroff()
+    said = re.search(r"(\d+) committed transactions of its journal were written to their places \((\d+) blocks\)", log)
+    print(f"     (after the power loss: {f'{said.group(1)} transaction(s) of {said.group(2)} blocks replayed by the mount' if said else 'the journal held nothing to replay (the cut fell outside a commit)'})")
+    rc, said, out = host_fsck_and_debugfs(img, ["cat /j/a/b/f", "stat /j/z"])
+    assert rc == 0 and not said, f"e2fsck -fn after this driver's replay: status {rc}\n" + "\n".join(said[:30])
+    r = ext4img.linux(f"e2fsck -y -E journal_only {ext4img.sh_quote(ext4img.lpath(lost))} </dev/null", check=False, capture_output=True, text=True, timeout=900)
+    assert r.returncode < 4, f"e2fsck's replay: {r.returncode}\n{r.stdout[-2000:]}"
+    rc, said, out = host_fsck_and_debugfs(lost, ["cat /j/a/b/f"])
+    assert rc == 0 and not said and out["cat /j/a/b/f"] == "committed\n", f"after e2fsck's replay: {rc} {said[:20]} {out}"
+
+
+@test
+def ext4_journal_replayed_on_the_disk_by_a_rw_mount():
+    """A journal that e2fsprogs' own writer filled (debugfs: a committed block that starts with the journal's magic and is stored escaped, a committed one that a later
+    transaction revokes, one never committed; checksums v3) on a volume that needs recovery: `mount -o rw` writes the committed copies to their places (the log says
+    three transactions), and after the unmount the host's e2fsck -fn finds nothing and every changed file has the bytes that e2fsck's own recovery gives the same image."""
+    if skip_reason():
+        print("SKIP:", skip_reason())
+        return
+    ext4img.ensure(WORK, ["fz_ext4_1k"])
+    img, ref = WORK / "j-disk.img", WORK / "j-disk-ref.img"
+    shutil.copyfile(WORK / "fz_ext4_1k.img", img)
+    ext4img.add_transactions(img, "v3", "q")
+    shutil.copyfile(img, ref)
+    r = ext4img.linux(f"e2fsck -fy {ext4img.sh_quote(ext4img.lpath(ref))} </dev/null", check=False, capture_output=True, text=True, timeout=900)
+    assert r.returncode <= 1, f"e2fsck's recovery of the reference: {r.returncode}\n{r.stdout[-2000:]}"
+    with boot("t-ext4-journal-disk", disk=img) as (g, vm):
+        g.ok(f"mkdir -p {W} && mount -t ext4 -o rw /dev/vda {W}")
+        log = g.ok("dmesg | grep 'journal recovery'")
+        assert "3 committed transactions of its journal were written to their places" in log, log
+        g.ok(f"cat {W}/hello.txt {W}/text.txt {W}/dir/f05.txt > /dev/null && umount {W}")
+        assert re.search(r"ext4: vda unmounted \(.*\), clean", g.ok("dmesg")), g.ok("dmesg | grep 'vda unmounted'")
+        g.poweroff()
+    rc, said, out = host_fsck_and_debugfs(img, ["stat /hello.txt"])
+    assert rc == 0 and not said, f"e2fsck -fn after the replay on the disk: status {rc}\n" + "\n".join(said[:30])
+    for p in ("/hello.txt", "/text.txt", "/dir/f05.txt"):
+        assert host_md5(img, p) == host_md5(ref, p), f"{p}: this driver's replay and e2fsck's recovery differ"
+
+
+@test
+def ext4_journal_fsync_by_a_linux_program():
+    """fsync from a Linux program reaches the disk (the Linux personality answered 0 without doing anything before phase 3b): on a journaled volume a Linux dd writes a
+    file with conv=fsync, and the power goes right after it returns (well inside the second of quiet after which the flusher would commit). On the host, after e2fsck has
+    replayed the journal, the file is there with its megabyte; e2fsck -fn finds nothing."""
+    import case_linux_dyn as dyn
+    if skip_reason() or dyn.skip_reason():
+        print("SKIP:", skip_reason() or dyn.skip_reason())
+        return
+    root = root_image(dyn.build_root())
+    ext4img.ensure(WORK, ["ext4"])
+    img = WORK / "j-fsync.img"
+    shutil.copyfile(WORK / "ext4.img", img)
+    with boot("t-ext4-journal-fsync", disk=root, extra=virtio("d1", img), mem="1G") as (g, vm):
+        g.ok("mkdir -p /linux && mount -t ext4 -o ro /dev/vda /linux")
+        g.ok("mkdir -p /tmp/w && mount -t ext4 -o rw /dev/vdb /tmp/w && sync")
+        g.ok("linux /bin/dd if=/dev/zero of=/tmp/w/synced bs=64k count=16 conv=fsync 2>&1", timeout=120)
+        # the power goes at once
+    r = ext4img.linux(f"e2fsck -y -E journal_only {ext4img.sh_quote(ext4img.lpath(img))} </dev/null", check=False, capture_output=True, text=True, timeout=900)
+    assert r.returncode < 4, f"e2fsck's replay: {r.returncode}\n{r.stdout[-2000:]}"
+    rc, said, out = host_fsck_and_debugfs(img, ["stat /synced"])
+    assert rc == 0 and not said, f"e2fsck -fn: status {rc}\n" + "\n".join(said[:30])
+    assert re.search(r"Size: 1048576\b", out["stat /synced"]), "the fsynced file is on the disk whole:\n" + out["stat /synced"]
+    assert host_md5(img, "/synced") == hashlib.md5(bytes(1 << 20)).hexdigest()
+
+
+@test
+def ext4_write_refused_on_a_read_only_device():
+    """blk.ro on the command line makes the internal disks (SATA, NVMe: the kinds a real machine has) read-only: `mount -o rw` of a volume this driver could write is
+    refused with that reason; -o ro still works and the image is unchanged."""
+    if skip_reason():
+        print("SKIP:", skip_reason())
+        return
+    ext4img.ensure(WORK, ["w_ext4"])
+    img = WORK / "w-ro.img"
+    shutil.copyfile(WORK / "w_ext4.img", img)
+    before = sha(img)
+    with boot("t-ext4-write-ro", extra=nvme("d1", img), cmdline="text bootlog=off user=root blk.ro") as (g, vm):
+        g.ok(f"mkdir -p {W}")
+        g.fails(f"mount -t ext4 -o rw /dev/nvme0n1 {W} 2>&1", r"Read-only file system")
+        assert "refusing a read-write mount of nvme0n1: the device is read-only (blk.ro is set and blk.rw= does not name it)" in g.ok("dmesg"), g.ok("dmesg | grep ext4")
+        g.ok(f"mount -t ext4 -o ro /dev/nvme0n1 {W}")
+        g.fails(f"touch {W}/x 2>&1", r"Read-only file system")
+        g.ok(f"umount {W}")
+        g.poweroff()
+    assert sha(img) == before, "blk.ro: nothing was written"
 
 
 # ---------------------------------------------------------------------------------------------- damaged volumes and odd ones

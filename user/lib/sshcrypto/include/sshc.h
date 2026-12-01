@@ -385,7 +385,7 @@ const char *sshc_basename(const char *path);
 void sshc_join(char *out, size_t cap, const char *dir, const char *name);
 
 /* ------------------------------------------------------------------------------------------------ ssh_config and -o options (sshc_config.c)
- * The command line, ~/.ssh/config and /etc/ssh/ssh_config all say things in the same words; as in OpenSSH the FIRST value obtained for an option is the one
+ * The command line, ~/.ssh/config and /Hakurei/etc/ssh/ssh_config all say things in the same words; as in OpenSSH the FIRST value obtained for an option is the one
  * used (so the command line, read first, wins over the user's file, which wins over the system's), except for the options that collect a list. */
 
 typedef enum {
@@ -435,7 +435,7 @@ typedef struct {
     SshcAuthOpts auth;                                  /* identity files and the methods allowed; user and host are filled in */
 } SshcLogin;
 
-/* What a client program needs to connect, worked out from the options (command line, ~/.ssh/config, /etc/ssh/ssh_config) the way ssh(1) does. The strings the
+/* What a client program needs to connect, worked out from the options (command line, ~/.ssh/config, /Hakurei/etc/ssh/ssh_config) the way ssh(1) does. The strings the
  * SshcLogin points to live in this struct, which must outlive it. */
 typedef struct {
     SshcLogin lg;
@@ -446,7 +446,7 @@ typedef struct {
     char err[300];
 } SshcSetup;
 
-/* Reads ~/.ssh/config and /etc/ssh/ssh_config (or only `config_file`, when given; "none" and /dev/null mean no file) for the host typed on the command line. */
+/* Reads ~/.ssh/config and /Hakurei/etc/ssh/ssh_config (or only `config_file`, when given; "none" and /dev/null mean no file) for the host typed on the command line. */
 int  sshc_load_configs(SshcConfig *cfg, const char *config_file, const char *host, char *err, size_t errcap);
 /* Works out the connection from the options: sets sshc_batch and sshc_verbose from BatchMode and LogLevel (unless verbosity was set on the command line: pass
  * `cli_verbose` as -1 for -q, 1 to 3 for -v ... and 0 when nothing was said). 0, or -1 with s->err. */

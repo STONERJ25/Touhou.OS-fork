@@ -238,7 +238,7 @@ None of the second round has run on the Dell (the i5-7500 has SMEP and SMAP; QEM
    means a path that QEMU never took touches user memory directly: note `rip` and the backtrace, and start again with **`smap=off`** (push with `--cmdline`; nothing else changes).
 2. **A working session**: the desktop, an ssh login, the USB stick mounted and unmounted, sound, a `fetch`, `update status`. These exercise every driver the Dell has that QEMU does not (e1000e/I219, xHCI,
    HDA); none of them reaches user memory except through the system call layer, so a violation here would be new information.
-3. **Limits**: `/usr/lib/kernel-tests/rlimtest` (all the rules, as an ordinary user), `/usr/lib/kernel-tests/oomtest fdleak`, `oomtest forkbomb`, `(ulimit -n 8; ls /usr/bin | head -3)`. A program that violates a limit should
+3. **Limits**: `/ScarletDevilMansion/lib/kernel-tests/rlimtest` (all the rules, as an ordinary user), `/ScarletDevilMansion/lib/kernel-tests/oomtest fdleak`, `oomtest forkbomb`, `(ulimit -n 8; ls /usr/bin | head -3)`. A program that violates a limit should
    meet exactly what the table above says (`EMFILE`, `EAGAIN`, `ENOMEM`, `SIGSEGV` for the stack). There is no word that turns the limits off: the defaults only limit the descriptors (1024 soft, 4096 hard, Linux's usual values; 64 before 2026-11-24) and the processes
    of one user (128).
 4. **The OOM killer** (only when you want to see it: the machine has gigabytes, and `oomtest hog` takes time and is unresponsive for a moment): `ulimit -v 1000000; oomtest hog` first (the address-space limit stops it
@@ -249,15 +249,15 @@ None of the second round has run on the Dell (the i5-7500 has SMEP and SMAP; QEM
 
 ## The system call fuzzer
 
-`user/test/sysfuzz.c` is installed in `/usr/lib/kernel-tests` (`tools/build.py` installs everything from `user/test/` there, mode 0755; it is in nobody's `PATH`). Three ways to run it:
+`user/test/sysfuzz.c` is installed in `/ScarletDevilMansion/lib/kernel-tests` (`tools/build.py` installs everything from `user/test/` there, mode 0755; it is in nobody's `PATH`). Three ways to run it:
 
 * `python tools/fuzz.py 1 2 3` boots QEMU once per seed with `text kerneltest=sysfuzz ktargs=seed:N,time:25,workers:2` and prints one line per run (PASS, FAIL, PANIC or TIMEOUT, the guest's
   exit status, the final counts); a failing run also prints the end of the log and the last `worker N seed S starts` lines. Options: `--secs`, `--workers`, `--root`, `--extra heapdebug`
   (fill freed heap memory with a pattern and check it), `--only N` (replay worker N alone). The log of the last run is `build/fuzz-serial.log`, QEMU's own (with `cpu_reset` events) `build/fuzz-qemu.log`.
 * `$env:TOUHOU_HARDENING_FUZZ = "1"; python tests/run_all.py hardening_sysfuzz` is the same as a test (seeds 1, 2 with `heapdebug`, and 3, 40 s each). It is not in the default suite.
-* By hand: `kerneltest=sysfuzz ktargs=seed:5,time:60` on the kernel command line, or `/usr/lib/kernel-tests/sysfuzz --seed 5 --time 60` as root in a running guest.
+* By hand: `kerneltest=sysfuzz ktargs=seed:5,time:60` on the kernel command line, or `/ScarletDevilMansion/lib/kernel-tests/sysfuzz --seed 5 --time 60` as root in a running guest.
 
-With `kerneltest=NAME`, `init` (before the clock, the login and the desktop) runs `/usr/lib/kernel-tests/NAME --config ARGS` as root, collects its orphans, waits a second for the last lines of the
+With `kerneltest=NAME`, `init` (before the clock, the login and the desktop) runs `/ScarletDevilMansion/lib/kernel-tests/NAME --config ARGS` as root, collects its orphans, waits a second for the last lines of the
 report to leave the serial port and powers off with the program's exit status (`gap_reboot(0x100 | status)`; `Qemu.wait_exit()` returns it). So any new program in `user/test/` can be run the same way.
 Configuration keys (`ktargs=k:v,k:v` or `--config`): `seed`, `time` (seconds, default 30), `workers` (1 to 4, default 2), `calls` (per worker, default 1500), `root` (the workers keep uid 0), `trace`
 (print every call before it is made), `only` (run just the worker with this number), `stuck` (milliseconds without progress before a worker is killed, default 1500), `verbose`.
@@ -472,7 +472,7 @@ answers add `oom=off`. Off unless the word is there or root writes a rule: the h
 
 **`allocfail`** (`user/test/allocfail.c`, kerneltest) is the mix. A root supervisor runs one round with nothing failing first (what is made once and stays, `/dev/pts`, is then there for both
 looks at `/proc/kstats`), then for each rate R of 2, 3, 5, 7, 11, 17, 31, 67 writes `every:R,uid:5000` to `/proc/failalloc` and starts two workers that become user 5000 and run 12 rounds of:
-fork, `execve` of `/bin/true` in a child, a thread, a pipe and 300 bytes through it, `AF_UNIX` stream and datagram pairs and a message each, an `AF_INET` socket, a file (create, 8 KiB,
+fork, `execve` of `/ScarletDevilMansion/bin/true` in a child, a thread, a pipe and 300 bytes through it, `AF_UNIX` stream and datagram pairs and a message each, an `AF_INET` socket, a file (create, 8 KiB,
 `lseek`, read back, `fstat`, a private mapping, `ftruncate`, unlink), an anonymous mapping, `dup2` to descriptor 300 (the table must grow), `opendir`/`readdir`, a bound `AF_UNIX` server (bind,
 listen, connect, accept, a message each way), a pty pair (`ptyopen`, open the slave, a line through it, `poll`), and tmpfs names (`mkdir`, `link`, `symlink`, `readlink`, `rename`, `rmdir`).
 Every call must work and do its job, or fail with `ENOMEM` (`EAGAIN` for fork and thread creation, `ENOBUFS` for sockets, `ENOSPC` for a tmpfs write: what their manual pages name for no

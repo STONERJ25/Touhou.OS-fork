@@ -1,12 +1,12 @@
 /*
  * The VNC password and the throttle on wrong ones.
  *
- * VNC Authentication needs the password itself (the server encrypts the challenge with it), so /etc/vnc.passwd holds it as
+ * VNC Authentication needs the password itself (the server encrypts the challenge with it), so /Hakurei/etc/vnc.passwd holds it as
  * text: one line of 1 to 8 printable ASCII characters (no spaces), the file root's and 0600. A file that others may read or
  * write, that is not a plain file, or that does not hold a password is not used, and the server then turns every viewer away
  * (failing closed: a damaged password file must not become "no password"). `vncd -passwd` writes it, and a copy on the
- * HUMANVILLAGE volume (/HumanVillage/.system/etc/vnc.passwd, root's like everything under .system) that vncd puts back into /etc
- * when it starts on a fresh /etc, the way init restores Keine's records (docs/PERSISTENT_ETC.md).
+ * HUMANVILLAGE volume (/HumanVillage/.system/etc/vnc.passwd, root's like everything under .system) that vncd puts back into /Hakurei/etc
+ * when it starts on a fresh /Hakurei/etc, the way init restores Keine's records (docs/PERSISTENT_ETC.md).
  *
  * The throttle: every wrong password is answered only after a pause (1 s), and an address that gives `throttle_fails` wrong
  * passwords within a minute is not served for the next minute (one line in the log, not one per attempt).
@@ -64,7 +64,7 @@ static int read_file(const char *path, char *out, size_t cap, char *why, size_t 
     return rc;
 }
 
-/* A fresh /etc (every boot) gets the copy kept on the volume: looked for at start and at every connection while /etc has none, so a
+/* A fresh /Hakurei/etc (every boot) gets the copy kept on the volume: looked for at start and at every connection while it has none, so a
  * USB stick that is mounted after vncd started still brings its password. */
 static void restore_from_volume(void) {
     if (!g_opt.keep_path) return;

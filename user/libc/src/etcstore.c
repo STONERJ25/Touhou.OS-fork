@@ -19,6 +19,17 @@
 
 const char *const etc_kept_names[] = { "passwd", "shadow", "group", "hostname", "timezone", "network.conf", "update.conf", NULL };
 
+/* Where each kept file lives while the system runs (docs/UNIFIED_ROOT.md, phase 1A): the files every program shares stay in /etc,
+ * TouhouOS's own settings are in /Hakurei/etc, where no distribution writes. The volume keeps all seven side by side under their
+ * names, as before the move, so a copy kept by an older system is found and put back at its new home. */
+static const char *const etc_live_paths[] = { "/etc/passwd", "/etc/shadow", "/etc/group", "/etc/hostname",
+                                              "/Hakurei/etc/timezone", "/Hakurei/etc/network.conf", "/Hakurei/etc/update.conf", NULL };
+
+const char *etc_live_path(const char *name) {
+    for (int i = 0; etc_kept_names[i]; i++) if (!strcmp(name, etc_kept_names[i])) return etc_live_paths[i];
+    return NULL;
+}
+
 static char g_note[160];
 
 const char *etc_note(void) { return g_note; }
@@ -376,6 +387,83 @@ int etc_validate(const char *name, const char *data, size_t len, char *why, size
     return rc;
 }
 
+/* ------------------------------------------------------------------------------------------------ the move of the programs */
+
+/* Before phase 1A of docs/UNIFIED_ROOT.md TouhouOS's programs were in /bin and /sbin, so such a system names its shells there: /bin/gapsh.
+ * Since 1A they are in /ScarletDevilMansion/bin and /sbin, and /bin (a link to usr/bin) belongs to a distribution: /bin/bash is a real
+ * shell once one is installed, and /bin/sh is TouhouOS's fallback or the distribution's dash. Both spellings meet in one rule, which
+ * the lead decided on 2026-12-01 (docs/reviews/2026-12-01-unify.md, F3 and F4):
+ *   in RAM (etc_migrate, at boot)   /bin/NAME and /sbin/NAME are read as /ScarletDevilMansion/bin/NAME (sbin/NAME) when that name does not
+ *                                   exist and TouhouOS's does: /bin/gapsh is TouhouOS's shell; /bin/bash and /bin/sh stay as written;
+ *   on the volume (keep_on_volume)  TouhouOS's own shells are kept in the old spelling, /ScarletDevilMansion/bin/NAME as /bin/NAME when
+ *                                   /bin/NAME does not exist: a build from before 1A that an update is rolled back to finds them, and
+ *                                   the rule above reads them back exactly. A shell whose /bin/NAME exists as well
+ *                                   (/ScarletDevilMansion/bin/sh: /bin/sh is the fallback) is kept as it is.
+ * Every other byte stays as it was. */
+static const char SDM[] = "/ScarletDevilMansion";
+
+/* For a shell SH (SL bytes): the length of its "/bin/" or "/sbin/" part, when it is one of those directories and one name without a
+ * slash after it; 0 otherwise. */
+static size_t old_dir(const char *sh, size_t sl) {
+    size_t d = sl > 5 && !memcmp(sh, "/bin/", 5) ? 5 : sl > 6 && !memcmp(sh, "/sbin/", 6) ? 6 : 0;
+    return d && !memchr(sh + d, '/', sl - d) && sl < 200 ? d : 0;
+}
+
+static bool exists(const char *a, size_t al, const char *b, size_t bl) {
+    char p[256];
+    if (al + bl >= sizeof p) return false;
+    memcpy(p, a, al);
+    memcpy(p + al, b, bl);
+    p[al + bl] = 0;
+    return access(p, F_OK) == 0;
+}
+
+/* Rewrites the shells of a passwd text: to_new (RAM) /bin/NAME -> SDM/bin/NAME, or the reverse (the volume). The number of shells
+ * rewritten (0: *data untouched), -1 with errno. */
+static int respell(char **data, size_t *len, bool to_new) {
+    const char *in = *data;
+    size_t n = *len, lines = 1;
+    for (size_t i = 0; i < n; i++) lines += in[i] == '\n';
+    char *out = malloc(n + lines * (sizeof SDM) + 1);               /* a rewrite adds at most 20 bytes to a line */
+    if (!out) return -1;
+    size_t o = 0;
+    int moved = 0;
+    for (size_t i = 0; i < n;) {
+        const char *line = in + i, *nl = memchr(line, '\n', n - i);
+        size_t ll = nl ? (size_t)(nl - line) : n - i, at = ll;
+        for (size_t k = 0, colons = 0; k < ll; k++) if (line[k] == ':' && ++colons == 6) { at = k + 1; break; }   /* the shell: after the sixth ':' */
+        const char *sh = line + at;
+        size_t sl = ll - at, d;
+        memcpy(out + o, line, at);
+        o += at;
+        if (to_new && (d = old_dir(sh, sl)) && !exists(sh, sl, "", 0) && exists(SDM, sizeof SDM - 1, sh, sl)) {
+            memcpy(out + o, SDM, sizeof SDM - 1);                   /* /bin/gapsh -> /ScarletDevilMansion/bin/gapsh */
+            o += sizeof SDM - 1;
+            moved++;
+        } else if (!to_new && sl > sizeof SDM - 1 && !memcmp(sh, SDM, sizeof SDM - 1) && old_dir(sh + sizeof SDM - 1, sl - (sizeof SDM - 1)) &&
+                   !exists(sh + sizeof SDM - 1, sl - (sizeof SDM - 1), "", 0)) {
+            sh += sizeof SDM - 1;                                   /* /ScarletDevilMansion/bin/gapsh -> /bin/gapsh */
+            sl -= sizeof SDM - 1;
+            moved++;
+        }
+        memcpy(out + o, sh, sl);
+        o += sl;
+        if (nl) out[o++] = '\n';
+        i += ll + (nl ? 1 : 0);
+    }
+    if (!moved) { free(out); return 0; }
+    if (o > ETC_MAX_BYTES) { free(out); errno = EFBIG; return -1; }
+    out[o] = 0;
+    free(*data);
+    *data = out;
+    *len = o;
+    return moved;
+}
+
+int etc_migrate(const char *name, char **data, size_t *len) {
+    return strcmp(name, "passwd") ? 0 : respell(data, len, true);
+}
+
 /* ------------------------------------------------------------------------------------------------ writing */
 
 int etc_volume_present(int *ro) {
@@ -389,7 +477,13 @@ int etc_volume_present(int *ro) {
 int etc_write_atomic(const char *path, const void *data, size_t len, unsigned mode, int durable) {
     char tmp[256];
     if (snprintf(tmp, sizeof tmp, "%s.new", path) >= (int)sizeof tmp) { errno = ENAMETOOLONG; return -1; }
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, mode);          /* born with the final mode: shadow is never readable */
+    /* NAME.new is made new, never opened as it is: a symbolic link there (an archive's etc/passwd.new, docs/reviews/2026-12-01-unify.md
+     * F1) would have this write, chmod and rename go through it as root. What is there goes first (a file a power cut left behind); a
+     * directory there cannot go, and the write is refused (F6). */
+    struct stat st;
+    if (lstat(tmp, &st) == 0 && S_ISDIR(st.st_mode)) { errno = EISDIR; return -1; }
+    if (unlink(tmp) < 0 && errno != ENOENT) return -1;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode);   /* born with the final mode: shadow is never readable */
     if (fd < 0) return -1;
     const char *p = data;
     size_t left = len;
@@ -407,6 +501,150 @@ int etc_write_atomic(const char *path, const void *data, size_t len, unsigned mo
     return 0;
 }
 
+static char *read_small(const char *path, size_t *len);
+
+/* Accounts in RAM only (etcstore.h; the lead's rule of 2026-12-01, which replaced matching linuxroot's manifest by name): the volume keeps
+ * root and the people, whatever wrote the live file. A user is kept when it is root (uid 0 by that name) or its uid is in the people's
+ * range; a group when it is root's, in that range, or TouhouOS's seat group shrine (gid 100: the people's desktop seats). Every other
+ * account (a distribution's system accounts that linuxroot merged, the ones a package's useradd adds, nobody and nogroup) lives in RAM
+ * only. A line whose id cannot be read is kept as it is (etc_validate refuses such a text anyway). */
+static bool kept_id(const char *line, size_t nlen, unsigned long id, bool group) {
+    if (id == 0) return nlen == 4 && !memcmp(line, "root", 4);
+    if (id >= ETC_KEPT_ID_MIN && id <= ETC_KEPT_ID_MAX) return true;
+    return group && nlen == 6 && !memcmp(line, "shrine", 6);
+}
+
+/* The id (third field) of a passwd or group line of LL bytes; false when it has none. */
+static bool line_id(const char *line, size_t ll, unsigned long *id) {
+    const char *c1 = memchr(line, ':', ll), *c2 = c1 ? memchr(c1 + 1, ':', ll - (size_t)(c1 - line) - 1) : NULL;
+    if (!c2) return false;
+    char *end;
+    *id = strtoul(c2 + 1, &end, 10);
+    return end != c2 + 1 && *end == ':';
+}
+
+/* Is the live /etc/passwd's line for the user NAME (NLEN bytes) one the volume does not keep? A shadow line belongs to whoever the passwd
+ * line of its name is (after `deluser --force games`, a distribution's, and `adduser games`, a resident, the name is a resident's:
+ * docs/reviews/2026-12-01-unify.md, F15); a shadow line without a passwd line is kept (adduser writes shadow first). */
+static bool passwd_in_ram(const char *pwtext, const char *name, size_t nlen) {
+    for (const char *p = pwtext; p && *p;) {
+        const char *nl = strchr(p, '\n');
+        size_t ll = nl ? (size_t)(nl - p) : strlen(p);
+        unsigned long id;
+        if (ll > nlen && !strncmp(p, name, nlen) && p[nlen] == ':') return line_id(p, ll, &id) && !kept_id(p, nlen, id, false);
+        p = nl ? nl + 1 : NULL;
+    }
+    return false;
+}
+
+/* DATA without the lines of the accounts in RAM only (kept_id; in shadow by the live passwd's line of the same name). Returns a malloc'd
+ * copy (*olen bytes), or NULL when nothing is left out (or for the other files). */
+static char *without_ram_accounts(const char *name, const char *data, size_t len, size_t *olen) {
+    bool pw = !strcmp(name, "passwd"), gr = !strcmp(name, "group"), sh = !strcmp(name, "shadow");
+    if (!pw && !gr && !sh) return NULL;
+    size_t pwlen = 0;
+    char *pwtext = sh ? read_small("/etc/passwd", &pwlen) : NULL;
+    if (pwtext && pwlen > ETC_MAX_BYTES) { free(pwtext); pwtext = NULL; }       /* too long to be a passwd: every shadow line is kept */
+    if (pwtext) pwtext[pwlen] = 0;                                   /* read_small's buffer holds ETC_MAX_BYTES + 1 */
+    char *out = malloc(len + 1);
+    size_t o = 0;
+    bool dropped = false;
+    for (size_t i = 0; out && i < len;) {
+        const char *line = data + i, *nl = memchr(line, '\n', len - i);
+        size_t ll = nl ? (size_t)(nl - line) + 1 : len - i;
+        const char *c1 = memchr(line, ':', ll);
+        size_t nlen = c1 ? (size_t)(c1 - line) : 0;
+        unsigned long id;
+        bool drop = c1 && (sh ? passwd_in_ram(pwtext, line, nlen) : line_id(line, ll, &id) && !kept_id(line, nlen, id, gr));
+        if (drop) dropped = true;
+        else { memcpy(out + o, line, ll); o += ll; }
+        i += ll;
+    }
+    free(pwtext);
+    if (!out || !dropped) { free(out); return NULL; }
+    *olen = o;
+    return out;
+}
+
+/* What the passwd text PW says of the user NAME (NLEN bytes): 0 no line, 1 root or one of the people, 2 any other account. */
+static int passwd_kind(const char *pw, const char *name, size_t nlen) {
+    for (const char *p = pw; p && *p;) {
+        const char *nl = strchr(p, '\n');
+        size_t ll = nl ? (size_t)(nl - p) : strlen(p);
+        unsigned long id;
+        if (ll > nlen && !strncmp(p, name, nlen) && p[nlen] == ':') return line_id(p, ll, &id) && kept_id(p, nlen, id, false) ? 1 : 2;
+        p = nl ? nl + 1 : NULL;
+    }
+    return 0;
+}
+
+/* Is there a line "NAME:" (NLEN bytes) in the first O bytes of OUT? */
+static bool has_name(const char *out, size_t o, const char *name, size_t nlen) {
+    for (size_t i = 0; i < o;) {
+        const char *line = out + i, *nl = memchr(line, '\n', o - i);
+        size_t ll = nl ? (size_t)(nl - line) + 1 : o - i;
+        if (ll > nlen && !memcmp(line, name, nlen) && line[nlen] == ':') return true;
+        i += ll;
+    }
+    return false;
+}
+
+char *etc_merge_accounts(const char *name, const char *people, size_t plen, const char *system, size_t slen, const char *pwtext, size_t *olen) {
+    bool pw = !strcmp(name, "passwd"), gr = !strcmp(name, "group"), sh = !strcmp(name, "shadow");
+    char *out = malloc(plen + slen + 3);
+    if (!out) return NULL;
+    size_t o = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        const char *t = pass ? system : people;
+        size_t n = pass ? slen : plen;
+        if (pass && !pw && !gr && !sh) break;                           /* another file: PEOPLE's text as it is */
+        for (size_t i = 0; t && i < n;) {
+            const char *line = t + i, *nl = memchr(line, '\n', n - i);
+            size_t ll = nl ? (size_t)(nl - line) : n - i;
+            const char *c1 = memchr(line, ':', ll);
+            size_t nlen = c1 ? (size_t)(c1 - line) : 0;
+            unsigned long id;
+            bool take;
+            if (!pw && !gr && !sh) take = true;
+            else if (!c1) take = !pass;                                 /* a line without a name (blank) comes from PEOPLE only */
+            else if (sh) {
+                int k = passwd_kind(pwtext, line, nlen);
+                take = pass ? k == 2 : k != 2;                          /* the people's shadow lines, and those of no passwd line yet; the others' from SYSTEM */
+            } else {
+                bool has = line_id(line, ll, &id);
+                take = pass ? has && !kept_id(line, nlen, id, gr) : !has || kept_id(line, nlen, id, gr);
+            }
+            if (take && pass && has_name(out, o, line, nlen)) take = false;     /* a name the people's side has already */
+            if (take) {
+                memcpy(out + o, line, ll);
+                o += ll;
+                out[o++] = '\n';
+            }
+            i += ll + (nl ? 1 : 0);
+        }
+    }
+    out[o] = 0;
+    *olen = o;
+    return out;
+}
+
+char *etc_volume_text(const char *name, const void *data, size_t len, size_t *olen) {
+    size_t klen = 0;
+    char *kept = without_ram_accounts(name, data, len, &klen);          /* the accounts in RAM only stay there (kept_id) */
+    if (!kept) {
+        if (!(kept = malloc(len + 1))) return NULL;
+        memcpy(kept, data, len);
+        kept[len] = 0;
+        klen = len;
+    }
+    if (!strcmp(name, "passwd") && respell(&kept, &klen, false) < 0) {   /* TouhouOS's own shells in the spelling an older build reads (respell) */
+        free(kept);                                                     /* (it only shortens; EFBIG cannot happen, ENOMEM can) */
+        return NULL;
+    }
+    *olen = klen;
+    return kept;
+}
+
 static int keep_on_volume(const char *name, const void *data, size_t len) {
     int ro;
     if (!etc_volume_present(&ro)) return 0;                           /* no volume: /etc is all there is, as before */
@@ -417,9 +655,30 @@ static int keep_on_volume(const char *name, const void *data, size_t len) {
     }
     char path[128];
     snprintf(path, sizeof path, "%s/%s", ETC_KEEP_DIR, name);
-    if (etc_write_atomic(path, data, len, etc_file_mode(name), 1) < 0) {
+    size_t klen = 0;
+    char *kept = etc_volume_text(name, data, len, &klen);               /* root and the people only, TouhouOS's shells in the old spelling */
+    if (!kept) { note("cannot keep %s: %s", path, strerror(errno)); return 1; }
+    int rc = etc_write_atomic(path, kept, klen, etc_file_mode(name), 1);
+    free(kept);
+    if (rc < 0) {
         note("cannot write %s: %s", path, strerror(errno));
         return 1;
+    }
+    return 0;
+}
+
+int etc_commit_ram(const char *name, const void *data, size_t len) {
+    g_note[0] = 0;
+    char why[120];
+    if (etc_validate(name, data, len, why, sizeof why) < 0) {
+        note("%s: %s", name, why);
+        errno = EINVAL;
+        return -1;
+    }
+    const char *path = etc_live_path(name);
+    if (etc_write_atomic(path, data, len, etc_file_mode(name), 0) < 0) {
+        note("cannot write %s: %s", path, strerror(errno));
+        return -1;
     }
     return 0;
 }
@@ -432,8 +691,7 @@ int etc_commit(const char *name, const void *data, size_t len) {
         errno = EINVAL;
         return -1;
     }
-    char path[64];
-    snprintf(path, sizeof path, "/etc/%s", name);
+    const char *path = etc_live_path(name);
     if (etc_write_atomic(path, data, len, etc_file_mode(name), 0) < 0) {
         note("cannot write %s: %s", path, strerror(errno));
         return -1;
@@ -458,8 +716,8 @@ static char *read_small(const char *path, size_t *len) {
 int etc_save(const char *name) {
     g_note[0] = 0;
     if (!etc_is_kept(name)) { note("%s is not one of the kept files", name); errno = EINVAL; return -1; }
-    char path[64], why[120];
-    snprintf(path, sizeof path, "/etc/%s", name);
+    char why[120];
+    const char *path = etc_live_path(name);
     size_t len = 0;
     char *data = read_small(path, &len);
     if (!data) { note("cannot read %s: %s", path, strerror(errno)); return -1; }
@@ -485,10 +743,8 @@ int etc_forget(const char *name) {
 
 void etc_snapshot(EtcSnapshot *snap) {
     for (int i = 0; etc_kept_names[i] && i < 8; i++) {
-        char path[64];
         struct stat st;
-        snprintf(path, sizeof path, "/etc/%s", etc_kept_names[i]);
-        if (stat(path, &st) == 0) { snap->mtime[i] = (long)st.st_mtime; snap->size[i] = (long)st.st_size; }
+        if (stat(etc_live_paths[i], &st) == 0) { snap->mtime[i] = (long)st.st_mtime; snap->size[i] = (long)st.st_size; }
         else snap->mtime[i] = snap->size[i] = -1;
     }
 }
@@ -513,11 +769,10 @@ int etc_restore(const EtcSnapshot *snap, void (*log)(const char *line)) {
     EtcSnapshot now;
     if (snap) etc_snapshot(&now);
     for (int i = 0; etc_kept_names[i]; i++) {
-        const char *name = etc_kept_names[i];
-        char src[128], alt[136], dst[64], why[120], why_alt[120];
+        const char *name = etc_kept_names[i], *dst = etc_live_paths[i];
+        char src[128], alt[136], why[120], why_alt[120];
         snprintf(src, sizeof src, "%s/%s", ETC_KEEP_DIR, name);
         snprintf(alt, sizeof alt, "%s.new", src);
-        snprintf(dst, sizeof dst, "/etc/%s", name);
         size_t len = 0;
         char *data = usable_copy(name, src, &len, why, sizeof why);
         bool from_alt = false;
@@ -529,6 +784,36 @@ int etc_restore(const EtcSnapshot *snap, void (*log)(const char *line)) {
         }
         if (!data && !why[0]) continue;                                   /* not kept: the initrd default, nothing to say */
         found++;
+        /* The volume keeps TouhouOS's own shells as /bin/NAME, the spelling of the systems before the programs moved (respell): they are
+         * read as /ScarletDevilMansion/bin/NAME in the live file only, and the kept copy stays in the old spelling, so an update that is
+         * rolled back (docs/UPDATE.md) still finds its own shells there. */
+        int moved = data ? etc_migrate(name, &data, &len) : 0;
+        if (moved < 0) {
+            snprintf(line, sizeof line, "%s: its shells cannot be read as TouhouOS's own (%s): %s names them as kept", src, strerror(errno), dst);
+            if (log) log(line);
+        }
+        /* The account files have two owners (docs/UNIFIED_ROOT.md, phase 4): the kept copy brings root and the people, the live file keeps every other account (on
+         * the OUTSIDEWORLD volume those of the distribution and its packages, which outlive a restart there; from the initrd, none). passwd comes before shadow
+         * in etc_kept_names, so shadow is sorted by the passwd just restored. A merge that is not well-formed leaves the live file alone. */
+        bool accounts = !strcmp(name, "passwd") || !strcmp(name, "group") || !strcmp(name, "shadow");
+        if (data && accounts) {
+            size_t llen = 0, plen = 0, mlen = 0;
+            char *live = read_small(dst, &llen), *pw = !strcmp(name, "shadow") ? read_small("/etc/passwd", &plen) : NULL;
+            if (live && llen > ETC_MAX_BYTES) { free(live); live = NULL; llen = 0; }
+            if (pw && plen > ETC_MAX_BYTES) { free(pw); pw = NULL; }
+            if (pw) pw[plen] = 0;
+            char *merged = etc_merge_accounts(name, data, len, live, llen, pw ? pw : "", &mlen), mwhy[120];
+            free(live);
+            free(pw);
+            if (merged && mlen != len && etc_validate(name, merged, mlen, mwhy, sizeof mwhy) < 0) {
+                snprintf(line, sizeof line, "%s with the accounts of %s is not well-formed (%s): %s is left as it is", src, dst, mwhy, dst);
+                if (log) log(line);
+                free(merged);
+                free(data);
+                continue;
+            }
+            if (merged) { free(data); data = merged; len = mlen; }
+        }
         if (snap && (now.mtime[i] != snap->mtime[i] || now.size[i] != snap->size[i])) {
             snprintf(line, sizeof line, "%s changed since boot, so the copy in %s is not put over it", dst, ETC_KEEP_DIR);
         } else if (!data) {
@@ -541,6 +826,11 @@ int etc_restore(const EtcSnapshot *snap, void (*log)(const char *line)) {
             snprintf(done + used, sizeof done - used, " %s", name);
             if (from_alt && why[0]) snprintf(line, sizeof line, "%s is damaged (%s): the complete %s.new written just before is used", src, why, name);
             else if (from_alt) snprintf(line, sizeof line, "%s is missing: the complete %s.new written just before is used", src, name);
+            else line[0] = 0;
+            if (line[0] && log) log(line);
+            if (moved > 0)
+                snprintf(line, sizeof line, "%s names %d of TouhouOS's shells as /bin/NAME, the spelling an older build reads: %s has them in %s",
+                         from_alt ? alt : src, moved, dst, SDM);
             else line[0] = 0;
         }
         if (line[0] && log) log(line);

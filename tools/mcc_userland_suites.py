@@ -46,7 +46,7 @@ def main():
         repl = {}
     print(len(repl), "programs replaced by their mcc builds", flush=True)
 
-    esp = U.make_esp("mcc-userland", repl)
+    esp = U.make_esp("mcc-userland", {f"ScarletDevilMansion/{k}": v for k, v in repl.items()})    # where tools/build.py installs the programs
     orig = qemu.Qemu.__init__
 
     def patched(self, *a, **kw):

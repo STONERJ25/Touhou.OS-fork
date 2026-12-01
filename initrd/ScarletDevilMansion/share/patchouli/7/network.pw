@@ -37,7 +37,7 @@ Under QEMU's user-mode networking the virtual router is the machine QEMU runs on
     Sockets, routes and counters.
 
 # FILES
-@ /etc/resolv.conf, /etc/hosts, /etc/network.conf
+@ /etc/resolv.conf, /etc/hosts, /Hakurei/etc/network.conf
     See resolv.conf(5), hosts(5) and network.conf(5).
 @ /proc/net/dev, route, arp, tcp, udp
     The stack's state in the usual text formats.

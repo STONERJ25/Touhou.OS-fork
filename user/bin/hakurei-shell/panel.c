@@ -21,7 +21,7 @@ static bool app_present(const AppEntry *a) {
     cmd[sizeof cmd - 1] = 0;
     char *sp = strchr(cmd, ' ');
     if (sp) *sp = 0;
-    snprintf(path, sizeof path, "/bin/%s", cmd);
+    snprintf(path, sizeof path, "/ScarletDevilMansion/bin/%s", cmd);
     return access(path, X_OK) == 0;
 }
 
@@ -86,7 +86,7 @@ static int menu_rows(MenuRow *rows) {
         }
     }
     rows[n++] = (MenuRow){ "Session", -1, SP_NONE };
-    if (access("/bin/hakurei-lock", X_OK) == 0) rows[n++] = (MenuRow){ NULL, -3, SP_LOCK };
+    if (access("/ScarletDevilMansion/bin/hakurei-lock", X_OK) == 0) rows[n++] = (MenuRow){ NULL, -3, SP_LOCK };
     rows[n++] = (MenuRow){ NULL, -2, SP_POWER };       /* shut down */
     return n;
 }

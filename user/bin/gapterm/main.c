@@ -93,9 +93,9 @@ static pid_t start_shell(const char *slave_path, int cols, int rows) {
     if (home) chdir(home);
     if (g_run) {
         tcsetpgrp(0, getpid());                                 /* Ctrl+C must reach the command: it is not an interactive shell */
-        execl("/bin/gapsh", "gapsh", "-c", g_run, (char *)NULL);
+        execl("/ScarletDevilMansion/bin/gapsh", "gapsh", "-c", g_run, (char *)NULL);
     }
-    execl("/bin/gapsh", "gapsh", "-l", (char *)NULL);
+    execl("/ScarletDevilMansion/bin/gapsh", "gapsh", "-l", (char *)NULL);
     _exit(127);
 }
 
@@ -219,7 +219,7 @@ static void handle_key(const KKey *k) {
     bool shift = k->mods & MOD_SHIFT, ctrl = k->mods & MOD_CTRL;
     if (ctrl && shift && k->code == KEY_C) { copy_selection(); return; }
     if ((ctrl && shift && k->code == KEY_V) || (shift && k->code == KEY_INSERT)) { paste(); return; }
-    if (ctrl && shift && k->code == KEY_N) { if (fork() == 0) { setsid(); execl("/bin/gapterm", "gapterm", (char *)NULL); _exit(127); } return; }
+    if (ctrl && shift && k->code == KEY_N) { if (fork() == 0) { setsid(); execl("/ScarletDevilMansion/bin/gapterm", "gapterm", (char *)NULL); _exit(127); } return; }
     if (shift && k->code == KEY_PAGEUP) { T.view_offset += T.rows - 1; T.full = true; return; }
     if (shift && k->code == KEY_PAGEDOWN) { T.view_offset -= T.rows - 1; T.full = true; return; }
     char buf[40];

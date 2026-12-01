@@ -14,15 +14,42 @@ typedef struct {
 
 typedef struct {
     const char *dll;                    /* as the import table names it, compared without case */
-    const Win32Export *exports, *more, *more2;      /* W4: more lists (seh.c's, modules.c's), or NULL */
+    const Win32Export *exports, *more, *more2, *more3;      /* W4: more lists (seh.c's, modules.c's; windows-console: crt.c's), or NULL */
 } Win32Dll;
 
 extern const Win32Dll win32_dlls[];
-extern const Win32Export seh_kernel32[], seh_ntdll[], modules_kernel32[];
+extern const Win32Export seh_kernel32[], seh_ntdll[], modules_kernel32[], shell32_exports[], ole32_exports[];
+
+/* paths.c, phase 2 of docs/UNIFIED_ROOT.md: the Windows view of the one tree (drive C: is /, with redirections). Paths are UTF-8 (the A calls' code page). */
+enum { WDEV_NONE, WDEV_NUL, WDEV_CON, WDEV_CONIN, WDEV_CONOUT, WDEV_OTHER };    /* the reserved device names */
+uint32_t win_full_path(const char *win, char *out, size_t n, char **part, int *dev);   /* GetFullPathName's work: 0 or a Windows error */
+uint32_t win_to_native(const char *win, char *out, size_t n, int *dev);             /* 0 or a Windows error; *dev for a device name */
+void native_to_win(const char *native, char *out, size_t n);                       /* a native path as a Windows full path */
+int win_name_of(const char *native_name, char *out, size_t n);                     /* one name as Windows shows it; 1 when hidden */
+uint32_t win_enoent(const char *native);                                           /* ERROR_PATH_NOT_FOUND or ERROR_FILE_NOT_FOUND */
+int win_redirects(void);
+const char *win_redirect(int i, const char **native);                              /* the Windows name and native place of redirection i */
+void winrun_paths_init(void);                                                      /* the profile, its variables and AppData folders */
+const char *win_profile(void);
 void *win32_builtin(const Win32Dll *dll, const char *name);     /* a built-in function by name, or NULL */
+const Win32Dll *win32_dll_named(const char *name);              /* the built-in DLL of that name (api-ms-win-core-*: kernel32), or NULL */
 void winrun_seh_init(void);             /* seh.c: the signal handlers that turn faults into Windows exceptions */
 void **win32_seh_top(void);             /* win32.c: the calling thread's innermost exception dispatch (seh.c) */
 extern int winrun_verbose;
+
+/* Windows-console (2026-12-01): every Windows thread stack has a guard below it, and every thread an alternate signal stack, so that running out of stack
+ * is STATUS_STACK_OVERFLOW (seh.c). Below the usable part: WINRUN_STACK_GUARD bytes that the first overflow consumes, and one page that is never usable. */
+#define WINRUN_STACK_GUARD (64 * 1024)
+#define TEB_DEALLOCATION_STACK 0x1478   /* the TEB's DeallocationStack: the bottom of the whole reservation, guard included */
+uint8_t *winrun_stack_alloc(size_t size);       /* win32.c: a stack with its guard; the usable bottom (the top is that plus size), NULL without memory */
+void winrun_seh_thread_init(void);      /* seh.c: the calling thread's alternate signal stack */
+void winrun_seh_thread_exit(void);
+uint64_t *win32_alt_stack(void);        /* win32.c: the calling thread's alternate stack, [0] low and [1] high (0 when it has none) */
+/* crt.c: what a Microsoft C runtime asks of kernel32 at start-up and exit (FLS, code pages, locale, processor features...), and advapi32 */
+extern const Win32Export crt_kernel32[], advapi32_exports[], ntdll_more[];
+void winrun_fls_thread_exit(void);      /* the FLS callbacks of the calling thread's values (at its end) */
+uint32_t *win32_last_error(void);       /* win32.c: the calling thread's last error (in its TEB) */
+void *win32_new_dummy(void);            /* win32.c: a handle that only CloseHandle accepts (a process token) */
 
 /* W4: every image in the process (the program first, then its DLLs), modules.c. */
 typedef struct WinModule {

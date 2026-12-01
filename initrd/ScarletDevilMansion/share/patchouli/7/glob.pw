@@ -20,7 +20,7 @@ In a file name expansion a slash must be matched by a slash and a leading dot by
 The matching of `find -name` is on the base name; `find -path` matches the whole path. `grep --include` understands only `*` and `?`.
 
 # EXAMPLES
-    ls /bin/p*
+    ls /ScarletDevilMansion/bin/p*
     ls *.[ch]
     case "$f" in *.txt|*.md) echo text;; esac
     f=archive.tar.gz; echo ${f%%.*}

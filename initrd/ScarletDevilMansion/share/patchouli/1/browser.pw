@@ -1,14 +1,14 @@
 .page browser 1 browse web pages and files
 
 # SYNOPSIS
-*browser* [*--trace*] [_URL_ | _PATH_]
+*browser* [*--trace*] [*--no-js*] [_URL_ | _PATH_]
 
 # DESCRIPTION
-Kyouko's browser shows web pages in a window: HTML with CSS (there is no JavaScript yet), plain text and pictures. Kyouko Kasodani is the yamabiko, the mountain echo: you shout an address into the valley and what answers comes back. Given an address or the path of a file it opens that; with nothing it opens the start page (*about:home*).
+Kyouko's browser shows web pages in a window: HTML with CSS and the pages' JavaScript, plain text and pictures. Kyouko Kasodani is the yamabiko, the mountain echo: you shout an address into the valley and what answers comes back. Given an address or the path of a file it opens that; with nothing it opens the start page (*about:home*).
 
 Pages are fetched on threads, so the window stays alive while they arrive, and a page is shown while it is still coming in. Every fetch is limited: a page may be 8 MiB, a stylesheet or picture 6 MiB, a page may ask for 400 resources, the server may be silent for 20 seconds and one download may take 90 seconds. When a limit is reached the page says so in the status line or as an error page.
 
-Secure addresses (*https://*) are checked against the root certificates in */etc/ssl/cacert.pem* (or the file named by *$SSL_CERT_FILE*): name, dates and chain. A certificate that fails gives an error page with the exact reason and no way to continue anyway. The lock beside the address field means a verified certificate; a warning triangle means plain *http*.
+Secure addresses (*https://*) are checked against the root certificates in */Hakurei/etc/ssl/cacert.pem* (or the file named by *$SSL_CERT_FILE*): name, dates and chain. A certificate that fails gives an error page with the exact reason and no way to continue anyway. The lock beside the address field means a verified certificate; a warning triangle means plain *http*.
 
 Errors are pages: the plain fact (which address, which sentence from the library that found the fault) with a remark from Kyouko next to it.
 
@@ -41,9 +41,21 @@ Errors are pages: the plain fact (which address, which sentence from the library
     Open a file with the file dialog; quit.
 
 # FORMS
-Text fields, text areas, check boxes, radio buttons and selects work; a form with *method=get* is submitted by its button or by Enter in a text field. Forms that post their data are not supported yet (the status line says so).
+Text fields, text areas, check boxes, radio buttons and selects work; a form is submitted by its button or by Enter in a text field. A form with *method=post* sends its entries as the body of the request (as application/x-www-form-urlencoded: files cannot be sent yet); going back to the answer, or reloading it, asks for its address again without the form's data.
+
+# SCRIPTS
+Pages run their scripts with Kosuzu, the system's JavaScript engine: inline and external scripts, the DOM, events, forms, timers and animation frames, requests with *fetch* and *XMLHttpRequest*, cookies and storage (below). Scripts cannot be modules. A script that runs longer than five seconds without a pause is stopped, and the scripts of that page are then off; a page's scripts may use 64 MiB. What the scripts print with *console.log*, and their errors, go to standard output as lines that begin with "browser: console". *alert* and *confirm* show a dialog; its last button stops the page's dialogs. *View > Page Log* shows the last lines of the log in a window.
+
+# REQUESTS, COOKIES AND STORAGE
+A page's scripts may ask for other addresses with *fetch* and *XMLHttpRequest*. The answer comes later, through a promise or an event: the page never waits for the network. A page reads freely what its own origin (scheme, name and port) answers; another origin's answer only when that server allows it with CORS headers (*Access-Control-Allow-Origin*), and a request that is not simple is first asked about (a preflight). A refused request is an error for the page and a line in the log that says what the answer lacked.
+
+Cookies are kept for every request of the browser while it runs (they are forgotten when it ends) and sent back as their *Domain*, *Path*, *Secure* and *SameSite* attributes say. A cookie marked *HttpOnly* goes with requests, but scripts can neither see nor change it.
+
+*localStorage* keeps up to 5 MiB per origin in *~/.config/kyouko/storage*, one JSON file per origin that any editor can read; deleting a file forgets what that site stored. *sessionStorage* is forgotten when the browser ends.
 
 # OPTIONS
+@ --no-js
+    Open pages without running their scripts (their *noscript* content shows instead).
 @ --trace
     Print a line to standard output for every navigation, every finished load and every few seconds of painting statistics (the tests read them).
 

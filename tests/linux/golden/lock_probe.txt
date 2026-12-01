@@ -1,0 +1,58 @@
+--- record locks between two processes
+F_GETLK on a file nobody locks: unlocked
+F_SETLK of a write lock on bytes 0..9: 0
+child: F_GETLK for a write lock on byte 0: a write lock, start 0, len 10, pid of the holder
+child: F_SETLK of a read lock on bytes 5..9: EAGAIN
+child: F_SETLK of a write lock on bytes 10..19, next to it: 0
+child: F_GETLK for a read lock on all 100 bytes: a write lock, start 0, len 10, pid of the holder
+the parent's own lock is no obstacle to it: unlocked
+--- a range is split, and adjacent ranges of one kind merge
+write lock on bytes 0..99: 0
+unlock bytes 40..59: 0
+child: byte 45 (in the hole): unlocked
+child: byte 10: a write lock, start 0, len 40, pid of the holder
+child: byte 70: a write lock, start 60, len 40, pid of the holder
+read locks on bytes 0..9 and 10..19: 0 0
+child: a write lock on byte 5 meets: a read lock, start 0, len 20, pid of the holder
+child: F_SETLK of a read lock on bytes 0..19 beside the parent's: 0
+the read lock becomes a write lock, the child's read lock gone with it: 0
+child: a read lock on byte 0 meets: a write lock, start 0, len 20, pid of the holder
+--- closing any descriptor of the file releases the process's locks
+child: a write lock on all 100 bytes meets: unlocked
+a write lock from byte 50 to the end of the file: 0
+child: a write lock on byte 1000 meets: a write lock, start 50, len 0, pid of the holder
+--- F_SETLKW waits
+the parent unlocks bytes 0..9: 0
+child: F_SETLKW of a write lock on bytes 0..9, while the parent held them: 0
+child: F_SETLKW that SIGALRM ends: EINTR
+--- two processes that would wait for each other
+the parent locks byte 0: 0
+F_SETLKW of byte 1, held by the child that waits for byte 0: EDEADLK
+the parent unlocks byte 0: 0
+child: F_SETLK of a write lock on byte 1: 0
+child: F_SETLKW of byte 0, after the parent let go: 0
+--- open file description locks
+F_OFD_SETLK of a write lock on bytes 0..9 through one open file: 0
+the same through another open file of the same process: EAGAIN
+F_OFD_GETLK through the other: a write lock, start 0, len 10, pid -1
+a process's F_SETLK meets it: EAGAIN
+F_OFD_SETLK with l_pid not 0: EINVAL
+after the first open file is closed, the other gets it: 0
+--- flock
+LOCK_EX through one open file: 0
+LOCK_EX | LOCK_NB through another: EAGAIN
+LOCK_SH | LOCK_NB through another: EAGAIN
+LOCK_EX | LOCK_NB through a dup of the first: 0
+an fcntl write lock on the whole file beside it: 0
+child: flock(LOCK_UN) on the inherited descriptor: 0
+after the child unlocked the shared open file, LOCK_EX | LOCK_NB through the other: 0
+--- errors
+a write lock through a read-only descriptor: EBADF
+a read lock through a write-only descriptor: EBADF
+l_type 7: EINVAL
+F_GETLK of F_UNLCK: error EINVAL
+l_start -1 from SEEK_SET: EINVAL
+flock with no operation: EINVAL
+flock with LOCK_SH | LOCK_EX: EINVAL
+a closed descriptor: EBADF EBADF
+exit status: 0

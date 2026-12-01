@@ -25,6 +25,9 @@
 #define SYS_utimes        82      /* (path, struct gtimespec times[2] or NULL, flags): access and modification time; flags & 1 = do not follow a final symlink */
 #define UTIME_NOW         0x3fffffff     /* tv_nsec values with a meaning, as in utimensat() */
 #define UTIME_OMIT        0x3ffffffe
+#define SYS_namecase      88      /* (flags): NAMECASE_FOLD = this process's lookups also find a name that differs only in case (winrun: docs/UNIFIED_ROOT.md, phase 2); -1 asks */
+#define NAMECASE_FOLD     1
+#define SYS_sigaltstack   89      /* (sp, size): this thread's alternate stack for handlers with SA_NATIVE_ONSTACK; size 0 = none (winrun: STATUS_STACK_OVERFLOW) */
 
 #define SYS_exit          0
 #define SYS_read          1
@@ -124,6 +127,7 @@
 #define SYS_setrlimit     121     /* (resource, const struct grlimit *): soft up to hard for anyone, the hard limit only down (root: up too) */
 #define SYS_prlimit       122     /* (pid, resource, const struct grlimit *new or NULL, struct grlimit *old or NULL): both at once, for another process of the same user (or any, as root) */
 #define SYS_mknod         123     /* (path, mode): a node that is not a directory: S_IFREG (or no type) an empty file, S_IFIFO a named pipe (tmpfs only: EPERM elsewhere); devices and sockets EPERM */
+#define SYS_flock         124     /* (fd, LOCK_SH | LOCK_EX | LOCK_UN, | LOCK_NB): flock(2), the whole file for the open file; the same table as fcntl's record locks (kernel/fs/filelock.c) */
 #define SYS_gsbase        127     /* (u64 base, or (u64)-1 to only read): the calling thread's GS base (IA32_GS_BASE); returns the previous one (docs/WINDOWS.md: the TEB of winrun) */
 #define SYS_nsyscalls     128
 
@@ -158,6 +162,11 @@ struct gsigaction {
 };
 #define SIG_DFL 0UL
 #define SIG_IGN 1UL
+/* Native sa_flags bits for winrun's structured exception handling (docs/WINDOWS.md; SA_NOCLDSTOP 0x1 is in abi.h). SA_NATIVE_FAULTS: the handler also runs
+ * for the program's own faults (kernel/sys/signal.c). SA_NATIVE_ONSTACK: its frame goes on the thread's alternate stack (SYS_sigaltstack) unless the thread
+ * already runs there, so that a stack overflow can still be handled. */
+#define SA_NATIVE_FAULTS  0x4UL
+#define SA_NATIVE_ONSTACK 0x8UL
 #define SIG_BLOCK   0
 #define SIG_UNBLOCK 1
 #define SIG_SETMASK 2

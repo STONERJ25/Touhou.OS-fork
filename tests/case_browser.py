@@ -375,29 +375,210 @@ def browser_internet():
         plain.close()
 
 
+JS_PAGES = Path(__file__).resolve().parent / "browser"
+GREEN_TODO = (0x00, 0xAA, 0x00)
+LIGHT = (0xE0, 0xE8, 0xFF)
+
+
+def js_routes():
+    """the pages of tests/browser/js-*: the same ones the host tests open as files (tests/host/test_browser_js.py)"""
+    r = tb.web_routes()
+    for f in JS_PAGES.glob("js-*"):
+        ctype = "text/javascript" if f.suffix == ".js" else "text/html; charset=utf-8"
+        r["/" + f.name] = (lambda data, c: lambda h: h.reply(200, data, c))(f.read_bytes(), ctype)
+    return r
+
+
+def goto(g, url):
+    g.key("l", ctrl=True)
+    g.type(url)
+    g.key("ret")
+
+
+@test
+def browser_js_counter_todo_and_form():
+    """scripts: a counter button (a handler attribute and a listener), a to-do list made with createElement (Enter in its field, click to
+    mark, a button to remove), a form checked by its submit handler (refused in red, then sent)"""
+    srv = tb.Server(js_routes())
+    base = f"http://10.0.2.2:{srv.port}"
+    try:
+        with guest("t-browser-js") as (vm, g):
+            start_browser(g, f"{base}/js-counter.html")
+            wait_log(g, r'browser: loaded .*"Counter 0"', what="(the counter page did not load)")
+            assert wait_pixel(g, 350, 70, RED), "the counter's box is not painted"
+            assert click_until(g, VIEW[0] + 100, VIEW[1] + 40, lambda: near(g, 350, 70, GREEN)), "a click on the button did not run the page's handler"
+            wait_log(g, r"browser: console log: clicked 1 click inc", what="(the listener did not log the click)")
+            g.shot("counter-1")
+            assert click_until(g, VIEW[0] + 100, VIEW[1] + 40, lambda: near(g, 350, 70, RED)), "the second click did not change the box back"
+            wait_log(g, r"browser: console log: clicked 2 click inc")
+            click_until(g, VIEW[0] + 100, VIEW[1] + 160, logged(g, r"browser: console log: alert: Counter is 2"))     # alert(): a dialog, the script waits
+            time.sleep(2)
+            g.shot("alert")
+            assert near(g, 350, 70, RED), "the script went on before the alert was closed"
+            g.key("ret")
+            assert wait_pixel(g, 350, 70, BLUE), "the script did not go on after the alert was closed"
+
+            goto(g, f"{base}/js-todo.html")
+            wait_log(g, r'browser: loaded .*"To do"', what="(the to-do page did not load)")
+            wait_log(g, r"browser: console log: items 2 Buy tea/Feed the cat")
+            assert wait_pixel(g, 200, 117, LIGHT, 8), "the second item made by the script is not painted"
+            g.click(VIEW[0] + 120, VIEW[1] + 32)                                      # the field, then Enter: the keydown handler clicks Add
+            g.type("Make tea")
+            g.key("ret")
+            wait_log(g, r"browser: console log: items 3 Buy tea/Feed the cat/Make tea", what="(Enter in the field did not add an item)")
+            assert wait_pixel(g, 200, 151, LIGHT, 8), "the new item is not painted"
+            g.shot("todo-3")
+            click_until(g, VIEW[0] + 30, VIEW[1] + 84, logged(g, r"browser: console log: done Buy tea true"))
+            assert wait_pixel(g, 200, 84, GREEN_TODO), "the item marked done is not green"
+            click_until(g, VIEW[0] + 390, VIEW[1] + 117, logged(g, r"browser: console log: items 2 Buy tea/Make tea"))
+            assert wait_pixel(g, 200, 151, WHITE, 8), "the removed item is still painted"
+            g.shot("todo-removed")
+
+            goto(g, f"{base}/js-form.html")
+            wait_log(g, r'browser: loaded .*"Form check"', what="(the form page did not load)")
+            click_until(g, VIEW[0] + 70, VIEW[1] + 155, logged(g, r"browser: console log: form says: Please give your name"))
+            assert wait_pixel(g, 200, 220, RED), "the refusal is not shown in red"
+            assert not any(r.startswith("/js-form-done.html") for r in srv.requests), "the refused form was sent"
+            g.click(VIEW[0] + 120, VIEW[1] + 32)
+            g.type("Reimu")
+            click_until(g, VIEW[0] + 166, VIEW[1] + 112, logged(g, r"agree=true"))   # the check box: its change event
+            g.click(VIEW[0] + 70, VIEW[1] + 155)
+            wait_log(g, r'browser: loaded .*"Form sent"', what="(the valid form was not sent)")
+            sent = [r for r in srv.requests if r.startswith("/js-form-done.html")]
+            assert sent and "name=Reimu" in sent[0] and "agree=on" in sent[0], srv.requests
+            g.shot("form-sent")
+    finally:
+        srv.close()
+
+
+@test
+def browser_js_timers_errors_and_runaways():
+    """scripts: a setTimeout/requestAnimationFrame animation, a page whose scripts throw (logged, the page still shown), a script that loops
+    for ever (stopped by the budget, the browser stays usable), and the time a script takes to build 1000 elements"""
+    srv = tb.Server(js_routes())
+    base = f"http://10.0.2.2:{srv.port}"
+    try:
+        with guest("t-browser-js2") as (vm, g):
+            start_browser(g, f"{base}/js-anim.html", env="BROWSER_SCRIPT_MS=2000")
+            wait_log(g, r'browser: loaded .*"Moving"', what="(the animation page did not load)")
+            log = wait_log(g, r"browser: console log: animation done 30 10", timeout=120, what="(the animation did not finish)")
+            assert "interval stopped" in log, log[-800:]
+            assert wait_pixel(g, 325, 65, BLUE), "the box did not move to its end"
+            assert near(g, 25, 65, WHITE, 8), "the box is still painted at its start"
+            g.shot("anim-end")
+
+            goto(g, f"{base}/js-throw.html")
+            log = wait_log(g, r"Uncaught \(in promise\) TypeError: nobody catches this", what="(the rejected promise was not reported)")
+            assert "browser: console error: Uncaught Error: boom from the page" in log, log[-1500:]
+            wait_log(g, r"browser: console error: Uncaught ReferenceError: .*undefinedFunction", what="(the error in a timer was not reported)")
+            assert wait_pixel(g, 350, 70, GREEN), "the page that throws is not shown"
+
+            goto(g, f"{base}/js-loop.html")
+            log = wait_log(g, r"A script ran for more than 2000 ms and was stopped", timeout=120, what="(the endless loop was not stopped)")
+            assert wait_pixel(g, 350, 70, BLUE), "the page after the endless script is not painted"
+            g.shot("loop-stopped")
+
+            goto(g, f"{base}/js-build.html")
+            log = wait_log(g, r"browser: console log: build 1000 elements: [0-9.]+ ms", what="(the 1000 elements were not built)")
+            m = re.search(r"build 1000 elements: ([0-9.]+) ms; read and change them: ([0-9.]+) ms", log)
+            print(f"1000 elements: built in {m.group(1)} ms, read and changed in {m.group(2)} ms (QEMU)")
+            g.shot("thousand")
+
+            goto(g, f"{base}/js-counter.html")                                       # still alive, and the next page runs its scripts
+            wait_log(g, r'browser: loaded .*"Counter 0"', what="(the browser did not load a page after the runaway script)")
+            assert click_until(g, VIEW[0] + 100, VIEW[1] + 40, lambda: near(g, 350, 70, GREEN)), "scripts do not run on the page after the runaway one"
+    finally:
+        srv.close()
+
+
+NET_DEMO = """<!doctype html><html><head><meta charset="utf-8"><title>Net demo</title>
+<style>body{margin:0} #box{position:absolute;left:300px;top:20px;width:100px;height:100px;background:#c8102e}
+#send{position:absolute;left:20px;top:20px;width:160px;height:40px}</style></head><body>
+<form id="f"><input name="who" value="Marisa" style="position:absolute;left:20px;top:80px"></form>
+<button id="send">Send</button>
+<div id="box"></div>
+<script>
+var n = Number(localStorage.getItem("visits") || 0) + 1;
+localStorage.setItem("visits", String(n));
+console.log("visits " + n);
+console.log("cookies " + document.cookie);
+fetch("/data.json").then(r => r.json()).then(j => { console.log("fetched " + j.name + " " + j.count); document.getElementById("box").style.background = "#00aa00"; });
+document.getElementById("send").addEventListener("click", function () {
+  fetch("/echo", {method: "POST", body: new FormData(document.getElementById("f"))}).then(r => r.json()).then(j => {
+    console.log("posted " + j.method + " " + (j.body.indexOf("Marisa") >= 0) + " " + j.cookie);
+    document.getElementById("box").style.background = "#0000cc";
+  });
+});
+</script></body></html>"""
+
+
+@test
+def browser_net_fetch_cookies_and_storage():
+    """the network from scripts: a page fetches JSON (its box turns green), posts its form with fetch (blue), sees its cookie but not the
+    HttpOnly one, and counts its visits in localStorage, which survives quitting and starting the browser again"""
+    import test_browser_net as tbn
+    routes = tbn.routes_a()
+    routes["/net.html"] = lambda s: (200, [("Content-Type", "text/html; charset=utf-8"), ("Set-Cookie", "seen=yes; Path=/"),
+                                           ("Set-Cookie", "hidden=1; HttpOnly; Path=/")], NET_DEMO.encode())
+    site = tbn.Site(routes, "127.0.0.1")
+    url = "http://10.0.2.2:%d/net.html" % site.httpd.server_address[1]
+    try:
+        with guest("t-browser-net") as (vm, g):
+            start_browser(g, url)
+            wait_log(g, r'browser: loaded .*"Net demo"', what="(the page did not load)")
+            log = wait_log(g, r"browser: console log: fetched Reimu 3", what="(the fetch did not complete)")
+            assert "browser: console log: visits 1" in log, log[-1500:]
+            assert "browser: console log: cookies seen=yes" in log and "hidden" not in log.split("cookies ")[1].split("\n")[0], log[-1500:]
+            assert wait_pixel(g, 350, 70, GREEN), "the fetched data did not change the page"
+            g.shot("net-fetched")
+            click_until(g, VIEW[0] + 100, VIEW[1] + 40, logged(g, r"browser: console log: posted POST true"))
+            log = wait_log(g, r"browser: console log: posted POST true", what="(the form was not posted with fetch)")
+            assert "hidden=1" in log.split("posted POST true")[1].split("\n")[0], "the HttpOnly cookie did not go with the request: " + log[-800:]
+            assert wait_pixel(g, 350, 70, BLUE), "the answer to the post did not change the page"
+            posts = [s for s in site.seen if s["method"] == "POST" and s["path"] == "/echo"]
+            assert posts and posts[-1]["headers"].get("content-type", "").startswith("multipart/form-data"), posts
+            g.key("q", ctrl=True)                                                       # quit, and start again: localStorage is on disk
+            time.sleep(2)
+            start_browser(g, url)
+            wait_log(g, r"browser: console log: visits 2", what="(localStorage did not survive a restart of the browser)")
+            print("stored: " + g.sh("cat ~/.config/kyouko/storage/*.json", timeout=30).strip()[:200])
+    finally:
+        site.close()
+
+
 @test
 def browser_https_and_the_certificate_check():
-    """https with a certificate the guest trusts, and the refusal (an error page, nothing of the server's page) when it does not"""
+    """https with a certificate the guest trusts, and the refusal (an error page, nothing of the server's page) with roots that do not
+    hold its CA and with no roots at all. Every start names its roots with $SSL_CERT_FILE, so a store the image ships changes nothing."""
     try:
         import cryptography  # noqa: F401
     except ImportError:
         print("skipped: the Python cryptography package is needed to make test certificates")
         return
     paths = tb.make_certs(BUILD / "browser-tls-guest", ["10.0.2.2"])
+    other = tb.make_certs(BUILD / "browser-tls-guest-other", ["10.0.2.2"], ca_name="Somebody Else's CA")
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(paths[1], paths[2])
     secure = tb.Server(routes(), ctx)
-    plain = tb.Server({"/ca.pem": lambda h: h.reply(200, paths[0].read_bytes(), "application/x-pem-file")})
+    plain = tb.Server({"/ca.pem": lambda h: h.reply(200, paths[0].read_bytes(), "application/x-pem-file"),
+                       "/other.pem": lambda h: h.reply(200, other[0].read_bytes(), "application/x-pem-file")})
+    url = f"https://10.0.2.2:{secure.port}/q1.html"
     try:
         with guest("t-browser-tls") as (vm, g):
-            g.sh(f"fetch -q -O /tmp/ca.pem http://10.0.2.2:{plain.port}/ca.pem", timeout=60)
-            start_browser(g, f"https://10.0.2.2:{secure.port}/q1.html", env="SSL_CERT_FILE=/tmp/ca.pem")
+            g.sh(f"fetch -q -O /tmp/ca.pem http://10.0.2.2:{plain.port}/ca.pem; fetch -q -O /tmp/other.pem http://10.0.2.2:{plain.port}/other.pem", timeout=60)
+            start_browser(g, url, env="SSL_CERT_FILE=/tmp/ca.pem")
             wait_log(g, r'browser: loaded .*"Q one"', timeout=150, what="(the https page did not load)")
             assert wait_pixel(g, 52, 104, RED), "the https page is not painted"
             g.shot("secure")
             g.key("q", ctrl=True)
             time.sleep(2)
-            start_browser(g, f"https://10.0.2.2:{secure.port}/q1.html")               # no root store: refused
+            start_browser(g, url, env="SSL_CERT_FILE=/tmp/other.pem")                  # roots without its CA (as a shipped store is): refused
+            wait_log(g, r'"That voice is not who it claims to be"', timeout=150, what="(the page whose CA is not trusted was not refused)")
+            assert not near(g, 52, 104, RED, 10)
+            g.shot("untrusted")
+            g.key("q", ctrl=True)
+            time.sleep(2)
+            start_browser(g, url, env="SSL_CERT_FILE=/nonexistent/roots.pem")          # no roots at all: refused
             wait_log(g, r'"The shrine keeps no list of trusted voices"', timeout=150, what="(the page without a root store was not refused)")
             assert not near(g, 52, 104, RED, 10)
             g.shot("refused")

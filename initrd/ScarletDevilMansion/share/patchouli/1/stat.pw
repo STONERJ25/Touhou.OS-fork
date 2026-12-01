@@ -10,8 +10,8 @@
 0, or 1 if a file does not exist.
 
 # EXAMPLES
-    stat /Hakurei/etc/passwd
-    stat /bin/ls
+    stat /etc/passwd
+    stat /ScarletDevilMansion/bin/ls
 
 # SEE ALSO
 ls(1), chmod(1), find(1)

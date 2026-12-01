@@ -52,7 +52,7 @@ static bool read_conf(const char *file, KWallConfig *cfg) {
 bool k_wallpaper_config(KWallConfig *cfg) {
     char file[600];
     if (user_conf_path(file, sizeof file) && read_conf(file, cfg)) return true;
-    return read_conf("/etc/hakurei/wallpaper", cfg);
+    return read_conf("/Hakurei/etc/hakurei/wallpaper", cfg);
 }
 
 static int mkdir_p(const char *path, mode_t mode) {
@@ -92,7 +92,7 @@ uint64_t k_wallpaper_stamp(void) {
     struct stat st;
     uint64_t h = 1469598103934665603ULL;
     int any = 0;
-    const char *candidates[2] = { NULL, "/etc/hakurei/wallpaper" };
+    const char *candidates[2] = { NULL, "/Hakurei/etc/hakurei/wallpaper" };
     if (user_conf_path(file, sizeof file)) candidates[0] = file;
     for (int i = 0; i < 2; i++) {
         if (!candidates[i] || stat(candidates[i], &st) < 0) continue;

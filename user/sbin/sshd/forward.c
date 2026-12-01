@@ -18,7 +18,8 @@
  *
  * Caps: sshd.forwardmax=N channels per connection (16 unless said, at most FWD_MAX_HARD), sshd.forwardtotal=N for the whole server (64; 0 = only the
  * per-connection cap), counting both kinds; FWD_LISTENERS -R ports per connection. The connections are processes of their own, so the total is kept
- * in slot files in /var/run/sshd (root's, 0700): a channel holds the file it created with O_EXCL and removes it when it ends; the listening process
+ * in slot files in /run/sshd (root's, 0700; /run is the kernel's since phase 1B of docs/UNIFIED_ROOT.md, and nothing of ours is made in /var, where a Linux
+ * distribution's var/run -> /run link has to go): a channel holds the file it created with O_EXCL and removes it when it ends; the listening process
  * removes the files of a connection process that ended without doing so (fwd_reaped), and a full set is checked for owners that no longer exist
  * before an open is refused.
  *
@@ -68,7 +69,7 @@
 #define FWD_DRAIN_MS    30000           /* after the peer's CLOSE, how long the bytes that came before it may take to reach the target */
 #define FWD_LOOKUPS     4               /* resolver children at once, per connection */
 #define FWD_LOG_CHANNELS 20            /* channels (and -R requests) per connection that get their lines in the log */
-#define FWD_RUN_DIR     "/var/run/sshd"
+#define FWD_RUN_DIR     "/run/sshd"     /* the kernel makes /run (kernel/fs/layout.c); sshd makes only this directory in it */
 
 /* reasons of a refused open (RFC 4254, section 5.1) */
 enum { OPEN_PROHIBITED = 1, OPEN_CONNECT_FAILED = 2, OPEN_UNKNOWN_TYPE = 3, OPEN_RESOURCE_SHORTAGE = 4 };
@@ -252,8 +253,7 @@ static void slot_give(int i) {
 
 void fwd_setup(void) {
     if (g_fwd_total > 0) {
-        mkdir("/var/run", 0755);
-        mkdir(FWD_RUN_DIR, 0700);
+        mkdir(FWD_RUN_DIR, 0700);                                     /* in the kernel's /run: never /var/run, which a distribution makes a link (docs/reviews/2026-12-01-unify.md, F13) */
         struct stat st;
         if (lstat(FWD_RUN_DIR, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0 || (st.st_mode & 022)) {
             slog("%s is not a directory of root's that only root can write: port forwarding is off", FWD_RUN_DIR);

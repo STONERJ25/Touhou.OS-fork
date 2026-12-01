@@ -7,7 +7,7 @@
 `egrep` is `grep -E`: the pattern is an extended regular expression. All the options of grep(1) are accepted.
 
 # EXAMPLES
-    egrep 'root|reimu' /Hakurei/etc/passwd
+    egrep 'root|reimu' /etc/passwd
     ls | egrep '\.(c|h)$'
 
 # SEE ALSO

@@ -18,7 +18,7 @@
 
 # EXAMPLES
     echo -n abc | sha256sum
-    sha256sum /bin/* > /tmp/sums
+    sha256sum /ScarletDevilMansion/bin/* > /tmp/sums
     sha256sum -c /tmp/sums | grep -v OK
 
 # SEE ALSO

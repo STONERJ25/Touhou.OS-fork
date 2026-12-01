@@ -492,15 +492,16 @@ static void reap_children(void) {
 
 void ex_spawn_explorer(const char *path) {
     char *argv[3] = { "explorer", (char *)path, NULL };
-    spawn("/bin/explorer", argv);
+    spawn("/ScarletDevilMansion/bin/explorer", argv);
 }
 
 static void spawn_terminal(const char *title, const char *cmd) {
     char *argv[6] = { "gapterm", "-t", (char *)title, "-e", (char *)cmd, NULL };
-    spawn("/bin/gapterm", argv);
+    spawn("/ScarletDevilMansion/bin/gapterm", argv);
 }
 
-/* A script whose #! line names a shell that does not exist here (there is no /bin/sh) is handed to gapsh instead. */
+/* A script whose #! line names a shell that does not exist here (/bin/bash; /bin/sh is a fallback link to gapsh until a distribution brings its own)
+ * is handed to gapsh instead. */
 static bool script_needs_gapsh(const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) return false;
@@ -589,13 +590,13 @@ void ex_open_path_with(const char *path, int how) {
     if (kind == 5) {                                                     /* a sound file: the Jukebox, which starts playing it */
         char *jargv[4] = { "jukebox", "-p", (char *)path, NULL };
         ex_trace("open %s with jukebox", path);
-        spawn("/bin/jukebox", jargv);
+        spawn("/ScarletDevilMansion/bin/jukebox", jargv);
         return;
     }
     const char *prog = kind == 4 ? "gallery" : kind == 2 ? "sketchbook" : "notebook";
     char *argv[3] = { (char *)prog, (char *)path, NULL };
-    char bin[32];
-    snprintf(bin, sizeof bin, "/bin/%s", prog);
+    char bin[64];
+    snprintf(bin, sizeof bin, "/ScarletDevilMansion/bin/%s", prog);
     ex_trace("open %s with %s", path, argv[0]);
     spawn(bin, argv);
 }

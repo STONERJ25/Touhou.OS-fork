@@ -9,6 +9,7 @@ is computed from the *source tree* that was handed to mke2fs, and e2fsprogs' own
 the inodes and their extents). The generator and the parser are written to the same reading of the on-disk document; docs/EXT4.md lists where that could hide an error that none of
 this finds.
 """
+import hashlib
 import os
 import re
 import shutil
@@ -29,7 +30,7 @@ from ext4img import MIB, GIB  # noqa: E402
 TOOL = ROOT / "build" / "host-ext4" / "ext4tool"
 IMGDIR = Path(os.environ.get("TOUHOU_EXT4_IMAGES", Path(tempfile.gettempdir()) / "touhou-ext4-host"))
 WORK = IMGDIR / "damaged"
-SOURCES = [ROOT / "tests/host/ext4tool.c", ROOT / "kernel/fs/ext4_core.c"]
+SOURCES = [ROOT / "tests/host/ext4tool.c", ROOT / "kernel/fs/ext4_core.c", ROOT / "kernel/fs/ext4_write.c", ROOT / "kernel/fs/ext4_journal.c"]
 HEADERS = [ROOT / "kernel/fs/ext4_priv.h"]
 HAVE_TOOLS = shutil.which("gcc") is not None and ext4img.have_tools()
 
@@ -989,22 +990,554 @@ class Fuzz(Base):
             print(f"\n  journal: {out.decode().strip()}", file=sys.stderr)
 
 
-class Source(unittest.TestCase):
-    def test_the_source_has_no_way_to_write(self):
-        """Read only for ever: the parser and the glue mention no function that writes to a device or a file."""
-        banned = [r"\bblk_write\b", r"\bblk_flush\b", r"\bblk_write_as\b", r"\bfwrite\b", r"\.write\s*=", r"->write\b", r"\bpwrite\b", r"\bmemcpy\s*\(\s*v->dev"]
-        for name in ("ext4_core.c", "ext4_priv.h", "ext4.c"):
-            p = ROOT / "kernel" / "fs" / name
-            if not p.exists():
+import ext4ops  # noqa: E402
+
+WRITE_WORK = IMGDIR / "write"
+
+
+class Write(Base):
+    """The writer (kernel/fs/ext4_write.c, docs/EXT4.md "Writing"): randomized operation sequences whose every answer must be Linux's, after which e2fsck -fn must find
+    nothing and debugfs must read the model back (tests/host/ext4ops.py); hash trees and extent trees driven to their deeper shapes; the refusals; a read-only open never
+    writes; times, owners and attributes of existing files survive."""
+
+    def log(self, s):
+        print(s, file=sys.stderr)
+
+    def randomized(self, name, steps, block, mkfs="-O ^has_journal", size=128, seed=1):
+        n = ext4ops.randomized(TOOL, WRITE_WORK / name, steps=steps, seed=seed, block=block, mkfs=mkfs.split(), size_mb=size, round_len=500, log=self.log)
+        self.assertGreaterEqual(n, steps)
+
+    def test_randomized_4k_default_features(self):
+        """mkfs.ext4 -O ^has_journal (metadata_csum, 64bit, flex_bg, dir_index, extents, 256-byte inodes), 4 KiB blocks, 2500 operations."""
+        self.randomized("r4k", int(os.environ.get("TOUHOU_EXT4_STEPS", "2500")), 4096, seed=21)
+
+    def test_randomized_1k_blocks(self):
+        """1 KiB blocks: more extents per file, deeper trees, directory blocks that fill fast."""
+        self.randomized("r1k", 1500, 1024, size=96, seed=22)
+
+    def test_randomized_gdt_csum_without_metadata_csum(self):
+        """The older descriptor checksum (crc16 of uninit_bg) instead of metadata_csum."""
+        self.randomized("rgdt", 1000, 4096, "-O ^has_journal,^metadata_csum,uninit_bg", seed=23)
+
+    def test_randomized_32_byte_descriptors_no_flex_bg(self):
+        """No 64bit (32-byte group descriptors), no flex_bg (every group's bitmaps and table in the group itself), no checksums at all, 2 KiB blocks."""
+        self.randomized("rold", 1000, 2048, "-O ^has_journal,^64bit,^flex_bg,^metadata_csum,^uninit_bg", seed=24)
+
+    def test_randomized_128_byte_inodes(self):
+        """Inodes without extra fields: times in seconds only, no creation time, a 16-bit inode checksum."""
+        self.randomized("ri128", 1000, 4096, "-O ^has_journal -I 128", seed=25)
+
+    def test_randomized_meta_bg(self):
+        """meta_bg (the descriptors of each meta group in its first, second and last group) without resize_inode, 1 KiB blocks."""
+        self.randomized("rmeta", 1000, 1024, "-O ^has_journal,meta_bg,^resize_inode", seed=26)
+
+    def test_randomized_64k_blocks(self):
+        """Blocks of 64 KiB: directory records of 65536 bytes (stored as 65535), extent nodes of 5459 entries, hash-tree nodes of 8187 slots."""
+        self.randomized("r64k", 800, 65536, size=512, seed=27)
+
+    def test_a_directory_becomes_a_two_level_hash_tree(self):
+        """6000 names in one directory on 1 KiB blocks: linear, then a tree (leaf splits), then an index of two levels; a third removed, renames out and in, grown again."""
+        img = ext4ops.scripted(TOOL, WRITE_WORK / "bigdir", ext4ops.bigdir_rounds(6000), block=1024, size_mb=64, log=self.log)
+        rc, out, err = tool(img, "dxinfo", "/big")
+        self.assertIn("dx=0 version=1 levels=1", out.decode())
+        rc, out, err = tool(img, "lookups", "/big")
+        self.assertRegex(out.decode(), r"dx_fallback=0\b")
+
+    def test_large_dir_a_third_index_level(self):
+        """large_dir: 40000 names of 240 to 248 bytes in one directory on 1 KiB blocks (three to a leaf) need an index of three levels; a third removed, renames, grown again.
+        About a minute."""
+        img = ext4ops.scripted(TOOL, WRITE_WORK / "largedir", ext4ops.bigdir_rounds(40000, namelen=(240, 248)), block=1024, size_mb=256,
+                               mkfs=("-O", "^has_journal,large_dir", "-N", "50000"), log=self.log)
+        rc, out, err = tool(img, "dxinfo", "/big")
+        self.assertIn("dx=0 version=1 levels=2", out.decode())
+
+    def test_extent_trees_grow_split_and_shrink(self):
+        """A file of 3000 extents on 1 KiB blocks (a tree of depth 2), 750 more written into its holes (splits inside full leaves, the tree packed again), then cut back to
+        nothing in six steps; and a file growing behind it in big writes."""
+        ext4ops.scripted(TOOL, WRITE_WORK / "frag", ext4ops.fragment_rounds(3000, 1024), block=1024, size_mb=64, log=self.log)
+
+    def test_refusals_with_their_reasons(self):
+        """Features this driver does not write, block maps, a volume not unmounted cleanly or marked with errors: refused read-write, with the reason. (A journal is
+        written since phase 3b: mkfs.ext4's default volume is taken; the journals it is not are JournalWrite's.)"""
+        images("ext4", "ext4_inline", "ext2_1k", "ext4_nojournal")
+        cases = {image_path("ext4_inline"): r"does not write correctly: .*inline_data", image_path("ext2_1k"): r"block maps"}
+        rc, out, err = tool(image_path("ext4"), "--rw", "rwcheck")
+        self.assertIn("rw=0 why=", out.decode(), "a journaled volume of mkfs.ext4's defaults is written")
+        WRITE_WORK.mkdir(parents=True, exist_ok=True)
+        for feat, why in (("bigalloc", "bigalloc"), ("mmp", "mmp"), ("quota", "quota"), ("encrypt", "encrypt"), ("casefold", "casefold"), ("orphan_file", "orphan_file"),
+                          ("project", "project"), ("ea_inode", "ea_inode")):
+            img = WRITE_WORK / f"feat-{feat}.img"
+            r = subprocess.run(["mkfs.ext4", "-q", "-F", "-O", f"^has_journal,{feat}", *(["-C", "16384"] if feat == "bigalloc" else []), str(img), "16M"], capture_output=True)
+            if r.returncode:
+                self.log(f"  (mkfs.ext4 cannot make a volume with {feat} alone: not checked)")
                 continue
-            text = re.sub(r"/\*.*?\*/", "", p.read_text(), flags=re.S)
-            text = re.sub(r"//.*", "", text)
-            for pat in banned:
-                for m in re.finditer(pat, text):
-                    line = text[:m.start()].count("\n") + 1
-                    ctx = text.splitlines()[line - 1]
-                    # the glue's refusals are the only mention of a write method: they all return EROFS
-                    self.assertTrue(name == "ext4.c" and "ext4_no" in ctx, f"{name}:{line}: {ctx.strip()}")
+            cases[img] = r"does not write correctly: .*" + why
+        for img, why in cases.items():
+            rc, out, err = tool(img, "--rw", "rwcheck")
+            self.assertRegex(out.decode(), r"rw=-30 why=.*" + why, str(img))
+            rc, out, err = tool(img, "--rw", "ops", "/dev/null")
+            self.assertEqual(rc, 3, f"{img}: the writer must not start")
+        rc, out, err = tool(image_path("ext4_nojournal"), "--rw", "rwcheck")
+        self.assertIn("rw=0 why=", out.decode())
+        img = WORK / "unknown-rocompat.img"                             # a ro_compat bit nobody knows yet: a reader may ignore it, a writer may not
+        shutil.copyfile(image_path("ext4_nojournal"), img)
+        with open(img, "r+b") as f:
+            f.seek(1024 + 0x64)
+            ro = struct.unpack("<I", f.read(4))[0]
+            f.seek(1024 + 0x64)
+            f.write(struct.pack("<I", ro | 0x40000000))
+        rc, out, err = tool(img, "walk")
+        self.assertEqual(rc, 0, "the reader still reads it")
+        rc, out, err = tool(img, "--rw", "rwcheck")
+        self.assertRegex(out.decode(), r"rw=-30 why=.*does not write correctly: 0x40000000")
+        for state, why in ((0, "not unmounted cleanly"), (3, "marked as having errors")):
+            img = WORK / f"state{state}.img"
+            shutil.copyfile(image_path("ext4_nojournal"), img)
+            subprocess.run(["debugfs", "-w", "-R", f"ssv state {state}", str(img)], capture_output=True, check=True)
+            rc, out, err = tool(img, "--rw", "rwcheck")
+            self.assertRegex(out.decode(), r"rw=-30 why=.*" + why)
+
+    def test_a_read_only_open_never_writes(self):
+        """Without --rw there is no write callback: a whole walk of a volume the writer could take writes nothing, and the image is unchanged."""
+        images("ext4_nojournal")
+        img = WORK / "ro-check.img"
+        shutil.copyfile(image_path("ext4_nojournal"), img)
+        h = hashlib.sha256(img.read_bytes()).hexdigest()
+        for args in (("walk",), ("--rw", "walk"), ("--rw", "rwcheck")):
+            rc, out, err = tool(img, *args)
+            self.assertIn("device_writes=0", err, args)
+        self.assertEqual(hashlib.sha256(img.read_bytes()).hexdigest(), h)
+
+    def run_ops(self, img, lines, pool=None):
+        WRITE_WORK.mkdir(parents=True, exist_ok=True)
+        sp = WRITE_WORK / "one.ops"
+        sp.write_text("".join("\t".join(map(str, l)) + "\n" for l in lines), encoding="utf-8")
+        pool = pool or (WRITE_WORK / "pool.bin")
+        if not pool.exists():
+            pool.write_bytes(os.urandom(ext4ops.POOL_SIZE))
+        rc, out, err = tool(img, "--rw", "ops", sp, pool)
+        self.assertEqual(rc, 0, out.decode() + err)
+        return [int(l.split()[1]) for l in out.decode().splitlines() if len(l.split()) == 2 and l.split()[0].isdigit()]
+
+    def fsck_clean(self, img):
+        rc, problems = ext4ops.fsck(img)
+        self.assertEqual((rc, problems), (0, []), f"e2fsck -fn: {problems}")
+
+    def test_times_owners_and_an_open_file_without_a_name(self):
+        """The four times with nanoseconds (the creation time too), owners above 16 bits; a file that loses its last name while open is freed at its close (the free
+        counts come back)."""
+        img = WRITE_WORK / "times.img"
+        WRITE_WORK.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-O", "^has_journal", str(img), "32M"], check=True, capture_output=True)
+        rc, out, err = tool(img, "statfs")
+        free0 = out.decode().split()
+        got = self.run_ops(img, [("create", "/t", "640"), ("utime", "/t", 1234567890, 2000000000, 111, 999999999), ("chown", "/t", 70000, 3000000),
+                                 ("create", "/o", "644"), ("write", "/o", 0, 1000000, 0), ("open", 1, "/o"), ("unlink", "/o"), ("writeh", 1, 1000000, 500000, 7),
+                                 ("sync",), ("close", 1), ("unlink", "/t")])
+        self.assertEqual(got, [0, 0, 0, 0, 1000000, 0, 0, 500000, 0, 0, 0])
+        self.fsck_clean(img)
+        rc, out, err = tool(img, "statfs")
+        self.assertEqual(out.decode().split(), free0, "the blocks and the inodes came back (the open file's at its close)")
+        got = self.run_ops(img, [("create", "/t", "640"), ("utime", "/t", 1234567890, 2000000000, 111, 999999999), ("chown", "/t", 70000, 3000000)])
+        o = debugfs_batch(img, ["stat /t"])["stat /t"]
+        self.assertRegex(o, r"User:\s+70000\s+Group:\s+3000000")
+        self.assertRegex(o, r"atime: 0x499602d2:000001bc")             # 1234567890 s, 111 ns (<< 2)
+        self.assertRegex(o, r"mtime: 0x77359400:ee6b27fc")             # 2000000000 s, 999999999 ns (<< 2)
+        self.assertRegex(o, r"crtime: 0x[0-9a-f]{8}:[0-9a-f]{8}")
+        self.assertRegex(o, r"Mode:\s+0640")
+        self.fsck_clean(img)
+
+    def test_a_full_volume(self):
+        """Writing until the volume is full gives a short write, then ENOSPC; the last inode, then ENOSPC; the volume stays consistent, and everything comes back when the
+        files go."""
+        img = WRITE_WORK / "full.img"
+        WRITE_WORK.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-O", "^has_journal", "-N", "64", str(img), "8M"], check=True, capture_output=True)
+        rc, out, err = tool(img, "statfs")
+        free0 = out.decode().split()
+        ops = [("create", "/big", "644")] + [("write", "/big", k * 2000000, 2000000, 0) for k in range(6)]
+        ops += [("create", f"/f{k}", "644") for k in range(60)] + [("mkdir", "/d", "755"), ("symlink", "x" * 200, "/longlink")]
+        got = self.run_ops(img, ops)
+        self.assertEqual(got[0], 0)
+        written = [x for x in got[1:7]]
+        self.assertTrue(any(0 < x < 2000000 for x in written) and written[-1] == -28, f"a short write, then ENOSPC: {written}")
+        self.assertIn(-28, got[7:], "the inodes ran out")
+        self.fsck_clean(img)
+        names = ["/big"] + [f"/f{k}" for k in range(60)] + ["/longlink"]
+        got = self.run_ops(img, [("unlink", n) for n in names] + [("rmdir", "/d")])
+        self.fsck_clean(img)
+        rc, out, err = tool(img, "statfs")
+        self.assertEqual(out.decode().split(), free0, "every block and inode came back")
+
+    def test_one_write_of_150_mib(self):
+        """One write call bigger than an extent can be (32768 blocks of 4 KiB = 128 MiB): it is recorded as two extents; e2fsck clean, debugfs reads it back."""
+        img = WRITE_WORK / "bigwrite.img"
+        WRITE_WORK.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-O", "^has_journal", str(img), "256M"], check=True, capture_output=True)
+        n = 150 << 20
+        got = self.run_ops(img, [("create", "/big", "644"), ("fill", "/big", 4096, n, 0xA5)])
+        self.assertEqual(got, [0, n])
+        self.fsck_clean(img)
+        rc, out, err = tool(img, "map", "/big")
+        rows = [l.split() for l in out.decode().splitlines()]
+        self.assertEqual(rows[0][:2], ["0", "hole"])
+        self.assertEqual(sum(int(r[3]) for r in rows if r[1] == "mapped"), n // 4096)
+        h = hashlib.md5()
+        h.update(bytes(4096))
+        h.update(b"\xa5" * n)
+        r = subprocess.run(f"debugfs -R 'dump /big /dev/stdout' {img} 2>/dev/null | md5sum", shell=True, capture_output=True, text=True)
+        self.assertEqual(r.stdout.split()[0], h.hexdigest())
+
+    def test_link_counts_at_their_limit(self):
+        """65 000 links at most, as the format says: a directory with 64 998 subdirectories has 65 000 links, with one more it says 1 ("not known": dir_nlink), and
+        e2fsck agrees with both; a file takes its 65 000th name and refuses the next (EMLINK), and so does a directory on a volume without dir_nlink. About half a
+        minute."""
+        WRITE_WORK.mkdir(parents=True, exist_ok=True)
+
+        def links(img, p):
+            return int(re.search(r"Links:\s+(\d+)", debugfs_batch(img, [f"stat {p}"])[f"stat {p}"]).group(1))
+
+        img = WRITE_WORK / "nlink.img"
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-b", "1024", "-O", "^has_journal", "-N", "70000", str(img), "160M"], check=True, capture_output=True)
+        got = self.run_ops(img, [("mkdir", "/p", "755")] + [("mkdir", f"/p/d{k:05d}", "755") for k in range(64998)])
+        self.assertEqual(set(got), {0})
+        self.assertEqual(links(img, "/p"), 65000)
+        self.fsck_clean(img)
+        self.assertEqual(self.run_ops(img, [("mkdir", "/p/one-more", "755")]), [0])
+        self.assertEqual(links(img, "/p"), 1)
+        self.fsck_clean(img)
+        # just below the limit by debugfs (e2fsck would count the real links): a file, and a directory without dir_nlink
+        img = WRITE_WORK / "nlink-small.img"
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-O", "^has_journal,^dir_nlink", str(img), "8M"], check=True, capture_output=True)
+        self.assertEqual(self.run_ops(img, [("create", "/f", "644"), ("mkdir", "/d", "755")]), [0, 0])
+        for p in ("/f", "/d"):
+            subprocess.run(["debugfs", "-w", "-R", f"sif {p} links_count 64999", str(img)], check=True, capture_output=True)
+        got = self.run_ops(img, [("link", "/f", "/f2"), ("link", "/f", "/f3"), ("mkdir", "/d/a", "755"), ("mkdir", "/d/b", "755"), ("rename", "/d/a", "/d2"),
+                                 ("rename", "/d2", "/d/c")])
+        self.assertEqual(got, [0, -31, 0, -31, 0, 0], "65 000 links, then EMLINK; a directory moved out and back in")
+        self.assertEqual((links(img, "/f"), links(img, "/d")), (65000, 65000))
+        self.assertEqual(self.run_ops(img, [("mkdir", "/d2", "755"), ("rename", "/d2", "/d/e")]), [0, -31], "a directory moved in past the limit: EMLINK")
+
+    def test_a_crash_at_any_write(self):
+        """The power cut at 40 random device writes of a run of 400 operations (4 KiB blocks) and at 30 of a run on 1 KiB blocks: a volume that says "clean" is clean
+        for e2fsck -fn as it is, one that says "not clean" is repaired by e2fsck -fy and is clean after it. What a crash costs without a journal, and nothing more."""
+        total, clean, repaired = ext4ops.crash_cuts(TOOL, WRITE_WORK / "cut4k", ops_n=400, cuts=40, seed=41, block=4096, size_mb=64, log=self.log)
+        self.assertEqual(clean + repaired, 40)
+        total, clean, repaired = ext4ops.crash_cuts(TOOL, WRITE_WORK / "cut1k", ops_n=300, cuts=30, seed=42, block=1024, size_mb=48, log=self.log)
+        self.assertEqual(clean + repaired, 30)
+
+    def test_clean_after_a_sync_in_use_after_a_change(self):
+        """The state on the disk: a crash right after a sync leaves a clean volume (e2fsck finds nothing, the writer takes it again); a crash after a change that was not
+        synced leaves it "not clean", and the writer refuses it until e2fsck has been run."""
+        img = WRITE_WORK / "crash.img"
+        WRITE_WORK.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-O", "^has_journal", str(img), "16M"], check=True, capture_output=True)
+        got = self.run_ops(img, [("mkdir", "/d", "755"), ("create", "/d/a", "644"), ("write", "/d/a", 0, 300000, 5), ("sync",), ("crash",)])
+        self.assertEqual(got, [0, 0, 300000, 0, 0])
+        self.fsck_clean(img)
+        rc, out, err = tool(img, "--rw", "rwcheck")
+        self.assertIn("rw=0 why=", out.decode(), "synced, then the crash: clean")
+        got = self.run_ops(img, [("create", "/d/b", "644"), ("write", "/d/b", 0, 5000, 9), ("crash",)])
+        rc, out, err = tool(img, "--rw", "rwcheck")
+        self.assertRegex(out.decode(), r"rw=-30 why=.*not unmounted cleanly", "a change, then the crash: in use")
+        r = subprocess.run(["e2fsck", "-fy", str(img)], capture_output=True, text=True)
+        self.assertLess(r.returncode, 4, r.stdout)
+        rc, out, err = tool(img, "--rw", "rwcheck")
+        self.assertIn("rw=0 why=", out.decode(), "e2fsck made it clean again")
+        self.fsck_clean(img)
+        # an open file without a name at the sync: on the disk a free inode that still holds blocks, so the volume stays "in use" until the close
+        got = self.run_ops(img, [("open", 2, "/d/a"), ("unlink", "/d/a"), ("sync",), ("crash",)])
+        self.assertEqual(got, [0, 0, 0, 0])
+        self.assertEqual(ext4ops.fs_state(img), "not clean")
+        r = subprocess.run(["e2fsck", "-fy", str(img)], capture_output=True, text=True)
+        self.assertLess(r.returncode, 4, r.stdout)
+        self.fsck_clean(img)
+        got = self.run_ops(img, [("create", "/d/c", "644"), ("open", 3, "/d/c"), ("unlink", "/d/c"), ("sync",), ("close", 3), ("sync",), ("crash",)])
+        self.assertEqual(ext4ops.fs_state(img), "clean", "after its close and a sync")
+        self.fsck_clean(img)
+
+    def test_the_writer_on_damaged_volumes(self):
+        """The writer is no more trusting than the reader: copies of a writable volume damaged in memory (four changes each, three quarters in its metadata) are opened
+        read-write and given a script of 180 operations (writes into a file of 1200 extents, renames, links, 150 new names in one directory, removals, truncations); each
+        must be refused or end in errors, never in a crash, an overrun or a hang (AddressSanitizer, UBSan, 20 s per volume). TOUHOU_EXT4_WFUZZ sets the count per image."""
+        images("fz_ext4", "fz_bigdir")
+        WRITE_WORK.mkdir(parents=True, exist_ok=True)
+        pool = WRITE_WORK / "pool.bin"
+        if not pool.exists():
+            pool.write_bytes(os.urandom(ext4ops.POOL_SIZE))
+        n = int(os.environ.get("TOUHOU_EXT4_WFUZZ", "300"))
+        common = [("create", "/new1", "644"), ("write", "/new1", 0, 100000, 0), ("mkdir", "/nd", "755"), ("rename", "/dir/sub", "/nd/sub"), ("rename", "/hello.txt", "/nd/hello"),
+                  ("unlink", "/hard1"), ("link", "/data.bin", "/nd/data-link"), ("symlink", "x" * 300, "/nd/sym"), ("unlink", "/dir/f05.txt"), ("rmdir", "/emptydir"),
+                  ("truncate", "/data.bin", 100), ("write", "/holes.bin", 200000, 50000, 7), ("chmod", "/text.txt", "600"), ("chown", "/text.txt", 70000, 7)]
+        scripts = {
+            "fz_ext4": common + [("write", "/islands.bin", k * 4096, 4096, k * 13) for k in (1, 2, 4, 5, 7, 8, 100, 101, 400)] + [("truncate", "/islands.bin", 2000000)]
+                       + [("create", f"/dir/n{k:03d}-with-a-longer-name", "644") for k in range(150)] + [("unlink", f"/dir/n{k:03d}-with-a-longer-name") for k in range(0, 150, 3)]
+                       + [("sync",)],
+            "fz_bigdir": common + [("create", f"/many/x{k:03d}", "644") for k in range(100)]
+                         + [("unlink", f"/many/file-{i:05d}-{(i * 2654435761) % 1000003:06d}.dat") for i in range(0, 3000, 50)] + [("rename", "/many", "/many2"), ("sync",)],
+        }
+        for prof, ops in scripts.items():
+            sp = WRITE_WORK / f"wfuzz-{prof}.ops"
+            sp.write_text("".join("\t".join(map(str, o)) + "\n" for o in ops), encoding="utf-8")
+            rc, out, err = tool(image_path(prof), "wfuzz", 4000 + len(prof), n, 4, sp, pool, timeout=3600)
+            self.assertEqual(rc, 0, err)
+            self.assertIn(f"wfuzz: {n} iterations", out.decode())
+            self.log(f"  {prof}: {out.decode().strip()}")
+
+    def test_existing_files_keep_their_attributes(self):
+        """A volume of mke2fs -d with extended attributes: files renamed, re-moded and rewritten keep their attributes (in the inode and in a block); e2fsck stays clean."""
+        images("ext4_xattr")
+        img = WORK / "xattr-rw.img"
+        shutil.copyfile(image_path("ext4_xattr"), img)
+        before = {p: tool(img, "xattrs", p)[1] for p in ("/small", "/big", "/many", "/acl")}
+        got = self.run_ops(img, [("rename", "/small", "/small-moved"), ("chmod", "/big", "600"), ("write", "/many", 5, 100, 0), ("truncate", "/acl", 3),
+                                 ("chown", "/big", 1000, 1000), ("unlink", "/plain"), ("mkdir", "/adir/sub", "755")])
+        self.assertEqual(got, [0, 0, 100, 0, 0, 0, 0])
+        self.fsck_clean(img)
+        after = {p: tool(img, "xattrs", p if p != "/small" else "/small-moved")[1] for p in before}
+        self.assertEqual(after, before, "the attributes of every changed file are as they were")
+
+
+class JournalWrite(Base):
+    """The journal this driver writes (kernel/fs/ext4_journal.c, docs/EXT4.md "The journal", phase 3b): the randomized sequences on journaled volumes, the power cut at
+    random writes and every cut replayed by e2fsck and by the driver into a committed state of the model, a journal that e2fsprogs wrote replayed on the disk, the
+    orphan list, and the journals it refuses."""
+
+    def log(self, s):
+        print(s, file=sys.stderr)
+
+    def dumpe2fs(self, img):
+        return subprocess.run(["dumpe2fs", "-h", str(img)], capture_output=True, text=True).stdout
+
+    def empty_run(self, img):
+        """A read-write mount and its unmount, nothing else (the replay on the disk and the orphans happen at the mount)."""
+        WRITE_WORK.mkdir(parents=True, exist_ok=True)
+        empty, pool = WRITE_WORK / "empty.ops", WRITE_WORK / "pool.bin"
+        empty.write_text("")
+        if not pool.exists():
+            pool.write_bytes(os.urandom(ext4ops.POOL_SIZE))
+        return tool(img, "--rw", "ops", empty, pool)
+
+    def fsck_clean(self, img):
+        rc, problems = ext4ops.fsck(img)
+        self.assertEqual((rc, problems), (0, []), f"e2fsck -fn: {problems}")
+
+    def test_randomized_on_journaled_volumes(self):
+        """mkfs.ext4's own features on 4 KiB blocks (has_journal and metadata_csum: the journal gets checksums v3 and 64-bit tags, as Linux sets them) and 1 KiB blocks
+        without metadata_csum (a journal without checksums): every answer Linux's, and after every round of 500 (each ends with the unmount) e2fsck -fn says nothing and
+        debugfs reads the model back; the journal is empty and needs_recovery cleared after the unmount."""
+        n = ext4ops.randomized(TOOL, WRITE_WORK / "jr4k", steps=1500, seed=51, block=4096, mkfs=("-t", "ext4"), size_mb=128, round_len=500, log=self.log)
+        self.assertGreaterEqual(n, 1500)
+        h = self.dumpe2fs(WRITE_WORK / "jr4k" / "rnd.img")
+        self.assertRegex(h, r"Journal features:.*journal_64bit.*journal_checksum_v3")
+        self.assertRegex(h, r"Journal start:\s+0\n")
+        self.assertNotIn("needs_recovery", re.search(r"Filesystem features:(.*)", h).group(1))
+        self.assertRegex(h, r"Filesystem state:\s+clean\n")
+        n = ext4ops.randomized(TOOL, WRITE_WORK / "jr1k", steps=1000, seed=52, block=1024, mkfs=("-t", "ext4", "-O", "^metadata_csum"), size_mb=64, round_len=500,
+                               log=self.log)
+        self.assertGreaterEqual(n, 1000)
+        self.assertNotIn("checksum", re.search(r"Journal features:(.*)", self.dumpe2fs(WRITE_WORK / "jr1k" / "rnd.img")).group(1))
+
+    def test_a_crash_at_any_write_replays_to_a_committed_state(self):
+        """The power cut at 40 random device writes of a run of 400 operations (4 KiB blocks, checksums) and at 30 of a run of 300 (1 KiB, no checksums): after each,
+        e2fsck's own replay (`e2fsck -y -E journal_only`: the journal and the orphan list, no repair) and this driver's (a read-write mount) each leave a volume that
+        e2fsck -fn calls clean as it is, and whose names, kinds, modes, owners, sizes and link counts are the model's at the last commit before the cut (or at the
+        commit the cut fell into). Without a journal (Write.test_a_crash_at_any_write) a cut costs an e2fsck -fy."""
+        total, replayed = ext4ops.journal_cuts(TOOL, WRITE_WORK / "jc4k", ops_n=400, cuts=40, seed=53, block=4096, mkfs=("-t", "ext4"), size_mb=128, log=self.log)
+        self.assertGreater(replayed, 0, "some cuts must leave a committed transaction for the replay")
+        total, replayed = ext4ops.journal_cuts(TOOL, WRITE_WORK / "jc1k", ops_n=300, cuts=30, seed=54, block=1024, mkfs=("-t", "ext4", "-O", "^metadata_csum"),
+                                               size_mb=64, log=self.log)
+        self.assertGreater(replayed, 0)
+
+    def test_a_journal_that_e2fsprogs_wrote_is_replayed_on_the_disk(self):
+        """Transactions written by debugfs's journal writer (e2fsprogs' own jbd2 code: an escaped block, a revoked one, an uncommitted transaction; no checksums,
+        checksums v2 and v3): the read-write mount writes the committed copies to their places and empties the journal, and the volume is then exactly what e2fsck's
+        recovery makes of it; e2fsck -fn finds nothing, needs_recovery is gone after the unmount."""
+        for csum in ("none", "v2", "v3"):
+            with self.subTest(checksums=csum):
+                img, ref, base, bs, h = Journal.journaled(self, "fz_ext4_1k", csum, "w" + csum)
+                rc, out, err = self.empty_run(img)
+                self.assertEqual(rc, 0, out.decode() + err)
+                self.assertEqual(parse_walk(tool(img, "walk")[1]), parse_walk(tool(ref, "walk")[1]), "the replay on the disk differs from e2fsck's recovery")
+                self.fsck_clean(img)
+                h = self.dumpe2fs(img)
+                self.assertRegex(h, r"Journal start:\s+0\n")
+                self.assertNotIn("needs_recovery", re.search(r"Filesystem features:(.*)", h).group(1))
+                rc, out, err = tool(img, "cat", "/hello.txt")
+                self.assertTrue(out.startswith(JBD_MAGIC + b" hello from the journal"), "the escaped copy got its magic number back")
+
+    def test_an_open_file_without_a_name_survives_a_crash(self):
+        """The orphan list: a file written, opened, unlinked, written again and the volume synced, then the power goes with the file still open. The superblock names it
+        as the first orphan; e2fsck's replay frees it ("Clearing orphaned inode"), and so does this driver's next read-write mount; either way e2fsck -fn finds nothing
+        and every block and inode is back."""
+        WRITE_WORK.mkdir(parents=True, exist_ok=True)
+        img = WRITE_WORK / "orphan.img"
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-b", "4096", str(img), "64M"], check=True, capture_output=True)
+        def counts(im):
+            return dict(kv.split("=") for kv in tool(im, "statfs")[1].decode().split())
+
+        free0 = counts(img)
+        got = Write.run_ops(self, img, [("create", "/keep", "644"), ("create", "/o", "644"), ("write", "/o", 0, 1000000, 0), ("open", 1, "/o"), ("unlink", "/o"),
+                                         ("writeh", 1, 1000000, 300000, 7), ("sync",), ("crash",)])
+        self.assertEqual(got[:7], [0, 0, 1000000, 0, 0, 300000, 0])
+        h = self.dumpe2fs(img)
+        self.assertRegex(h, r"First orphan inode:\s+\d+")
+        self.assertIn("needs_recovery", re.search(r"Filesystem features:(.*)", h).group(1))
+        a, b = WRITE_WORK / "orphan-linux.img", WRITE_WORK / "orphan-ours.img"
+        shutil.copyfile(img, a)
+        shutil.copyfile(img, b)
+        r = subprocess.run(["e2fsck", "-y", "-E", "journal_only", str(a)], capture_output=True, text=True)
+        self.assertLess(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("Clearing orphaned inode", r.stdout + r.stderr)
+        rc, out, err = self.empty_run(b)
+        self.assertEqual(rc, 0, out.decode() + err)
+        self.assertIn("orphan list", err)
+        self.assertIn("1 inode freed", err)
+        for im in (a, b):
+            self.fsck_clean(im)
+            self.assertNotIn("First orphan inode", self.dumpe2fs(im))
+            c = counts(im)
+            self.assertEqual((int(c["bfree"]), int(c["ffree"])), (int(free0["bfree"]), int(free0["ffree"]) - 1),
+                             "the orphan's blocks and inode are back: only /keep's inode is in use")
+            self.assertIn("Inode:", debugfs_batch(im, ["stat /keep"])["stat /keep"])
+
+    def test_a_copy_that_starts_with_the_journals_magic_is_escaped(self):
+        """A metadata block whose first four bytes are the journal's magic number is stored escaped (zeros there, the escape flag in its tag, the checksum over the
+        stored copy) and must come back whole from either replay. No ordinary metadata block of a volume this size starts so (a directory block would name an inode
+        above 2.5 billion, an inode table an invalid file type), but a bitmap can: here the inode bitmap of a group is made to begin with C0 3B 39 98 (a directory and
+        31 files fill the first 32 inodes of an empty group, 14 files move to the root, the rest and the directory are removed), that transaction is committed, and the
+        power is cut at every device write of the commit. After each cut, e2fsck's replay and this driver's leave a volume that e2fsck -fn calls clean, with the
+        bitmap as before the commit (all 32 in use) or beginning with the magic, both replays alike; some cuts are of the second kind."""
+        WRITE_WORK.mkdir(parents=True, exist_ok=True)
+        base, img, a, b = (WRITE_WORK / f"escape-{n}.img" for n in ("base", "run", "linux", "ours"))
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-b", "1024", str(base), "64M"], check=True, capture_output=True)
+        pool = WRITE_WORK / "pool.bin"
+        if not pool.exists():
+            pool.write_bytes(os.urandom(ext4ops.POOL_SIZE))
+        keep = (6, 7, 8, 9, 11, 12, 13, 16, 19, 20, 21, 27, 28, 31)               # the bits of C0 3B 39 98, each byte's lowest bit first
+        assert sum(1 << k for k in keep).to_bytes(4, "little") == JBD_MAGIC
+        first = [("mkdir", "/d", "755")] + [("create", f"/d/f{i:02d}", "644") for i in range(1, 32)] + [("sync",)]
+        second = ([("rename", f"/d/f{i:02d}", f"/f{i:02d}") for i in keep] + [("unlink", f"/d/f{i:02d}") for i in range(1, 32) if i not in keep] +
+                  [("rmdir", "/d"), ("sync",)])
+        shutil.copyfile(base, img)
+        self.assertEqual(Write.run_ops(self, img, first), [0] * len(first))
+        ipg = int(re.search(r"Inodes per group:\s+(\d+)", self.dumpe2fs(img)).group(1))
+        inos = {p: r["ino"] for p, r in parse_walk(tool(img, "walk")[1]).items() if p.startswith("/d")}
+        g = (inos["/d"] - 1) // ipg
+        self.assertEqual({p: i - g * ipg - 1 for p, i in inos.items()}, {"/d": 0, **{f"/d/f{i:02d}": i for i in range(1, 32)}},
+                         "the construction expects the directory first in an empty group and its files right behind it (alloc_inode)")
+        groups = re.split(r"(?m)^Group (\d+):", subprocess.run(["dumpe2fs", str(img)], capture_output=True, text=True).stdout)
+        bm = next(int(re.search(r"Inode bitmap at (\d+)", groups[i + 1]).group(1)) for i in range(1, len(groups), 2) if int(groups[i]) == g)
+
+        def head(im):
+            with open(im, "rb") as f:
+                f.seek(bm * 1024)
+                return f.read(4)
+
+        self.assertEqual(head(img), b"\xff" * 4)
+        sp = WRITE_WORK / "escape.ops"
+        sp.write_text("".join("\t".join(map(str, l)) + "\n" for l in first + second), encoding="utf-8")
+        env = dict(ENV, EXT4TOOL_TRACE="1")
+        shutil.copyfile(base, img)
+        r = subprocess.run([str(TOOL), str(img), "--rw", "ops", str(sp), str(pool)], capture_output=True, text=True, errors="replace", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        trace = {int(t[1]): tuple(map(int, t[2:])) for t in (l.split() for l in r.stderr.splitlines()) if len(t) == 6 and t[0] == "trace" and t[1].isdigit()}
+        w0, w1, k0, k1 = trace[len(first) + len(second)]
+        self.assertEqual(k1, k0 + 1, "the last sync commits once")
+        self.assertEqual(head(img), JBD_MAGIC, "the bitmap begins with the journal's magic after the run")
+        self.fsck_clean(img)
+        kinds = {}
+        for c in range(w0 + 1, w1 + 1):
+            shutil.copyfile(base, img)
+            r = subprocess.run([str(TOOL), str(img), "--rw", "--cut", str(c), "ops", str(sp), str(pool)], capture_output=True, text=True, errors="replace", env=env)
+            self.assertIn(f"cut at write {c}", r.stdout, r.stderr[-2000:])
+            shutil.copyfile(img, a)
+            shutil.copyfile(img, b)
+            fy = subprocess.run(["e2fsck", "-y", "-E", "journal_only", str(a)], capture_output=True, text=True)
+            self.assertLess(fy.returncode, 4, f"cut at write {c}: {fy.stdout}{fy.stderr}")
+            self.assertNotRegex(fy.stdout + fy.stderr, r"(?i)checksum|corrupt|abort", f"cut at write {c}: e2fsck's replay")
+            rc, out, err = self.empty_run(b)
+            self.assertEqual(rc, 0, f"cut at write {c}: {out.decode()}{err}")
+            for im in (a, b):
+                self.fsck_clean(im)
+            self.assertEqual(head(a), head(b), f"cut at write {c}: the two replays differ")
+            self.assertIn(head(a), (b"\xff" * 4, JBD_MAGIC), f"cut at write {c}")
+            kinds[c] = head(a) == JBD_MAGIC
+        self.log(f"  the escaped bitmap: {len(kinds)} cuts in the commit's writes {w0 + 1}..{w1}, {sum(kinds.values())} replayed it")
+        self.assertTrue(any(kinds.values()) and not all(kinds.values()), kinds)
+
+    def test_a_transaction_bigger_than_the_journal(self):
+        """A transaction that does not fit the journal is written without it, between a "not clean" and a "clean" state on the disk (EXT4TOOL_JCAP=4: the journal taken as
+        four blocks long, so most commits are too big; the smallest journal mkfs makes is 1024 blocks, and no other test meets this): every unmount leaves a volume e2fsck -fn
+        calls clean, a cut inside such a write is refused read-write and repaired by e2fsck -fy (what a crash costs without a journal), every other cut replays to a
+        committed state of the model."""
+        os.environ["EXT4TOOL_JCAP"] = "4"
+        try:
+            n = ext4ops.randomized(TOOL, WRITE_WORK / "jbig", steps=600, seed=55, block=4096, mkfs=("-t", "ext4"), size_mb=64, round_len=300, log=self.log)
+            self.assertGreaterEqual(n, 600)
+            total, replayed, repaired = ext4ops.journal_cuts(TOOL, WRITE_WORK / "jbigcut", ops_n=200, cuts=24, seed=56, block=4096, mkfs=("-t", "ext4"), size_mb=64,
+                                                             log=self.log, fallback=True)
+            self.assertGreater(repaired, 0, "some cuts must fall inside a write without the journal")
+        finally:
+            del os.environ["EXT4TOOL_JCAP"]
+
+    def test_journals_it_does_not_write_are_refused(self):
+        """Read-write is refused, with the reason, for a journal with version 1's checksums, asynchronous commits, fast commits, an unknown feature, a recorded error,
+        a version-1 superblock, transactions on a volume that does not say it needs recovery, and a volume that needs recovery opened with --noreplay (noload): the
+        writer does not start and the image is unchanged."""
+        WRITE_WORK.mkdir(parents=True, exist_ok=True)
+        base = WRITE_WORK / "jrefuse.img"
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-b", "4096", str(base), "32M"], check=True, capture_output=True)
+        r = subprocess.run(["debugfs", "-R", "bmap <8> 0", str(base)], capture_output=True, text=True)
+        jsb = int(r.stdout.split()[-1]) * 4096
+        for name, off, fn, why in (("v1sum", 0x24, lambda x: x | 1, "checksums of version 1"), ("async", 0x28, lambda x: x | 0x4, "asynchronous commits"),
+                                   ("fast", 0x28, lambda x: x | 0x20, "fast commits"), ("unknown", 0x28, lambda x: x | 0x100, "features this driver does not know"),
+                                   ("errno", 0x20, lambda x: 5, "recorded an error"), ("v1sb", 0x4, lambda x: 3, "version-1 superblock"),
+                                   ("start", 0x1C, lambda x: 1, "does not say it needs recovery")):
+            with self.subTest(case=name):
+                img = WRITE_WORK / f"jrefuse-{name}.img"
+                shutil.copyfile(base, img)
+                with open(img, "r+b") as f:
+                    f.seek(jsb + off)
+                    x = struct.unpack(">I", f.read(4))[0]
+                    f.seek(jsb + off)
+                    f.write(struct.pack(">I", fn(x)))
+                sha = hashlib.sha256(img.read_bytes()).hexdigest()
+                rc, out, err = tool(img, "--rw", "rwcheck")
+                self.assertRegex(out.decode(), r"rw=-30 why=.*" + why)
+                rc, out, err = tool(img, "--rw", "ops", "/dev/null")
+                self.assertEqual(rc, 3, "the writer must not start")
+                self.assertEqual(hashlib.sha256(img.read_bytes()).hexdigest(), sha)
+        img, ref, b2, bs, h = Journal.journaled(self, "fz_ext4_1k", "v3", "noload")
+        rc, out, err = tool(img, "--noreplay", "--rw", "rwcheck")
+        self.assertRegex(out.decode(), r"rw=-30 why=.*needs replaying first")
+
+
+class Source(unittest.TestCase):
+    def test_the_reader_has_no_way_to_write(self):
+        """Writing is ext4_write.c's alone: the reader (ext4_core.c) mentions no function that writes to a device or a file, and calls the writer only for a block that the
+        writer itself marked dirty and for the close of an inode the writer changed or emptied; the glue writes only through the callbacks a read-write mount gives the
+        parser."""
+        banned = [r"\bblk_write\b", r"\bblk_flush\b", r"\bblk_write_as\b", r"\bfwrite\b", r"->write\b", r"\bpwrite\b", r"\bdev_write\b"]
+        p = ROOT / "kernel" / "fs" / "ext4_core.c"
+        text = re.sub(r"/\*.*?\*/", "", p.read_text(), flags=re.S)
+        for pat in banned:
+            self.assertIsNone(re.search(pat, text), f"ext4_core.c: {pat}")
+        calls = set(re.findall(r"\b(e4_slot_writeback|e4_inode_release|ext4_inode_flush)\s*\(", text))
+        self.assertEqual(calls, {"e4_slot_writeback", "e4_inode_release", "ext4_inode_flush"})
+        # the journal's table (ext4_journal.c): a block of the running transaction comes back into a slot, and the journal is closed with the volume; neither writes
+        self.assertEqual(set(re.findall(r"\b(e4j_\w+)\s*\(", text)), {"e4j_take", "e4j_close"})
+        for line in text.splitlines():
+            if "e4j_take(" in line:
+                self.assertIn("blk", line)
+        for line in text.splitlines():
+            if "e4_slot_writeback(" in line:
+                self.assertIn("s->dirty", line)
+            if "e4_inode_release(" in line or "ext4_inode_flush(" in line:
+                self.assertTrue("f->doomed" in line or "f->idirty" in line, line)
+        glue = re.sub(r"/\*.*?\*/", "", (ROOT / "kernel" / "fs" / "ext4.c").read_text(), flags=re.S)
+        self.assertEqual(len(re.findall(r"\bblk_write\b", glue)), 2, "the glue writes in ext4_blk_wr only")
+        self.assertRegex(glue, r"if \(o\.rw\) \{[^}]*ed\.write = ext4_blk_wr;", "only a read-write mount gets the write callback")
 
 
 if __name__ == "__main__":

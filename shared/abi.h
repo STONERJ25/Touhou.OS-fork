@@ -47,6 +47,7 @@
 #define ENOTEMPTY 39
 #define ELOOP 40
 #define EOVERFLOW 75
+#define ENOTUNIQ 76     /* a lookup that folds case (SYS_namecase) found two names that differ only in case and none that is exact: an error, never a guess */
 #define ECANCELED 125
 #define ENOTSOCK 88
 #define EPROTONOSUPPORT 93
@@ -84,6 +85,21 @@
 #define F_GETFL 3
 #define F_SETFL 4
 #define FD_CLOEXEC 1
+
+/* File locks (kernel/fs/filelock.c: one table for every kind, rule 5 of docs/UNIFIED_ROOT.md). The commands, the types and the structure are Linux's (x86-64), so a
+ * native program and a Linux one pass the same bytes: fcntl(fd, F_SETLK, &gflock) locks bytes for the process, flock(fd, LOCK_EX) the whole file for the open file. */
+#define F_GETLK  5
+#define F_SETLK  6
+#define F_SETLKW 7
+#define F_RDLCK  0
+#define F_WRLCK  1
+#define F_UNLCK  2
+struct gflock { int16_t l_type; int16_t l_whence; int64_t l_start; int64_t l_len; int32_t l_pid; };      /* 32 bytes, laid out as x86-64 C lays it out */
+#define LOCK_SH 1
+#define LOCK_EX 2
+#define LOCK_NB 4
+#define LOCK_UN 8
+#define ENOLCK  37
 
 #define AT_FDCWD (-100)
 

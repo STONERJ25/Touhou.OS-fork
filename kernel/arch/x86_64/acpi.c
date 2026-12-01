@@ -400,6 +400,7 @@ static void power_button_pressed(void) {
     machine_prepare_poweroff();                                 /* Wake on LAN: before the log goes to the disk */
     bootlog_shutdown();                                         /* the records first: a stick pulled after this finds its volume clean */
     vfs_sync_all();
+    storage_shutdown();                                         /* the OUTSIDEWORLD volume unmounted: clean */
     machine_poweroff();
 }
 

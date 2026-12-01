@@ -13,8 +13,8 @@
     Accepted for compatibility; the whole file is always scanned.
 
 # EXAMPLES
-    strings /bin/hello | head
-    strings -n 8 /bin/gapsh | grep -i gap
+    strings /ScarletDevilMansion/bin/hello | head
+    strings -n 8 /ScarletDevilMansion/bin/gapsh | grep -i gap
 
 # SEE ALSO
 hexdump(1), grep(1), od(1)

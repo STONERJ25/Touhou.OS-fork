@@ -448,4 +448,13 @@ WebAction forms_implicit_submit(WebDoc *d, WebNode *field) {
     return submit(d, f, NULL);
 }
 
+WebAction web_form_submit(WebDoc *d, WebNode *form) {
+    if (!is_html(form, AT_form)) {
+        WebAction a;
+        memset(&a, 0, sizeof a);
+        return a;
+    }
+    return submit(d, form, NULL);
+}
+
 const char *forms_input_type(const WebNode *el) { return input_type(el); }

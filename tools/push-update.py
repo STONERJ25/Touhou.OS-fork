@@ -175,7 +175,7 @@ def initrd_tar(initrd):
 
 
 def authorized_blobs(initrd):
-    """The key blobs (the base64 field of each line) that the image's /etc/ssh/authorized_keys files let in; None if the initrd is not a tar archive that can be read
+    """The key blobs (the base64 field of each line) that the image's /Hakurei/etc/ssh/authorized_keys files let in; None if the initrd is not a tar archive that can be read
     (a gzip one is unpacked first)."""
     import io
     import tarfile

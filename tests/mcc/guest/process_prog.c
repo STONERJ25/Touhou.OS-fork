@@ -31,7 +31,7 @@ int main(void) {
 
     pid = fork();
     if (pid == 0) {
-        execl("/bin/echo", "echo", "exec works", (char *)NULL);
+        execl("/ScarletDevilMansion/bin/echo", "echo", "exec works", (char *)NULL);
         _exit(99);
     }
     waitpid(pid, &status, 0);

@@ -1,7 +1,7 @@
 """The SSH server (docs/SSH.md), tried with the real OpenSSH client of the host and with hand-made garbage.
 
 Every test boots a text console with a network card whose port 22 is forwarded to a port on the host, puts the public half of a throw-away key pair
-into /etc/ssh/authorized_keys/marisa, and connects with `ssh`. They need the OpenSSH client of the host (ssh, ssh-keygen, ssh-keyscan; scp and sftp for ssh_sftp_and_scp) and fail with a message where it is missing.
+into /Hakurei/etc/ssh/authorized_keys/marisa, and connects with `ssh`. They need the OpenSSH client of the host (ssh, ssh-keygen, ssh-keyscan; scp and sftp for ssh_sftp_and_scp) and fail with a message where it is missing.
 
 The ssh_forward_* tests drive port forwarding (forward.c) with the same client: ssh -L, -W, -J and -D, against services of the guest itself (nc, httpd, its own
 sshd) and, with sshd.forward=any, against Python servers on the host, which the guest reaches as 10.0.2.2 (QEMU's user-mode network)."""
@@ -60,11 +60,11 @@ class SshGuest(Guest):
 
     def install_keys(self, user, names):
         lines = [make_key(n)[1] for n in names]
-        self.run("mkdir -p /etc/ssh/authorized_keys")
-        self.run("rm -f /etc/ssh/authorized_keys/" + user)
+        self.run("mkdir -p /Hakurei/etc/ssh/authorized_keys")
+        self.run("rm -f /Hakurei/etc/ssh/authorized_keys/" + user)
         for line in lines:
-            self.run(f"echo '{line}' >> /etc/ssh/authorized_keys/{user}")
-        self.run(f"chmod 644 /etc/ssh/authorized_keys/{user}")
+            self.run(f"echo '{line}' >> /Hakurei/etc/ssh/authorized_keys/{user}")
+        self.run(f"chmod 644 /Hakurei/etc/ssh/authorized_keys/{user}")
 
     def ssh(self, *cmd, user="marisa", key="main", extra=(), input=None, timeout=90, check=False):
         """Runs the ssh client against the guest. Returns the CompletedProcess (bytes)."""
@@ -106,11 +106,11 @@ def ssh_refusals():
         refused(user="reimu")                                     # exists, but has no key file
         g.install_keys("root", ["main"])                          # even listed, root may not come in this way
         refused(user="root")
-        g.run("chmod 666 /etc/ssh/authorized_keys/marisa")        # a key file others can write is not to be trusted
+        g.run("chmod 666 /Hakurei/etc/ssh/authorized_keys/marisa")        # a key file others can write is not to be trusted
         refused()
-        g.run("chmod 644 /etc/ssh/authorized_keys/marisa; chown marisa /etc/ssh/authorized_keys/marisa")
-        refused()                                                 # nor one owned by the resident themself, in /etc
-        g.run("chown root /etc/ssh/authorized_keys/marisa")
+        g.run("chmod 644 /Hakurei/etc/ssh/authorized_keys/marisa; chown marisa /Hakurei/etc/ssh/authorized_keys/marisa")
+        refused()                                                 # nor one owned by the resident themself, in /Hakurei/etc
+        g.run("chown root /Hakurei/etc/ssh/authorized_keys/marisa")
         r = g.ssh("echo welcome-back")
         assert r.returncode == 0 and b"welcome-back" in r.stdout, (r.returncode, r.stdout, r.stderr)
         log = g.out("dmesg | grep sshd")
@@ -300,11 +300,11 @@ def ssh_host_key_and_home_keys_persist():
             seen = host_key_seen(g)
             log = g.out("dmesg | grep 'sshd.*host key'")
             assert seen in log and "new, kept on the HUMANVILLAGE volume" in log, (seen, log)
-            g.install_keys("marisa", ["other"])                       # /etc lists a different key ...
+            g.install_keys("marisa", ["other"])                       # /Hakurei/etc lists a different key ...
             g.out("mkdir -p /HumanVillage/marisa/.ssh && chown marisa /HumanVillage/marisa/.ssh")
             pub = make_key("main")[1]
             g.out(f"echo '{pub}' > /HumanVillage/marisa/.ssh/authorized_keys && chown marisa /HumanVillage/marisa/.ssh/authorized_keys")
-            print(g.out("ls -l /HumanVillage/marisa/.ssh /etc/ssh/authorized_keys"))
+            print(g.out("ls -l /HumanVillage/marisa/.ssh /Hakurei/etc/ssh/authorized_keys"))
             r = g.ssh("echo from-the-home-key")                         # ... and ~/.ssh/authorized_keys lists "main"
             log = g.out("dmesg | grep sshd | tail -5")
             assert r.returncode == 0 and b"from-the-home-key" in r.stdout, (r.returncode, r.stdout, r.stderr, log)

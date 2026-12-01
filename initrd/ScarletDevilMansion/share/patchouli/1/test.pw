@@ -56,7 +56,7 @@ Quote parentheses, `<` and `>` from the shell.
 0 true, 1 false, 2 for a `[` without its closing `]`.
 
 # EXAMPLES
-    [ -f /Hakurei/etc/passwd ] && echo yes
+    [ -f /etc/passwd ] && echo yes
     [ "$USER" = reimu ] || echo "not Reimu"
     [ $n -gt 10 -a $n -lt 20 ]
 

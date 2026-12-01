@@ -7,6 +7,8 @@
 #include "arch.h"
 #include "irq.h"
 #include "cmdline.h"
+#include "filelock.h"
+#include "syspaths.h"
 
 extern bool (*g_user_fault_hook)(TrapFrame *tf, u64 cr2);
 extern bool (*g_pagefault_hook)(TrapFrame *tf, u64 cr2);
@@ -172,7 +174,7 @@ int fd_place(Process *p, int fd, File *f, int flags) {
     p->fds[fd] = f;
     p->fd_flags[fd] = (u8)flags;
     irq_restore(fl);
-    if (old) file_put(old);
+    if (old) { filelock_closed(p, old->vn); file_put(old); }          /* a closed descriptor takes the process's record locks on its file along (fcntl(2)) */
     return fd;
 }
 
@@ -260,6 +262,7 @@ int fd_close(Process *p, int fd) {
     p->fd_flags[fd] = 0;
     irq_restore(fl);
     if (!f) return -EBADF;
+    filelock_closed(p, f->vn);                      /* every record lock the process has on the file goes, whichever descriptor took it (fcntl(2); kernel/fs/filelock.c) */
     file_put(f);
     return 0;
 }
@@ -355,6 +358,7 @@ static int fork_common(TrapFrame *tf, u64 settid_addr, u64 cleartid_addr, bool l
     c->rgid = par->rgid;
     c->umask = par->umask;
     c->abi = par->abi;                              /* a child makes its system calls the way its parent does */
+    c->nocase = par->nocase;                        /* and looks names up the way its parent does (SYS_namecase) */
     strlcpy(c->name, par->name, sizeof c->name);
     strlcpy(c->cwd_path, par->cwd_path, sizeof c->cwd_path);
     strlcpy(c->cmdline, par->cmdline, sizeof c->cmdline);
@@ -706,8 +710,7 @@ long process_waitid(int idtype, int id, int options, WaitInfo *out) {
 static void init_entry(void *arg) {
     char **argv = arg;
     Process *p = current->proc;
-    static char *envp[] = { "HOME=/root", "PATH=/bin:/sbin:/usr/bin", "TERM=xterm", "USER=root",
-                            "HOSTNAME=gensokyo", NULL };
+    static char *envp[] = { "HOME=/root", "PATH=" GAP_DEFAULT_PATH, "TERM=xterm", "USER=root", "HOSTNAME=gensokyo", NULL };
     TrapFrame tf;
     int rc = process_exec(p, argv[0], argv, envp, &tf);
     if (rc) {
@@ -774,10 +777,14 @@ static bool process_user_fault(TrapFrame *tf, u64 cr2) {
     case 14:                  sig = SIGSEGV; what = "crossed the Boundary"; break;
     default:                  sig = SIGSEGV; what = "violated the Boundary"; break;
     }
-    if (tf->vector == 14)
+    /* A native program that takes its own faults (SA_NATIVE_FAULTS, a handler, the signal not blocked: winrun's structured exception handling) gets no line:
+     * a Windows program that handles an exception is not failing (2026-12-01, docs/WINDOWS.md). Everything else is announced as before. */
+    struct gsigaction *act = &p->sigact[sig];
+    bool handled = p->abi != ABI_LINUX && (act->flags & SA_NATIVE_FAULTS) && act->handler > SIG_IGN && !(current->sig_blocked & sigbit(sig));
+    if (!handled && tf->vector == 14)
         klog("Eiki", "BOUNDARY VIOLATION: '%s' (pid %d) %s at %#lx (rip %#lx, err %#lx) -- sent to the Netherworld (signal %d)",
              p->name, p->pid, what, (unsigned long)cr2, (unsigned long)tf->rip, (unsigned long)tf->error, sig);
-    else
+    else if (!handled)
         klog("Eiki", "incident: '%s' (pid %d) %s (vector %lu, rip %#lx) -- signal %d", p->name, p->pid, what,
              (unsigned long)tf->vector, (unsigned long)tf->rip, sig);
     current->fault_addr = tf->vector == 14 ? cr2 : tf->rip;       /* siginfo's si_addr, for a handler of the Linux personality */

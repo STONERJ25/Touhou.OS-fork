@@ -1,5 +1,5 @@
 """Kernel hardening, second round (docs/HARDENING.md): SMAP, resource limits, the OOM killer, the lockup detector.
-The guest programs live in user/test/ and are installed in /usr/lib/kernel-tests (not in anybody's PATH). Run with `python tests/run_all.py hardening2_`
+The guest programs live in user/test/ and are installed in /ScarletDevilMansion/lib/kernel-tests (not in anybody's PATH). Run with `python tests/run_all.py hardening2_`
 (through tools/qemu-slot.py when other agents share the PC)."""
 import re
 
@@ -7,7 +7,7 @@ import test_shell
 from harness import test, TESTS, Qemu
 
 PROMPT = test_shell.PROMPT
-TESTS_DIR = "/usr/lib/kernel-tests"
+TESTS_DIR = "/ScarletDevilMansion/lib/kernel-tests"
 LINUX_TESTS = "/ScarletDevilMansion/share/linux-tests"          # the freestanding Linux programs of user/linuxtest (tests/case_linux.py)
 
 

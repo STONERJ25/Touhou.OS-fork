@@ -1,6 +1,8 @@
 /*
  * http_get: the blocking fetcher of libhttp. One request per connection ("Connection: close"), redirects followed
- * (301, 302, 303, 307, 308; only GET and HEAD are made, so nothing changes method), cookies kept when a jar is given.
+ * (301, 302, 303, 307, 308; a method other than GET and HEAD changes as the Fetch standard's HTTP-redirect fetch says: 301 and 302
+ * make a POST a GET, 303 makes anything but HEAD a GET, the body dropped; 307 and 308 send the same method and body again),
+ * cookies kept when a jar is given.
  *
  * End of a response over TLS: a body framed by Content-Length or chunked encoding is complete when its framing says so, and a
  * missing close_notify after that does not matter. A body that only the end of the connection delimits is complete only if
@@ -32,6 +34,9 @@ typedef struct {
     int redirect;                                                    /* this response is one, and is being followed */
     char location[HTTP_MAX_PATH + 300];
     int headers_done;                                                /* the final response's header is complete: the header deadline is over */
+    const char *method;                                              /* of this request (a redirect may change it) */
+    const void *body;
+    size_t body_len;
 } fetch;
 
 static void event(const HttpOptions *o, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -237,20 +242,30 @@ static int exchange(fetch *f, int timeout_ms) {
     } else {
         r->tls = 0;
     }
-    char cookie[4096], extra[6000];
+    char cookie[4096], extra[12000];
     extra[0] = 0;
     if (o->jar && http_jar_header(o->jar, &f->url, (int64_t)time(NULL), cookie, sizeof cookie) > 0)
         snprintf(extra, sizeof extra, "Cookie: %s\r\n", cookie);
     if (o->extra_headers) strncat(extra, o->extra_headers, sizeof extra - strlen(extra) - 1);
-    char req[HTTP_MAX_PATH + 8000];
-    long rl = http_request_build(req, sizeof req, o->head ? "HEAD" : "GET", &f->url, extra, !o->no_decode);
+    int has_body = strcasecmp(f->method, "GET") != 0 && strcasecmp(f->method, "HEAD") != 0;
+    if (has_body) {                                                  /* RFC 9110 8.6: a request with content says how long it is */
+        size_t el = strlen(extra);
+        snprintf(extra + el, sizeof extra - el, "Content-Length: %zu\r\n", f->body ? f->body_len : (size_t)0);
+    }
+    if (o->on_request) o->on_request(o->ctx, &f->url, f->method, extra, sizeof extra);
+    char req[HTTP_MAX_PATH + 13000];
+    long rl = http_request_build(req, sizeof req, f->method, &f->url, extra, !o->no_decode);
     if (rl < 0) { conn_close(&c); return fail(r, HTTP_E_URL, "the request does not fit"); }
-    event(o, "%s %s", o->head ? "HEAD" : "GET", f->url.path);
+    event(o, "%s %s", f->method, f->url.path);
     if (conn_write(&c, req, (size_t)rl)) { conn_close(&c); return fail(r, HTTP_E_IO, "%s: sending the request failed", f->url.host); }
+    if (has_body && f->body && f->body_len && conn_write(&c, f->body, f->body_len)) {
+        conn_close(&c);
+        return fail(r, HTTP_E_IO, "%s: sending the request's body failed", f->url.host);
+    }
 
     HttpCallbacks cb = { cb_status, cb_header, cb_headers_done, cb_body, f };
     HttpParser p;
-    http_parser_init(&p, &cb, (o->no_decode ? 0 : HTTP_DECODE) | (o->head ? HTTP_HEAD : 0));
+    http_parser_init(&p, &cb, (o->no_decode ? 0 : HTTP_DECODE) | (!strcasecmp(f->method, "HEAD") ? HTTP_HEAD : 0));
     p.max_header_bytes = o->max_header_bytes;
     uint8_t buf[16384];
     int rc = 0;
@@ -295,6 +310,9 @@ int http_get(const char *url, const HttpOptions *o, HttpResult *r) {
     memset(&f, 0, sizeof f);
     f.o = o;
     f.r = r;
+    f.method = o->method && *o->method ? o->method : o->head ? "HEAD" : "GET";
+    f.body = o->body;
+    f.body_len = o->body ? o->body_len : 0;
     if (http_url_parse(url, &f.url) != 0) return fail(r, HTTP_E_URL, "'%s' is not an http:// or https:// URL this client can use", url);
     int max = o->max_redirects == 0 ? 10 : o->max_redirects;
     f.follow = max > 0;
@@ -314,6 +332,12 @@ int http_get(const char *url, const HttpOptions *o, HttpResult *r) {
         }
         r->redirects++;
         event(o, "redirect %d (%d) to %s", r->redirects, r->status, f.location);
+        if (((r->status == 301 || r->status == 302) && !strcasecmp(f.method, "POST")) ||
+            (r->status == 303 && strcasecmp(f.method, "GET") && strcasecmp(f.method, "HEAD"))) {
+            f.method = "GET";                                        /* Fetch, HTTP-redirect fetch step 12 */
+            f.body = NULL;
+            f.body_len = 0;
+        }
         f.url = next;
     }
 }

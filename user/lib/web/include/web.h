@@ -204,6 +204,11 @@ const char *web_doc_url(const WebDoc *doc);
 const char *web_doc_base_url(const WebDoc *doc);               /* after <base href> */
 const char *web_doc_title(WebDoc *doc);                        /* the <title> text, whitespace collapsed; "" when none */
 const char *web_doc_charset(const WebDoc *doc);                /* the encoding used: "UTF-8", "windows-1252", "Shift_JIS"... */
+/* A URL as the document resolves it (against its base URL, WHATWG URL parsing as for links): the absolute URL in a new string
+ * (web_free), or NULL when it does not resolve. What a.href, img.src and new URL(x, document.baseURI) give scripts. */
+char   *web_doc_resolve_url(WebDoc *doc, const char *rel);
+/* The same against another base (new URL(rel, base)); base NULL: rel must be absolute. */
+char   *web_url_resolve(WebDoc *doc, const char *base, const char *rel);
 int     web_doc_quirks(const WebDoc *doc);                     /* 0 no-quirks, 1 limited-quirks, 2 quirks */
 WebNode *web_doc_root(WebDoc *doc);                            /* the Document node */
 WebNode *web_doc_element(WebDoc *doc);                         /* the <html> element */
@@ -453,6 +458,9 @@ typedef struct WebAction {
     WebNode *node;                   /* FOCUS/OPEN_SELECT/TOGGLED: the control */
 } WebAction;
 WebAction web_doc_activate(WebDoc *doc, WebNode *node);
+/* form.submit() from a script: the form's submission without a submitter (and without a submit event, as the HTML standard
+ * says for submit()); kind WEB_ACT_NONE when `form` is not a form or its method is "dialog". */
+WebAction web_form_submit(WebDoc *doc, WebNode *form);
 
 /* Form control values (what the user typed): text inputs and textareas get the UTF-8 value; selects the selected index. */
 const char *web_control_value(WebNode *control);

@@ -46,7 +46,7 @@ Options may be combined (`ls -laR`). A lone `--` ends the options.
 
 # EXAMPLES
     ls -l /Hakurei/etc
-    ls -lh /bin | sort -k5 -h
+    ls -lh /ScarletDevilMansion/bin | sort -k5 -h
     ls -ltr /BambooForest
     ls -d /HumanVillage/*
 

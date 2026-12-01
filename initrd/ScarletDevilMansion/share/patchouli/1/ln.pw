@@ -22,7 +22,7 @@ Hard links work inside one filesystem only (the root filesystem and `/tmp` are d
 # EXAMPLES
     ln /tmp/report /tmp/report.bak
     ln -s /Hakurei/etc /tmp/etc-link
-    ln -sf /bin/ls /tmp/dir
+    ln -sf /ScarletDevilMansion/bin/ls /tmp/dir
 
 # EXIT STATUS
 0, or 1 on failure (the message names the reason: another filesystem, a directory, an existing name).

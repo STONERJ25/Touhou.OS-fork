@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+    echo "shrine-bell postinst: starting the service through invoke-rc.d"
+    invoke-rc.d shrine-bell start || echo "shrine-bell postinst: invoke-rc.d ended with status $?"
+fi

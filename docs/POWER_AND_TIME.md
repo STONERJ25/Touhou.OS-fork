@@ -133,10 +133,25 @@ in ten, a guest `sleep 5` took 50 s of host time, NTP stepped the clock by +3 to
   **Deadlines start from the uptime rounded up** (`uptime_ms_ceil`, 2026-11-30): sleeps, timeouts and timers still count in whole milliseconds and are
   checked against the rounded-down uptime, so a deadline taken from the rounded-down uptime ended up to a millisecond early, which the nanosecond clocks
   showed at once (the ShrineC session measured `nanosleep(5 ms)` at 4.49 ms; POSIX says a sleep is never shorter than asked). `nanosleep` and
-  `clock_nanosleep` (native and Linux), futex time limits, `poll`/`select`/`epoll_wait`, `alarm`/`setitimer`, POSIX timers, timerfd, socket
-  `SO_RCVTIMEO`/`SO_SNDTIMEO` and the kernel's own `task_sleep_ms` take their deadline from it; a deadline now comes up to a millisecond plus a tick
-  late, never early. The time left that `getitimer`, `timer_gettime`, `timerfd_gettime`, `alarm`, `nanosleep`'s remainder and `ppoll`/`pselect` report is
+  `clock_nanosleep` (native and Linux), futex time limits, `poll`/`select`/`epoll_wait`, `alarm`/`setitimer`, POSIX timers, timerfd and socket
+  `SO_RCVTIMEO`/`SO_SNDTIMEO` take their deadline from it; such a deadline comes up to a millisecond plus a tick late, never early. The time left that
+  `getitimer`, `timer_gettime`, `timerfd_gettime`, `alarm`, `nanosleep`'s remainder and `ppoll`/`pselect` report is
   counted from the rounded-up uptime as well, so it is never more than was set (`linux_rt_timers_match_linux`: a 2 s timer read back at once said 2.001 s). `utest` measures nine sleeps of 1, 2 and 5 ms against `CLOCK_MONOTONIC`.
+  **The kernel's own waits count in ticks** (2026-12-01): `task_sleep_ms`, `wq_block_timeout` and `sem_wait_timeout` are relative waits and count from the
+  rounded-*down* uptime, the number the tick compares a sleeper's deadline with, so a `task_sleep_ms(1)` right after a tick ends at the next one. From
+  `1e013e0` (2026-11-30) to 2026-12-01 they counted from the rounded-up uptime as well: a 1 ms sleep took two ticks and `sem_wait_timeout(1)` three (it
+  rounded its deadline up, then the time left once more), unless the tick came late in its millisecond (in QEMU 1.75 and 2.45 ticks on average). Drivers count such sleeps as milliseconds or poll once per sleep, so `usb_msleep` took twice its
+  time, the USB sticks' simulated hangs (`usbstorage.fault=lunhang:1`, `deaf:N`, `maxlen:N`) lasted twice their timeout and pushed the bring-up of the stick
+  past the boot's 8 s rendezvous (`usbstor_get_max_lun_hang`, `usbstor_silent_stick_bounded` and `usbstor_ladder_bottom` failed every time; bisected to
+  `1e013e0`), and the usbd thread and the network thread's poll of a real card ran at a third and at half of their 1 kHz. Programs lose nothing by it:
+  the callers of these three take a program's deadline from `uptime_ms_ceil()` and pass what is left of it (`deadline - uptime_ms()`), which the
+  rounded-down base turns into exactly that deadline (the rounded-up one made it a tick later still); no program's raw timeout reaches them. A driver
+  that needs *at least* N ms by the clock (a reset pulse, say) sleeps N + 1, and a bounded wait measures its time (`end = uptime_ms() + N`, as
+  `usb_msleep`, `x_sleep` and the xHCI BIOS hand-off do since 2026-12-01) instead of counting sleeps, which also keeps it right when the thread does
+  not get the CPU at every tick: with the waits measured the three tests above settle the bus after 3.9 to 5.0 s, counted (with the ticks fixed) after
+  5.7 to 7.3 s, on `fe9478e` after 5.5 to 7.1 s. The kernel's `selftest` keeps it so: 100 sleeps of 1 ms and 100 waits of `sem_wait_timeout(1)` must
+  take at least 100 and fewer than 140 ticks each (100 to 103 in QEMU; 175 and 245 with the rounded-up base), and a deadline from the rounded-up uptime
+  handed over as `deadline - uptime_ms()` must never come early.
   **CPU time keeps pace too** (2026-11-30): CPU time is still charged at the tick to the task it interrupts, but a tick now charges the ticks of real time
   since the previous one (`tick_charge`: the uptime's difference in whole ticks, the fraction carried over; one under `clock=ticks`; a gap over a second
   counts as one). With lost ticks a thread that computed for 200 ms by `CLOCK_MONOTONIC` was charged far less (`linux_rt_timers_match_linux` saw it in
@@ -167,7 +182,7 @@ that only do 32-bit addressing work and nothing has to reason about bounce buffe
 
 ## The clock
 
-Time zones follow POSIX: `$TZ`, else the first line of `/etc/timezone`, else UTC. Examples:
+Time zones follow POSIX: `$TZ`, else the first line of `/Hakurei/etc/timezone`, else UTC. Examples:
 
 ```
 UTC
@@ -178,7 +193,7 @@ AEST-10AEDT,M10.1.0,M4.1.0/3    (southern hemisphere: the summer wraps around th
 ```
 
 `localtime`, `mktime`, `strftime(%Z %z)`, `date`, `ls -l`, the panel clock and the lock/login screens all follow it.
-Set it with `sudo timezone ZONE`: that writes `/etc/timezone` and, with a HUMANVILLAGE volume, keeps it there so it is still set
+Set it with `sudo timezone ZONE`: that writes `/Hakurei/etc/timezone` and, with a HUMANVILLAGE volume, keeps it there so it is still set
 after a restart ([PERSISTENT_ETC.md](PERSISTENT_ETC.md)); `timezone` alone shows the zone in effect. The default is baked into
 the initrd from `initrd/Hakurei/etc/timezone`, and `tz=...` on the kernel command line wins over both (`init` exports it to
 every session).

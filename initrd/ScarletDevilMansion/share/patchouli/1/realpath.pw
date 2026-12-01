@@ -7,7 +7,7 @@
 `realpath` prints each _PATH_ as an absolute path with `.` and `..` components and repeated slashes removed, resolving relative paths against the current directory. It does not follow symbolic links and does not check that the path exists.
 
 # EXAMPLES
-    realpath ../Hakurei//etc/./passwd
+    realpath ../Hakurei//etc/./profile
     realpath .
 
 # SEE ALSO

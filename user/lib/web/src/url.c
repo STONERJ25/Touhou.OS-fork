@@ -295,3 +295,16 @@ fail:
 const char *doc_resolve_url(WebDoc *d, const char *rel, size_t n, WebArena *a) {
     return url_resolve(a, d->base_url, rel, n);
 }
+
+char *web_doc_resolve_url(WebDoc *d, const char *rel) { return d ? web_url_resolve(d, d->base_url, rel) : NULL; }
+
+char *web_url_resolve(WebDoc *d, const char *base, const char *rel) {
+    if (!d || !rel) return NULL;
+    char *r = url_resolve(&d->arena, base, rel, strlen(rel));
+    if (!r) return NULL;
+    size_t n = strlen(r);
+    char *out = web_raw_alloc(&d->budget, n + 1);                 /* a plain allocation the caller frees with web_free */
+    if (out) memcpy(out, r, n + 1);
+    wa_free(&d->arena, r, n + 1);
+    return out;
+}

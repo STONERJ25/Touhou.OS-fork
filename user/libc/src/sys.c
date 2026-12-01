@@ -19,6 +19,7 @@
 #include <sys/utsname.h>
 #include <gensokyo.h>
 #include <limits.h>
+#include <syspaths.h>
 
 
 char **environ;
@@ -205,7 +206,7 @@ int execv(const char *p, char *const a[]) { return execve(p, a, environ); }
 int execvp(const char *file, char *const argv[]) {
     if (strchr(file, '/')) return execv(file, argv);
     const char *path = getenv("PATH");
-    if (!path) path = "/bin:/sbin";
+    if (!path) path = GAP_DEFAULT_PATH;                 /* the native PATH (docs/UNIFIED_ROOT.md, shared/syspaths.h): our programs first */
     char buf[PATH_MAX];
     int saved = ENOENT;
     while (*path) {
@@ -258,7 +259,7 @@ int system(const char *cmd) {
     pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
-        execl("/bin/gapsh", "gapsh", "-c", cmd, (char *)NULL);
+        execl(GAP_SHELL, "gapsh", "-c", cmd, (char *)NULL);                     /* TouhouOS's shell by its own path, never /bin/sh (a distribution's) */
         _exit(127);
     }
     int status = 0;
@@ -276,7 +277,7 @@ FILE *popen(const char *cmd, const char *mode) {
         dup2(reading ? fds[1] : fds[0], reading ? 1 : 0);
         close(fds[0]);
         close(fds[1]);
-        execl("/bin/gapsh", "gapsh", "-c", cmd, (char *)NULL);
+        execl(GAP_SHELL, "gapsh", "-c", cmd, (char *)NULL);                     /* TouhouOS's shell by its own path, never /bin/sh (a distribution's) */
         _exit(127);
     }
     close(reading ? fds[1] : fds[0]);

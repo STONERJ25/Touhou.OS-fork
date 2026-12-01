@@ -228,7 +228,7 @@ class FakeVM:
         if m:
             which = m.group(1).startswith("which")
             rc = 0 if (self.has_runstatus or not which) else 1
-            self.serial += "\n__BEGIN__\n" + ("/bin/runstatus\n" if which and rc == 0 else "") + f"__END__{rc}\n" + self.PROMPT
+            self.serial += "\n__BEGIN__\n" + ("/ScarletDevilMansion/bin/runstatus\n" if which and rc == 0 else "") + f"__END__{rc}\n" + self.PROMPT
         elif text.startswith("runstatus -b"):
             self.serial += text + self.script
 

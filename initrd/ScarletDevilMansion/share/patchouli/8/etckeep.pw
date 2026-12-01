@@ -1,4 +1,4 @@
-.page etckeep 8 Keine's records: the /etc files kept across restarts
+.page etckeep 8 Keine's records: the system files kept across restarts
 
 # SYNOPSIS
 *etckeep* [*status*]
@@ -7,7 +7,7 @@
 *etckeep forget* _FILE_...
 
 # DESCRIPTION
-`/Hakurei/etc` lives in memory and is rebuilt from the boot image at every start. When a HUMANVILLAGE volume is mounted on `/HumanVillage`, seven of its files are also kept on that volume, in `/HumanVillage/.system/etc`, and init(8) puts them back over the defaults before anyone logs in: `passwd`, `shadow`, `group`, `hostname`, `timezone`, `network.conf` and `update.conf`. Keine keeps the Human Village's history, so these are her records.
+`/etc` and `/Hakurei/etc` live in memory and are rebuilt from the boot image at every start. When a HUMANVILLAGE volume is mounted on `/HumanVillage`, seven of their files are also kept on that volume, in `/HumanVillage/.system/etc`, and init(8) puts them back over the defaults before anyone logs in: the shared files `passwd`, `shadow`, `group` and `hostname` into `/etc`, TouhouOS's own settings `timezone`, `network.conf` and `update.conf` into `/Hakurei/etc`. A `passwd` kept by a system from before the programs moved to `/ScarletDevilMansion` (shells such as `/bin/gapsh`) gets its shells moved there in `/etc/passwd`, with one line in the kernel log; the kept copy stays as it is until `passwd` is written again. Keine keeps the Human Village's history, so these are her records.
 
 The tools that change those files (passwd(1), adduser(8), deluser(8), hostname(1), timezone(1)) keep them by themselves. `etckeep` is for looking at the records and for edits made by hand.
 
@@ -17,11 +17,11 @@ The folder `/HumanVillage/.system` belongs to root (mode 0700, files 0600) on ev
 
 # COMMANDS
 @ *status* (or nothing)
-    Lists the seven files and whether each is kept, whether the kept copy is the same as `/etc`, and whether it is damaged. Only root can look inside `/HumanVillage/.system`; others are told so.
+    Lists the seven files, where each one lives (`/etc` or `/Hakurei/etc`), whether it is kept, whether the kept copy is the same as the live file, and whether it is damaged. Only root can look inside `/HumanVillage/.system`; others are told so. While a Linux distribution is installed (linuxroot(8)), its system accounts are in the live `passwd`, `group` and `shadow` and never in the kept copies: the comparison leaves them out and says how many there are.
 @ *check* [_FILE_...]
-    Runs the boot's checks over `/etc/FILE` and the kept copy and prints `fine` or what is wrong with them, for the named files or all seven.
+    Runs the boot's checks over the live file and the kept copy and prints `fine` or what is wrong with them, for the named files or all seven.
 @ *save* _FILE_...
-    Root only. Keeps the current `/etc/FILE` on the volume, after the same check. Use it after editing a kept file with vi(1).
+    Root only. Keeps the current live file on the volume, after the same check, without the accounts of a Linux distribution (they live in RAM only, and the message says how many were left out). Use it after editing a kept file with vi(1).
 @ *forget* _FILE_...
     Root only. Removes the kept copy: the default from the boot image comes back at the next start.
 
@@ -30,7 +30,7 @@ The folder `/HumanVillage/.system` belongs to root (mode 0700, files 0600) on ev
 
 # EXAMPLES
     etckeep
-    sudo vi /etc/network.conf
+    sudo vi /Hakurei/etc/network.conf
     sudo etckeep save network.conf
     sudo etckeep forget hostname
 
@@ -39,4 +39,4 @@ The folder `/HumanVillage/.system` belongs to root (mode 0700, files 0600) on ev
     The kept copies. A copy is written as `NAME.new`, synced, then renamed over `NAME`, so a power cut leaves the old or the new one.
 
 # SEE ALSO
-init(8), passwd(1), timezone(1), hostname(1), adduser(8), network.conf(5), update.conf(5), shadow(5), accounts(7)
+init(8), passwd(1), timezone(1), hostname(1), adduser(8), linuxroot(8), network.conf(5), update.conf(5), shadow(5), accounts(7)

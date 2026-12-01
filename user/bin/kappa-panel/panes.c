@@ -83,7 +83,7 @@ void pane_system(KUI *ui, KRect pane) {
              pw && pw->pw_gecos && pw->pw_gecos[0] ? ")" : "");
     kv_line(ui, x, y, lw, w, "Signed in as", buf); y += 28;
 
-    y += draw_wrapped(ui, x, y, w, "The computer name is kept in /Hakurei/etc/hostname; only root (Yukari) may change it.", ui->theme->text_dim) + 10;
+    y += draw_wrapped(ui, x, y, w, "The computer name is kept in /etc/hostname; only root (Yukari) may change it.", ui->theme->text_dim) + 10;
     if (k_button(ui, kr(x, y, 170, 28), "Copy system summary")) {
         char text[512];
         system_summary(text, sizeof text);

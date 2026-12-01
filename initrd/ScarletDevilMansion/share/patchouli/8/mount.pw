@@ -9,7 +9,9 @@ Without arguments `mount` lists the mounted filesystems as `SOURCE on TARGET typ
 
 `ext2`, `ext3` and `ext4` are one driver under three names: it reads the volumes of Linux (disks, partitions and sticks formatted by mke2fs) and never writes. `mount -t ext4 -o ro /dev/sdb1 /mnt` mounts one; `rw` is refused with "Read-only file system". The owners and permissions are the real ones of each file (root can read everything, others only what the modes allow); a volume that was not shut down cleanly is mounted as it is on disk, without replaying its journal, and the kernel log (see dmesg(1)) says so. The ext4 volume of a Linux system can be the Linux root: `mkdir -p /linux; mount -t ext4 -o ro /dev/sdb1 /linux`, see linux(1).
 
-The Human Village is mounted by the kernel itself: the one volume labelled HUMANVILLAGE, on an internal disk or on a USB stick, appears on `/HumanVillage` at boot or when the stick is plugged in. Nothing else is ever mounted by itself; a second stick is mounted by hand with this command.
+`mount -t bind DIR TARGET` shows the directory _DIR_ at _TARGET_ too (a bind mount): the same files, on the same filesystem, listed with its type and device. `..` from _TARGET_ leads to _TARGET_'s parent. A bind of a directory that is itself a bind mount shows the same directory.
+
+The Human Village is mounted by the kernel itself: the one volume labelled HUMANVILLAGE, on an internal disk or on a USB stick, appears on `/HumanVillage` at boot or when the stick is plugged in. So is the Linux distribution's own volume, OUTSIDEWORLD, on `/.boundary/OutsideWorld`, with its `usr`, `var`, `opt`, `srv` and `etc` bound on `/usr`, `/var`, `/opt`, `/srv` and `/etc` (see linuxroot(8)). Nothing else is ever mounted by itself; a second stick is mounted by hand with this command.
 
 # OPTIONS
 @ *-t* _TYPE_
@@ -31,6 +33,7 @@ FAT stores the time of a file as the local time of the machine that wrote it, wi
     mount -o tzoffset=540 /dev/sdb1 /mnt
     mount -t ext4 -o ro /dev/sdb1 /mnt
     mount -t ext4 -o ro,nosuid /dev/nvme0n1p2 /mnt
+    mount -t bind /usr/share /mnt
 
 # EXIT STATUS
 0, or 1 if the mount failed (the message includes the kernel's reason).

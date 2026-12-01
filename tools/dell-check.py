@@ -16,7 +16,8 @@ Linux personality. The stages, in the order of rising risk:
   state     read-only: uname, /proc/cmdline, update status, watchdog, fatcheck, usbstorage, DHCP, memory, the whole kernel log (kept in the report)
   free      the freestanding programs of the initrd (user/linuxtest): hello, exit statuses, args, a probe of fifty-odd calls
   static    the statically linked glibc programs (files, directories, signals, threads, real-time signals, timers, cancel, set-id, SIGSYS, sockets over loopback)
-  root      `linuxroot` unpacks the Linux root into a tmpfs on /linux; ls, cat, a shell
+  root      `linuxroot` installs the Linux distribution into / itself (docs/UNIFIED_ROOT.md, phase 1B; a build from before 1B unpacks it into /linux, and the report
+            says so in capitals); ls, the two os-release files, the manifest, bash by name, the accounts in RAM only, a shell
   scripts   three shell scripts run by dash and by bash in the root, compared with a real Linux
   dynamic   the dynamically linked programs (PIE, non-PIE, static-PIE, dlopen, spawn, the C library tour again) from the root
   volume    the root's archive is copied onto the Human Village volume (a real FAT write) and read back
@@ -52,7 +53,7 @@ SCRIPTS_DIR = ROOT / "tests" / "linux" / "scripts"
 LOGS = ROOT / "docs" / "logs"
 TESTS_DIR = "/ScarletDevilMansion/share/linux-tests"
 STAGES = ["state", "free", "static", "root", "scripts", "dynamic", "volume", "kernel", "windows", "ipv6"]
-OPTIONAL_STAGES = ["python", "gcc"]                            # only with --only: the Python root is 16 MB to copy and wants a machine without a Linux root unpacked (a fresh start)
+OPTIONAL_STAGES = ["python", "gcc"]                            # only with --only: the Python root is 16 MB to copy; a distribution already in / is removed first (a build from before 1B needs a fresh start)
 SELECTED = None                                         # --programs: only these programs (None: all)
 DEFAULT_LIMIT = 300                                     # seconds per program (the QEMU tests allow up to 300 for the slow ones)
 STATE_COMMANDS = ["uname -a", "cat /proc/cmdline", "sudo update status", "cat /proc/watchdog", "cat /proc/fatcheck", "cat /proc/usbstorage", "cat /proc/net/dhcp",
@@ -240,26 +241,62 @@ def stage_static(m, rep, orc):
             run_compared(m, rep, n, f"{env_prefix(env)}linux -r /tmp/{n} {' '.join(args)}".strip(), DEFAULT_LIMIT)
 
 
+MANIFEST = "/var/lib/touhouos/linuxroot.manifest"
+
+
+def root_kind(m):
+    """What `linuxroot` of the machine's build does: "unified" (phase 1B of docs/UNIFIED_ROOT.md: the distribution goes into / with a manifest) or "old" (a build from
+    before 1B: a tmpfs on /linux), read from what `linuxroot` alone says; and whether something is installed or mounted already."""
+    rc, out, _ = m.run("linuxroot 2>&1", 30)
+    old = "/linux is not mounted" in out or ("mounted on /linux" in out and "volume" not in out)
+    return ("old" if old else "unified"), rc == 0, out.strip()
+
+
 def stage_root(m, rep):
-    rep.section("root: the Linux root")
+    rep.section("root: the Linux distribution (docs/UNIFIED_ROOT.md, phase 1B: unpacked into / itself)")
     tar = INPUTS / "linux-root.tar"
     if not tar.is_file():
         rep.result("linux-root.tar exists", False, "      python tools/make-linux-root.py")
         return False
+    kind, present, said = root_kind(m)
+    if kind == "old":
+        rep.say("(THIS MACHINE RUNS A BUILD FROM BEFORE PHASE 1B: its linuxroot unpacks into a tmpfs on /linux, and a Linux program runs in that tree as its root;\n"
+                " the checks below are the old ones. Update the machine to check the unified root.)")
+    if present:
+        rep.say(f"(something is installed already: {said!r}; restart the machine, or `sudo linuxroot -d` it, to check an installation from the start)")
+        return kind == "unified" and "installed in /" in said
     ok, err = m.put([tar])
     rep.result("copy linux-root.tar to /tmp", ok, f"      {err}")
     if not ok:
         return False
     t0 = time.time()
     rc, out, err = m.run("sudo linuxroot /tmp/linux-root.tar 2>&1", 300)
-    rep.result("linuxroot unpacks the archive", rc == 0, f"      status {rc}: {out.strip()[:400]}", time.time() - t0)
+    rep.result("linuxroot unpacks the archive" + (" into /" if kind == "unified" else " into /linux"), rc == 0 and ("unpacked into /:" in out) == (kind == "unified"),
+               f"      status {rc}: {out.strip()[:600]}", time.time() - t0)
     if rc:
         return False
-    rep.say("  " + out.strip())
+    rep.say("  " + out.strip().replace("\n", "\n  "))
+    m.run("rm -f /tmp/linux-root.tar", 60)
     rc, out, _ = m.run("linux /bin/ls /", 120)
-    rep.result("linux /bin/ls /", rc == 0 and "usr" in out.split() and "lib64" in out.split(), f"      status {rc}: {out[:300]!r}")
-    rc, out, _ = m.run("linux /bin/cat /etc/os-release", 60)
-    rep.result("linux /bin/cat /etc/os-release", rc == 0 and out.startswith('PRETTY_NAME="Ubuntu'), f"      status {rc}: {out[:200]!r}")
+    one_tree = kind == "old" or ("HumanVillage" in out.split() and "ScarletDevilMansion" in out.split())
+    rep.result("linux /bin/ls /" + (" (one tree: TouhouOS's directories are there)" if kind == "unified" else ""),
+               rc == 0 and "usr" in out.split() and "lib64" in out.split() and one_tree, f"      status {rc}: {out[:300]!r}")
+    if kind == "unified":
+        rc, out, _ = m.run("linux /bin/cat /usr/lib/os-release", 60)
+        rep.result("the distribution's identity, /usr/lib/os-release: Ubuntu", rc == 0 and out.startswith('PRETTY_NAME="Ubuntu'), f"      status {rc}: {out[:200]!r}")
+        rc, out, _ = m.run("linux /bin/cat /etc/os-release", 60)
+        rep.result("/etc/os-release is TouhouOS's (rule 4: the archive's copy is never unpacked)", rc == 0 and "\nID=touhouos\n" in out, f"      status {rc}: {out[:200]!r}")
+        rc, out, _ = m.run(f"linuxroot; tail -n 1 {MANIFEST}", 60)
+        rep.result("linuxroot says what is installed; the manifest is complete", rc == 0 and "installed in /" in out and "\ndone " in out, f"      status {rc}: {out[:400]!r}")
+        rc, out, _ = m.run("which bash; bash -c 'echo bash ${BASH_VERSINFO[0]}'", 60)
+        rep.result("bash typed by name in the native shell is /usr/bin/bash", rc == 0 and out.startswith("/usr/bin/bash\nbash "), f"      status {rc}: {out!r}")
+        rc, out, _ = m.run("grep -c '^daemon:' /etc/passwd; sudo cat /HumanVillage/.system/etc/passwd 2>/dev/null | grep -c '^daemon:'", 60)
+        counts = out.split()
+        rep.result("the distribution's accounts are in /etc/passwd and not in the copy kept on the volume", counts[:1] == ["1"] and counts[1:2] in (["0"], []),
+                   f"      status {rc}: {out!r}")
+    else:
+        rc, out, _ = m.run("linux /bin/cat /etc/os-release", 60)
+        rep.result("linux /bin/cat /etc/os-release", rc == 0 and out.startswith('PRETTY_NAME="Ubuntu'), f"      status {rc}: {out[:200]!r}")
     rc, out, _ = m.run("linux /bin/sh -c 'echo $((1+2))'", 60)
     rep.result("linux /bin/sh -c 'echo $((1+2))'", rc == 0 and out == "3\n", f"      status {rc}: {out!r}")
     rc, out, _ = m.run("linux /usr/bin/id", 60)
@@ -267,6 +304,20 @@ def stage_root(m, rep):
     rc, out, _ = m.run("linux /usr/bin/uname -a", 60)
     rep.say(f"  uname: {out.strip()}  (status {rc})")
     return True
+
+
+def root_free_for(m, rep, what):
+    """Before the Python or gcc root is installed: True when nothing is installed (a distribution of the root stage is removed first on a unified build; a build from before
+    1B fills /linux once per start, so it needs a restart)."""
+    kind, present, said = root_kind(m)
+    if not present:
+        return True
+    if kind == "unified" and "installed in /" in said:
+        rc, out, _ = m.run("sudo linuxroot -d 2>&1", 300)
+        rep.result(f"linuxroot -d removes the distribution of the root stage before the {what} one", rc == 0 and "is gone" in out, f"      status {rc}: {out.strip()[:400]}")
+        return rc == 0
+    rep.say(f"(a Linux root is there already ({said!r}) and this build cannot remove it: restart the machine and run only this stage: --only {what})")
+    return False
 
 
 def stage_scripts(m, rep, orc):
@@ -408,9 +459,7 @@ def stage_python(m, rep):
     if not PYROOT.is_file():
         rep.say(f"(not built, stage skipped: {PYROOT.name}; run python tools/make-linux-root.py --python --gzip)")
         return
-    rc, out, err = m.run("ls /linux 2>/dev/null | head -n 1", 30)
-    if out.strip():
-        rep.say("(a Linux root is unpacked on this machine already; `linuxroot` fills /linux once per start: restart the machine and run only this stage: --only python)")
+    if not root_free_for(m, rep, "python"):
         return
     names = [n for n in PY_SCRIPTS if wanted("py_" + n) and (PYDIR / f"{n}.py").is_file()]
     t0 = time.time()
@@ -449,9 +498,7 @@ def stage_gcc(m, rep):
     if not GCCROOT.is_file() or not all((srcdir / n).is_file() for n in GCC_SOURCES):
         rep.say(f"(not built, stage skipped: {GCCROOT.name} and the sources in build/linux-inputs/cc; run python tools/make-linux-root.py --gcc --gzip and the QEMU test linux_py_gcc_compiles once)")
         return
-    rc, out, err = m.run("ls /linux 2>/dev/null | head -n 1", 30)
-    if out.strip():
-        rep.say("(a Linux root is unpacked on this machine already; `linuxroot` fills /linux once per start: restart the machine and run only this stage: --only gcc)")
+    if not root_free_for(m, rep, "gcc"):
         return
     t0 = time.time()
     ok, err = m.put([GCCROOT] + [srcdir / n for n in GCC_SOURCES])

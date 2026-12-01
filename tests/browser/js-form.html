@@ -1,0 +1,40 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Form check</title>
+<style>
+body { margin: 0; font: 16px sans-serif; }
+form { position: absolute; left: 20px; top: 20px; }
+#name { position: absolute; left: 0; top: 0; width: 200px; height: 24px; font-size: 16px; }
+#email { position: absolute; left: 0; top: 40px; width: 200px; height: 24px; font-size: 16px; }
+#plan { position: absolute; left: 0; top: 80px; width: 120px; height: 26px; }
+#agree { position: absolute; left: 140px; top: 86px; }
+#send { position: absolute; left: 0; top: 120px; width: 100px; height: 30px; }
+#msg { position: absolute; left: 20px; top: 200px; margin: 0; width: 400px; height: 40px; }
+#msg.bad { background: #c8102e; color: #fff; }
+#msg.good { background: #00aa00; color: #fff; }
+#live { position: absolute; left: 260px; top: 20px; margin: 0; }
+</style></head>
+<body>
+<form id="f" action="js-form-done.html" method="get">
+<input id="name" name="name" required>
+<input id="email" name="email" type="email">
+<select id="plan" name="plan"><option value="tea">Tea</option><option value="coffee">Coffee</option></select>
+<input id="agree" name="agree" type="checkbox">
+<button id="send">Send</button>
+</form>
+<p id="msg"></p>
+<p id="live"></p>
+<script>
+var f = document.forms.f, msg = document.getElementById("msg"), log = [];
+function say(text, good) { msg.textContent = text; msg.className = good ? "good" : "bad"; console.log("form says:", text, "|", log.join(" ")); }
+f.elements.name.addEventListener("input", function () { document.getElementById("live").textContent = "typing " + this.value; });
+document.getElementById("plan").addEventListener("change", function () { log.push("plan=" + this.value); });
+document.getElementById("agree").addEventListener("change", function () { log.push("agree=" + this.checked); });
+f.addEventListener("submit", function (e) {
+  var name = f.elements.name.value.trim(), email = f.elements.email.value;
+  if (!name) { e.preventDefault(); say("Please give your name", false); return; }
+  if (email && email.indexOf("@") < 0) { e.preventDefault(); say("That is no e-mail address", false); return; }
+  if (!document.getElementById("agree").checked) { e.preventDefault(); say("Please agree first", false); return; }
+  say("Sending " + name, true);
+});
+</script>
+</body></html>

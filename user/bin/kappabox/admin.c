@@ -101,7 +101,7 @@ static void free_lines(char **lines, size_t n) {
 /* adduser [-c "Full Name"] [-s SHELL] [-L] [--no-seat] NAME
  * -L creates the account locked (no password prompt); --no-seat leaves it out of group shrine, so it gets no desktop. */
 APPLET(adduser) {
-    const char *gecos = NULL, *shell = "/bin/gapsh";
+    const char *gecos = NULL, *shell = "/ScarletDevilMansion/bin/gapsh";
     bool locked = false, seat = true;
     int i = 1;
     for (; i < argc && argv[i][0] == '-'; i++) {

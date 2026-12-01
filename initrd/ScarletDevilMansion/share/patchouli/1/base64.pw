@@ -17,7 +17,7 @@
 # EXAMPLES
     echo -n hi | base64
     echo aGk= | base64 -d
-    base64 -w 0 /Hakurei/etc/hostname
+    base64 -w 0 /etc/hostname
 
 # SEE ALSO
 xxd(1), md5sum(1)

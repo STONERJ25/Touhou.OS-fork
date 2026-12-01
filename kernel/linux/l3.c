@@ -119,16 +119,8 @@ static long do_pvec(TrapFrame *tf, int native_nr, s64 pos, bool v2, u32 flags) {
     File *f = fd_get_ref(me(), (int)A0(tf));
     if (!f) return -EBADF;
     long rc;
-    if (pos == -1) {
-        rc = lnx_iov(tf, native_nr);
-    } else if (!f->vn || !S_ISREG(f->vn->mode)) {
-        rc = -ESPIPE;
-    } else {
-        u64 saved = f->off;
-        f->off = (u64)pos;
-        rc = lnx_iov(tf, native_nr);
-        f->off = saved;
-    }
+    if (pos == -1) rc = lnx_iov(tf, native_nr);                     /* the file's position, as readv and writev use it */
+    else rc = lnx_piov(tf, f, (u64)pos, native_nr == SYS_write);     /* an offset of its own (syscall.c, lnx_pio: the ext4 review's F16) */
     file_put(f);
     return rc;
 }

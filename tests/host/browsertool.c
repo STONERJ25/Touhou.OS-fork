@@ -15,7 +15,11 @@
  *       standard input, one answer line per command. Commands: size W H [SCALE] (before the first go), go TEXT, wait [SECONDS],
  *       shot OUT.png, pixel X Y, count X Y W H RRGGBB [TOL], click X Y [CLICKS] (or click @ID), down X Y [CLICKS], where @ID, up X Y, move X Y [BUTTONS], wheel X Y TICKS, key NAME [ctrl] [shift] [alt],
  *       type TEXT, find TEXT [DIR], findend, copy, selall, scroll Y, back, forward, reload, stop, url, title, status, text (the
- *       selection), value ID (a form control's value), content, scrolly, busy, cursor, html, lock
+ *       selection), value ID (a form control's value), content, scrolly, busy, cursor, html, lock,
+ *       and for scripts: js CODE (runs CODE in the page, prints its result), console (the log lines since the last console
+ *       command, joined by " | "), run MS (pumps and paints for MS milliseconds of real time: timers fire), pause MS (MS
+ *       milliseconds pass with nothing pumped: the loader's threads run ahead of the window), keyup NAME,
+ *       noscript (pages opened afterwards run no scripts), elapsed CODE (runs CODE and prints how long it took in ms)
  */
 #include <web.h>
 #include <img.h>
@@ -415,6 +419,48 @@ static int cmd_session(int argc, char **argv) {
             const char *v = el ? web_control_value(el) : NULL;
             printf("value %s=%s checked=%d\n", arg, v ? v : "(none)", el ? web_control_checked(el) : -1);
         }
+        else if (!strcmp(cmd, "js") || !strcmp(cmd, "elapsed")) {
+            uint64_t t0 = now_ms();
+            char *r = brc_eval(c, arg);
+            uint64_t dt = now_ms() - t0;
+            for (char *q = r; q && *q; q++) if (*q == '\n') *q = '|';
+            if (!strcmp(cmd, "js")) printf("js %s\n", r ? r : "(null)");
+            else { render_now(c); printf("elapsed %llu ms, then laid out and painted in %llu ms: %s\n", (unsigned long long)dt, (unsigned long long)(now_ms() - t0 - dt), r ? r : ""); }
+            free(r);
+        }
+        else if (!strcmp(cmd, "console")) {
+            static unsigned seen;
+            printf("console");
+            for (unsigned i = seen; i < brc_console_count(c); i++) {
+                const char *l = brc_console_line(c, i);
+                printf("%s%s", i == seen ? " " : " | ", l ? l : "(gone)");
+            }
+            seen = brc_console_count(c);
+            printf("\n");
+        }
+        else if (!strcmp(cmd, "run")) {                                                    /* run MS: real time passes, timers fire, the page is painted */
+            uint64_t end = now_ms() + (uint64_t)atoi(arg);
+            while (now_ms() < end) {
+                struct pollfd pf = { brc_wake_fd(c), POLLIN, 0 };
+                int w = brc_timer_wait(c);
+                int left = (int)(end - now_ms());
+                poll(&pf, 1, w >= 0 && w < left ? (w < 1 ? 1 : w) : left < 20 ? left : 20);
+                brc_pump(c, now_ms());
+                render_now(c);
+            }
+            printf("run %s\n", arg);
+        }
+        else if (!strcmp(cmd, "pause")) {                                                  /* pause MS: real time passes and nothing is pumped (the loader runs ahead of the window) */
+            poll(NULL, 0, atoi(arg));
+            printf("pause %s\n", arg);
+        }
+        else if (!strcmp(cmd, "keyup")) {
+            char name[64] = "";
+            sscanf(arg, "%63s", name);
+            brc_key_up(c, (uint8_t)key_code(name), 0);
+            printf("keyup %s\n", name);
+        }
+        else if (!strcmp(cmd, "noscript")) { brc_set_scripting(c, false); printf("noscript\n"); }
         else if (!strcmp(cmd, "content")) { int w, h; brc_content_size(c, &w, &h); printf("content %dx%d\n", w, h); }
         else if (!strcmp(cmd, "scrolly")) printf("scrolly %d\n", brc_scroll_y(c));
         else if (!strcmp(cmd, "busy")) printf("busy %d\n", brc_busy(c));

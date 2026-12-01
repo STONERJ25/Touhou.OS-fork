@@ -7,6 +7,7 @@
 #include "initcall.h"
 #include "process.h"
 #include "pagecache.h"
+#include "filelock.h"
 
 const Cred g_root_cred = { 0, 0 };
 
@@ -45,6 +46,7 @@ VNode *vnode_alloc(const VNodeOps *ops, Mount *m, u32 mode) {
     v->ops = ops;
     v->mount = m;
     v->mode = mode;
+    mutex_init(&v->wlock);
     v->refs = 1;
     v->nlink = 1;
     v->atime = v->mtime = v->ctime = time_now_sec();
@@ -142,7 +144,99 @@ int vfs_mount(const char *fstype, const char *source, const char *target, u32 fl
     return vfs_mount_opts(fstype, source, target, flags, NULL);
 }
 
+/* ------------------------------------------------------------------ bind mounts
+ * A bind mount shows a directory of a filesystem that is mounted already at a second place (docs/UNIFIED_ROOT.md, "State: bind mounts"): the Linux distribution's
+ * usr/, var/, opt/, srv/ and etc/ of the OUTSIDEWORLD volume at /usr ... /etc. Its root is that directory's own vnode, which keeps its mount (the volume's), so
+ * st_dev, the filesystem's operations and statfs are the volume's, as on Linux. What makes it a mount: the directory it covers leads to it (covered->mounted), `..`
+ * from its root goes to the covered directory's parent (resolve, bind_at: /usr/.. is /), and it is listed with the volume's type and source and, in mountinfo,
+ * with the directory as its root. A bind of a bind shows the same directory of the same volume. umount takes a bind away when nothing else holds its root, and
+ * refuses to take away a mount while a bind shows one of its directories (the binds go first). Known limit: the vnode is the same whichever way it was reached,
+ * so `..` from the bound directory reached through the volume's own mount (/.boundary/OutsideWorld/usr/..) leads to / as well. */
+static const FsType g_bind_type = { .name = "bind" };
+
+static Mount *bind_at(const VNode *v) {
+    for (int i = 0; i < g_nmounts; i++) if (g_mounts[i]->bound && g_mounts[i]->root == v && g_mounts[i]->covered) return g_mounts[i];
+    return NULL;
+}
+
+/* The path of FROM inside the filesystem UNDER, for mountinfo: FROM below the longest mount point that starts it and shows UNDER (the volume's own, or a bind's,
+ * whose own root comes first: /usr/lib below the bind on /usr is /usr/lib of the volume). A path with `..` or links in it may name a directory that is not where the
+ * text says; mountinfo's root field is then "/", nothing worse. */
+static void bind_path(const char *from, const Mount *under, char *out, size_t n) {
+    const Mount *best = NULL;
+    size_t bl = 0;
+    for (int i = 0; i < g_nmounts; i++) {
+        const Mount *m = g_mounts[i];
+        if ((m->bound ? m->bound : m) != under) continue;
+        size_t tl = strcmp(m->target, "/") ? strlen(m->target) : 0;
+        if (strncmp(from, m->target, tl) || (from[tl] && from[tl] != '/') || (best && tl < bl)) continue;
+        best = m;
+        bl = tl;
+    }
+    if (!best || strstr(from, "/..") || strstr(from, "/./")) { strlcpy(out, "/", n); return; }
+    const char *rest = from + bl;
+    if (best->bound) snprintf(out, n, "%s%s", strcmp(best->bind_root, "/") || !*rest ? best->bind_root : "", rest);
+    else strlcpy(out, *rest ? rest : "/", n);
+    size_t l = strlen(out);
+    while (l > 1 && out[l - 1] == '/') out[--l] = 0;
+}
+
+static int bind_locked(const char *from, const char *target, u32 flags) {
+    if (!g_root) return -ENOENT;
+    if (g_nmounts >= (int)ARRAY_SIZE(g_mounts)) return -ENOMEM;
+    if (from[0] != '/') return -EINVAL;                                 /* (the kernel's and the mount applet's paths are absolute) */
+    VNode *src = NULL, *covered = NULL;
+    int rc = resolve(g_root, from, NULL, NULL, LOOKUP_DIR, false, &src, NULL, NULL);
+    if (rc) return rc;
+    Mount *b = bind_at(src), *under = b ? b->bound : src->mount;
+    if (!S_ISDIR(src->mode) || !under) { vnode_put(src); return -ENOTDIR; }
+    rc = resolve(g_root, target, NULL, NULL, LOOKUP_DIR, false, &covered, NULL, NULL);
+    if (rc) { vnode_put(src); return rc; }
+    if (covered->mounted || covered == src) { vnode_put(covered); vnode_put(src); return -EBUSY; }
+    Mount *m = kzalloc(sizeof *m);
+    if (!m) { vnode_put(covered); vnode_put(src); return -ENOMEM; }
+    strlcpy(m->target, target, sizeof m->target);
+    strlcpy(m->source, under->source, sizeof m->source);
+    strlcpy(m->opts, under->opts, sizeof m->opts);
+    m->type = &g_bind_type;
+    m->flags = under->flags | flags;
+    m->id = g_next_mount_id++;
+    m->bound = under;
+    if (b) strlcpy(m->bind_root, b->bind_root, sizeof m->bind_root);   /* a bind of a bind shows the same directory */
+    else if (src == under->root) strlcpy(m->bind_root, "/", sizeof m->bind_root);
+    else bind_path(from, under, m->bind_root, sizeof m->bind_root);
+    m->root = src;                                                      /* the references taken by resolve are kept */
+    m->covered = covered;
+    covered->mounted = src;
+    g_mounts[g_nmounts++] = m;
+    return 0;
+}
+
+int vfs_bind(const char *from, const char *target) {
+    mutex_lock(&g_ns);
+    int rc = bind_locked(from, target, 0);
+    mutex_unlock(&g_ns);
+    return rc;
+}
+
+void vfs_mount_root(int idx, char *out, size_t n) {
+    strlcpy(out, idx >= 0 && idx < g_nmounts && g_mounts[idx]->bound ? g_mounts[idx]->bind_root : "/", n);
+}
+
+u32 vfs_mount_dev(int idx) {
+    if (idx < 0 || idx >= g_nmounts) return 0;
+    const Mount *m = g_mounts[idx];
+    return (m->bound ? m->bound : m)->id;                               /* the st_dev of its files: a bind's are its filesystem's */
+}
+
 int vfs_mount_opts(const char *fstype, const char *source, const char *target, u32 flags, const char *opts) {
+    if (!strcmp(fstype, "bind")) {                                     /* mount -t bind DIR TARGET */
+        if (!source || !*source) return -EINVAL;
+        mutex_lock(&g_ns);
+        int rc = bind_locked(source, target, flags);
+        mutex_unlock(&g_ns);
+        return rc;
+    }
     const FsType *t = NULL;
     for (int i = 0; i < g_nfstypes; i++)
         if (!strcmp(g_fstypes[i]->name, fstype)) t = g_fstypes[i];
@@ -187,7 +281,13 @@ int vfs_umount(const char *target) {
     for (int i = 0; i < g_nmounts; i++) {
         Mount *m = g_mounts[i];
         if (strcmp(m->target, target) || !m->covered) continue;
-        if (m->root->refs > 1 || (m->type->busy && m->type->busy(m))) { mutex_unlock(&g_ns); return -EBUSY; }
+        bool shown = false;                                             /* a bind still shows one of its directories: the binds go first */
+        int holders = 0;                                                /* the mounts that hold its root (a directory bound at two places has two) */
+        for (int k = 0; k < g_nmounts; k++) {
+            if (g_mounts[k]->bound == m) shown = true;
+            if (g_mounts[k]->root == m->root) holders++;
+        }
+        if (shown || m->root->refs > holders || (m->type->busy && m->type->busy(m))) { mutex_unlock(&g_ns); return -EBUSY; }
         m->covered->mounted = NULL;
         vnode_put(m->covered);
         if (m->type->unmount) m->type->unmount(m);
@@ -203,9 +303,10 @@ int vfs_umount(const char *target) {
 
 int vfs_mount_list(int idx, char *target, size_t tn, char *type, size_t yn, char *source, size_t sn) {
     if (idx < 0 || idx >= g_nmounts) return 0;
-    strlcpy(target, g_mounts[idx]->target, tn);
-    strlcpy(type, g_mounts[idx]->type->name, yn);
-    strlcpy(source, g_mounts[idx]->source, sn);
+    const Mount *m = g_mounts[idx], *shown = m->bound ? m->bound : m;  /* a bind mount is listed with its filesystem's type and source, as Linux lists one */
+    strlcpy(target, m->target, tn);
+    strlcpy(type, shown->type->name, yn);
+    strlcpy(source, shown->source, sn);
     return 1;
 }
 
@@ -247,12 +348,54 @@ int vfs_statfs(const char *path, VNode *cwd, const Cred *c, struct gstatfs *out)
 
 /* ------------------------------------------------------------------ path resolution */
 
+/* Lookups that fold case, for a Windows program (Process.nocase, which winrun sets with SYS_namecase; docs/UNIFIED_ROOT.md, phase 2): the exact name first, and only
+ * when it is not there the one name of the directory that equals the asked one with the ASCII letters folded. Two or more such names and no exact one are ENOTUNIQ,
+ * an error and never a guess. The scan reads the directory, so it needs read permission there as a listing would; without it the lookup stays exact. "." and ".."
+ * are never folded. A filesystem that compares without case already (FAT) answers the exact lookup itself. The kernel's own lookups (c == NULL) never fold. */
+static bool folds_case(const Cred *c) {
+    return c && current && current->proc && current->proc->nocase;
+}
+
+static int ascii_casecmp(const char *a, const char *b) {
+    for (;; a++, b++) {
+        unsigned x = (unsigned char)*a, y = (unsigned char)*b;
+        if (x >= 'A' && x <= 'Z') x += 32;
+        if (y >= 'A' && y <= 'Z') y += 32;
+        if (x != y) return (int)x - (int)y;
+        if (!x) return 0;
+    }
+}
+
+/* the one name of dir that equals name without case, into real (GNAME_MAX + 1 bytes): 0; -ENOENT for none; -ENOTUNIQ for two or more */
+static int fold_lookup(VNode *dir, const Cred *c, const char *name, char *real) {
+    if (!dir->ops->readdir || vfs_access(dir, c, R_OK)) return -ENOENT;
+    int found = 0;
+    u64 idx = 0;
+    for (u32 n = 0; n < (1u << 20); n++) {                     /* (a bound, should a filesystem's cookies ever fail to advance) */
+        DirEntry de;
+        de.next = 0;
+        if (dir->ops->readdir(dir, idx, &de) <= 0) break;
+        if (!ascii_casecmp(de.name, name)) {
+            if (found++) return -ENOTUNIQ;
+            strlcpy(real, de.name, GNAME_MAX + 1);
+        }
+        idx = de.next ? de.next : idx + 1;                      /* the cookie the filesystem gave, or the next index (as vfs_readdir) */
+    }
+    return found ? 0 : -ENOENT;
+}
+
 static int dir_lookup(VNode *dir, const Cred *c, const char *name, VNode **out) {
     if (!S_ISDIR(dir->mode)) return -ENOTDIR;
     int rc = vfs_access(dir, c, X_OK);
     if (rc) return rc;
     if (!dir->ops->lookup) return -ENOENT;
-    return dir->ops->lookup(dir, name, out);
+    rc = dir->ops->lookup(dir, name, out);
+    if (rc == -ENOENT && folds_case(c) && strcmp(name, ".") && strcmp(name, "..")) {
+        char real[GNAME_MAX + 1];
+        int f = fold_lookup(dir, c, name, real);
+        rc = f ? f : dir->ops->lookup(dir, real, out);
+    }
+    return rc;
 }
 
 /* The names that a program inside the Linux root finds in the real root instead of in its own tree: the kernel's views of the machine, which a Linux distribution
@@ -262,6 +405,14 @@ static bool is_overlay(const char *name) {
     for (unsigned i = 0; i < ARRAY_SIZE(names); i++)
         if (!strcmp(name, names[i])) return true;
     return false;
+}
+
+/* The two shared places of the one tree (docs/UNIFIED_ROOT.md, rule 2) are links at the top of the real root, /tmp -> BambooForest and /home -> HumanVillage. A Linux
+ * program sees each as the directory it leads to, never as a link, as it saw the five names of the tree on /linux below and as a real Linux has them: a program that
+ * resolves every component of a path itself (Python's os.path.realpath and tarfile's data filter, SQLite) would otherwise find /BambooForest/x where getcwd says /tmp/x.
+ * Native programs see the links. path_canonical (kernel/sys/exec.c) leaves the two names as they are, so /proc/<pid>/exe and the names in maps say /tmp too. */
+static bool is_shared_place(const char *name) {
+    return !strcmp(name, "tmp") || !strcmp(name, "home");
 }
 
 /* What "/" is for a lookup made on behalf of a process (c holds its credentials): the root of the Linux tree it runs in, or the real root. The kernel's own lookups
@@ -281,6 +432,7 @@ static int resolve(VNode *root, const char *path, VNode *cwd, const Cred *c, int
     if (strlcpy(buf, path, sizeof buf) >= sizeof buf) return -ENAMETOOLONG;
     if (!root) root = root_for(c);
     bool jailed = root != g_root;
+    bool linux_one_tree = !jailed && c && current && current->proc && current->proc->abi == ABI_LINUX;     /* see is_shared_place */
     VNode *cur = (buf[0] == '/' || !cwd) ? root : cwd;
     if (!cur) return -ENOENT;
     vnode_get(cur);
@@ -308,6 +460,17 @@ static int resolve(VNode *root, const char *path, VNode *cwd, const Cred *c, int
         if (want_parent && last) {
             if (!S_ISDIR(cur->mode)) { vnode_put(cur); return -ENOTDIR; }
             strcpy(name_out, comp);
+            if (folds_case(c) && strcmp(comp, ".") && strcmp(comp, "..") && cur->ops->lookup) {
+                /* the name a Windows program means (see dir_lookup): unlink, rmdir, rename, link and mkdir act on the existing name that differs only in case */
+                VNode *probe;
+                if (cur->ops->lookup(cur, comp, &probe) == 0) vnode_put(probe);
+                else {
+                    char real[GNAME_MAX + 1];
+                    int f = fold_lookup(cur, c, comp, real);
+                    if (f == 0) strcpy(name_out, real);
+                    else if (f == -ENOTUNIQ) { vnode_put(cur); return f; }
+                }
+            }
             *parent_out = cur;
             return 0;
         }
@@ -322,8 +485,10 @@ static int resolve(VNode *root, const char *path, VNode *cwd, const Cred *c, int
                 child = cur;
                 rc = 0;
             } else {
-                while (cur->mount && cur == cur->mount->root && cur->mount->covered) {
-                    VNode *cv = cur->mount->covered;
+                for (;;) {                                      /* out of every mount whose root this is, a bind mount's too (/usr/.. is /) */
+                    Mount *up = cur->mount && cur == cur->mount->root && cur->mount->covered ? cur->mount : bind_at(cur);
+                    if (!up) break;
+                    VNode *cv = up->covered;
                     vnode_get(cv);
                     vnode_put(cur);
                     cur = cv;
@@ -345,6 +510,8 @@ static int resolve(VNode *root, const char *path, VNode *cwd, const Cred *c, int
                     cur = g_root;
                     overlay_hop = true;
                 }
+            } else if (linux_one_tree && cur == g_root && is_shared_place(comp)) {
+                overlay_hop = true;                             /* the link is followed even where a link itself is asked for (lstat, readlink): the directory is the name */
             }
             rc = dir_lookup(cur, c, comp, &child);
         }
@@ -472,6 +639,7 @@ void file_put(File *f) {
     int r = --f->refs;
     irq_restore(fl);
     if (r > 0) return;
+    filelock_released(f);                                            /* its open-file locks (flock, F_OFD_SETLK) go with it (kernel/fs/filelock.c) */
     if (f->poll_watch) pollq_file_released(f);                       /* an epoll set watching this file lets go of it before it goes */
     if (f->fops && f->fops->close) f->fops->close(f);
     else if (f->vn && f->vn->ops && f->vn->ops->closed) f->vn->ops->closed(f->vn, f);
@@ -533,16 +701,21 @@ static int dangling_target(VNode *root, const char *path, VNode *cwd, const Cred
     return strcmp(cur, path) == 0 ? -ENOENT : 0;
 }
 
+/* A final symbolic link is not followed with O_NOFOLLOW (ELOOP below), nor with O_CREAT|O_EXCL: POSIX makes a name that is a symbolic link EEXIST "regardless of
+ * the contents of the symbolic link", so a dangling link's target is not created, and a link that could not be followed (a loop, a name longer than GNAME_MAX, a
+ * path through a file) is EEXIST too, not the error of following it. Linux answers the same (tests/linux/src/vfs_edges.c); the ext4 agent found the old
+ * difference on 2026-11-30. */
 int vfs_open_root(VNode *root, const char *path, int flags, u32 mode, const Cred *c, VNode *cwd, File **out) {
     VNode *v = NULL;
-    int rc = vfs_lookup_root(root, path, cwd, c, (flags & O_NOFOLLOW) ? LOOKUP_NOFOLLOW : 0, &v);
+    bool exclusive = (flags & O_CREAT) && (flags & O_EXCL);
+    int rc = vfs_lookup_root(root, path, cwd, c, ((flags & O_NOFOLLOW) || exclusive) ? LOOKUP_NOFOLLOW : 0, &v);
 
     if (rc == -ENOENT && (flags & O_CREAT)) {
         VNode *dir;
         char name[GNAME_MAX + 1];
         char made[PATH_MAX];
         const char *where = path;
-        if (!(flags & (O_EXCL | O_NOFOLLOW))) {                       /* a dangling symbolic link: create the file it names (O_EXCL keeps EEXIST, O_NOFOLLOW ELOOP) */
+        if (!(flags & (O_EXCL | O_NOFOLLOW))) {                       /* a dangling symbolic link: create the file it names (with either flag the lookup found the link itself) */
             int d = dangling_target(root, path, cwd, c, made, sizeof made);
             if (d == 0) where = made;
             else if (d != -ENOENT) return d;
@@ -558,7 +731,7 @@ int vfs_open_root(VNode *root, const char *path, int flags, u32 mode, const Cred
         }
         if (rc == 0 && c && !fs_owns_ids(v)) { v->uid = c->uid; v->gid = c->gid; }
         vnode_put(dir);
-    } else if (rc == 0 && (flags & O_CREAT) && (flags & O_EXCL)) {
+    } else if (rc == 0 && exclusive) {
         vnode_put(v);
         return -EEXIST;
     }
@@ -572,7 +745,11 @@ int vfs_open_root(VNode *root, const char *path, int flags, u32 mode, const Cred
     if (S_ISLNK(v->mode)) { vnode_put(v); return -ELOOP; }
     bool writer = S_ISREG(v->mode) && (flags & O_ACCMODE) != O_RDONLY;   /* write access is held for the file's life; for O_TRUNC alone only during the truncation */
     if ((writer || ((flags & O_TRUNC) && S_ISREG(v->mode))) && vfs_get_write_access(v)) { vnode_put(v); return -ETXTBSY; }     /* a running program's file */
-    if ((flags & O_TRUNC) && S_ISREG(v->mode) && v->ops->truncate && !v->ops->truncate(v, 0)) pagecache_truncated(v, 0);
+    if ((flags & O_TRUNC) && S_ISREG(v->mode) && v->ops->truncate) {
+        mutex_lock(&v->wlock);                                          /* not in the middle of another opener's write (write_at) */
+        if (!v->ops->truncate(v, 0)) pagecache_truncated(v, 0);
+        mutex_unlock(&v->wlock);
+    }
     if (!writer && (flags & O_TRUNC) && S_ISREG(v->mode)) vfs_put_write_access(v);
 
     if (S_ISFIFO(v->mode)) return fifo_open(v, flags, out);           /* a named pipe: its opens meet in one pipe (kernel/fs/pipe.c) */
@@ -595,18 +772,46 @@ ssize_t vfs_read(File *f, void *buf, size_t n) {
     return r;
 }
 
-ssize_t vfs_write(File *f, const void *buf, size_t n) {
-    if ((f->flags & O_ACCMODE) == O_RDONLY) return -EBADF;
-    if (f->fops && f->fops->write) return f->fops->write(f, buf, n);
+/* pread(2): the file system's read at off; f->off is not looked at. */
+ssize_t vfs_pread(File *f, void *buf, size_t n, u64 off) {
+    if ((f->flags & O_ACCMODE) == O_WRONLY) return -EBADF;
+    VNode *v = f->vn;
+    if (f->fops || !v || !S_ISREG(v->mode)) return -ESPIPE;
+    if (!v->ops->read) return -EINVAL;
+    return v->ops->read(v, f, buf, n, off);
+}
+
+/* A write at *at, which moves past what was written; with O_APPEND at the end of the file instead. For a regular file the vnode's write lock covers taking the
+ * offset, the file system's write and the page cache's copy of it: two appenders (two shells' `>>`, two threads' logs) each get an end of the file of their own
+ * instead of both writing at the old one, two threads that write through one descriptor get one position each, and the cached pages end with the bytes the
+ * file system has. Until 2026-12-01 the offset of an append was taken outside every lock and the page cache was told after the file system's lock was released
+ * (the ext4 review, F7 and F14: in QEMU a second appender overwrote one 1.5 KB line of 800). */
+static ssize_t write_at(File *f, const void *buf, size_t n, u64 *at) {
     VNode *v = f->vn;
     if (S_ISDIR(v->mode)) return -EISDIR;
     if (!v->ops->write) return -EINVAL;
-    if ((f->flags & O_APPEND) && S_ISREG(v->mode)) f->off = v->size;
-    u64 at = f->off;
-    ssize_t r = v->ops->write(v, f, buf, n, at);
-    if (r > 0 && v->pcache) pagecache_wrote(v, at, buf, (size_t)r);    /* mapped pages of the file show the new bytes (kernel/mm/pagecache.c) */
-    if (r > 0 && (S_ISREG(v->mode) || S_ISBLK(v->mode))) f->off += (u64)r;
+    bool reg = S_ISREG(v->mode);
+    if (reg) mutex_lock(&v->wlock);
+    if ((f->flags & O_APPEND) && reg) *at = v->size;
+    u64 pos = *at;
+    ssize_t r = v->ops->write(v, f, buf, n, pos);
+    if (r > 0 && v->pcache) pagecache_wrote(v, pos, buf, (size_t)r);   /* mapped pages of the file show the new bytes (kernel/mm/pagecache.c) */
+    if (r > 0 && (reg || S_ISBLK(v->mode))) *at = pos + (u64)r;
+    if (reg) mutex_unlock(&v->wlock);
     return r;
+}
+
+ssize_t vfs_write(File *f, const void *buf, size_t n) {
+    if ((f->flags & O_ACCMODE) == O_RDONLY) return -EBADF;
+    if (f->fops && f->fops->write) return f->fops->write(f, buf, n);
+    return write_at(f, buf, n, &f->off);
+}
+
+/* pwrite(2): at off, f->off untouched. */
+ssize_t vfs_pwrite(File *f, const void *buf, size_t n, u64 off) {
+    if ((f->flags & O_ACCMODE) == O_RDONLY) return -EBADF;
+    if (f->fops || !f->vn || !S_ISREG(f->vn->mode)) return -ESPIPE;
+    return write_at(f, buf, n, &off);
 }
 
 s64 vfs_lseek(File *f, s64 off, int whence) {
@@ -646,8 +851,10 @@ WaitQueue *vfs_pollwq(File *f) {
 int vfs_ftruncate(File *f, u64 size) {
     if ((f->flags & O_ACCMODE) == O_RDONLY) return -EBADF;
     if (!S_ISREG(f->vn->mode) || !f->vn->ops->truncate) return -EINVAL;
+    mutex_lock(&f->vn->wlock);                                      /* not in the middle of a write (write_at) */
     int rc = f->vn->ops->truncate(f->vn, size);
     if (!rc) pagecache_truncated(f->vn, size);
+    mutex_unlock(&f->vn->wlock);
     return rc;
 }
 
@@ -678,6 +885,12 @@ int vfs_readdir(File *f, struct gdirent *out) {
     out->d_type = de.type;
     out->d_namlen = (u32)strlen(de.name);
     strlcpy(out->d_name, de.name, sizeof out->d_name);
+    /* The listing agrees with lstat: a Linux process in the real root sees the shared places (/tmp, /home) as the directories they lead to (is_shared_place,
+     * the rule resolve() follows), so getdents says DT_DIR for them as well; native processes keep seeing the links. (The review of 2026-12-01, F14.) */
+    Task *t = current;
+    if (out->d_type == DT_LNK && v == g_root && t && t->proc && t->proc->abi == ABI_LINUX && (!t->proc->root || t->proc->root == g_root) &&
+        is_shared_place(out->d_name))
+        out->d_type = DT_DIR;
     f->off = idx + 1;
     return 1;
 }
@@ -803,24 +1016,27 @@ int vfs_symlink(const char *target, const char *path, const Cred *c, VNode *cwd)
     return rc;
 }
 
-/* link(2): a second name for an existing file. The link is to the file itself, never to what a final symlink points at. */
+/* link(2): a second name for an existing file. The link is to the file itself, never to what a final symlink points at. The checks come in Linux's order
+ * (tests/linux/src/vfs_edges.c): the old name; the new name's directory (ENOENT, ENOTDIR) and the new name itself (EEXIST); the mount (EXDEV); the owner rule
+ * below (EPERM); write access to the new name's directory (EACCES); and only then a directory as the old name (EPERM), so `link dir existing` is EEXIST and
+ * `link dir missing/x` ENOENT. (Until 2026-12-01 the directory came first; the ext4 agent found the difference.) */
 int vfs_link(const char *from, const char *to, const Cred *c, VNode *cwd) {
     VNode *v, *dir;
     char name[GNAME_MAX + 1];
     int rc = vfs_lookup(from, cwd, c, LOOKUP_NOFOLLOW, &v);
     if (rc) return rc;
-    if (S_ISDIR(v->mode)) { vnode_put(v); return -EPERM; }
+    if ((rc = exists_check(to, cwd, c)) || (rc = vfs_lookup_parent(to, cwd, c, &dir, name))) { vnode_put(v); return rc; }
+    if (!strcmp(name, ".") || !strcmp(name, ".."))
+        rc = -EEXIST;                                                   /* (they always exist: exists_check has normally said so) */
+    else if (dir->mount != v->mount)
+        rc = -EXDEV;
     /* Like Linux's protected_hardlinks: nobody collects links to files they could not already read and write themselves, or to
      * set-user-id programs (a link would keep an old vulnerable copy alive after the owner replaced it). */
-    if (c && c->uid != 0 && c->uid != v->uid && ((v->mode & (S_ISUID | S_ISGID)) || vfs_access(v, c, R_OK | W_OK))) {
-        vnode_put(v);
-        return -EPERM;
-    }
-    if ((rc = exists_check(to, cwd, c))) { vnode_put(v); return rc; }
-    if ((rc = parent_for_modify(to, cwd, c, &dir, name))) { vnode_put(v); return rc; }
-    if (dir->mount != v->mount) {
-        rc = -EXDEV;
-    } else {
+    else if (c && c->uid != 0 && c->uid != v->uid && ((v->mode & (S_ISUID | S_ISGID)) || vfs_access(v, c, R_OK | W_OK)))
+        rc = -EPERM;
+    else if ((rc = vfs_access(dir, c, W_OK | X_OK)) == 0 && S_ISDIR(v->mode))
+        rc = -EPERM;
+    if (rc == 0) {
         mutex_lock(&g_ns);
         rc = dir->ops->link ? dir->ops->link(dir, name, v) : -EPERM;
         mutex_unlock(&g_ns);
@@ -848,10 +1064,13 @@ int vfs_truncate(const char *path, u64 size, const Cred *c, VNode *cwd) {
     else if (vfs_access(v, c, W_OK)) rc = -EACCES;
     else if (vfs_get_write_access(v)) rc = -ETXTBSY;                  /* truncate(2): a running program's file */
     else {
+        bool reg = S_ISREG(v->mode);
+        if (reg) mutex_lock(&v->wlock);                                 /* not in the middle of a write (write_at) */
         rc = v->ops->truncate ? v->ops->truncate(v, size) : -EINVAL;
+        if (!rc) pagecache_truncated(v, size);
+        if (reg) mutex_unlock(&v->wlock);
         vfs_put_write_access(v);
     }
-    if (!rc) pagecache_truncated(v, size);
     vnode_put(v);
     return rc;
 }

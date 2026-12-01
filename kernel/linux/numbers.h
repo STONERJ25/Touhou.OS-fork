@@ -232,6 +232,9 @@
 #define LNX_memfd_create        319
 #define LNX_preadv2             327
 #define LNX_pwritev2            328
+
+/* phase 4 of docs/UNIFIED_ROOT.md: what dpkg and apt ask for (kernel/linux/fsops.c) */
+#define LNX_sync_file_range     277
 #define LNX_close_range         436
 #define LNX_fchmodat2           452
 

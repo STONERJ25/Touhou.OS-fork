@@ -1,4 +1,5 @@
-/* /proc: synthetic files generated on every read, plus one directory per process (stat, status, cmdline). */
+/* /proc: synthetic files, plus one directory per process (stat, status, cmdline). A file's text is made by the first read of each open file (and again by a read
+ * at offset 0) and served to the reads after it from that copy (text_read below). */
 #include "vfs.h"
 #include "kernel.h"
 #include "mm.h"
@@ -232,25 +233,52 @@ static size_t gen_pidfile(const PidFile *pf, char *b, size_t cap) {
 
 static const VNodeOps proc_root_ops, proc_file_ops, pid_dir_ops, pid_file_ops, proc_sub_ops;
 
-static ssize_t slice_read(char *tmp, size_t len, void *buf, size_t n, u64 off) {
-    if (len > 16384) len = 16384;
-    ssize_t r = 0;
-    if (off < len) {
-        r = (ssize_t)MIN(n, len - off);
-        memcpy(buf, tmp + off, (size_t)r);
+/* One text per open file (File.priv), as Linux's seq files give it to a reader that reads in parts: the first read of an open file makes the text, and so does a
+ * read at offset 0 (a reader that starts over: lseek, pread); every other read is served from that copy, which goes when the file is closed. Made anew at every
+ * read, a text could change between two reads of one reader: cat read /proc/self/stat in two reads, and when its own tick count reached 10 in between (the write
+ * to the screen), the second read gave the last byte of the longer line, an extra newline (linux_proc_native_view_is_untouched). */
+#define PROC_TEXT_MAX 16384
+typedef struct { size_t len; char text[]; } ProcText;
+
+typedef ssize_t (*MakeFn)(VNode *v, char *b, size_t cap);           /* the text into b (cap bytes): its length, or < 0 */
+
+static ssize_t text_read(VNode *v, File *f, MakeFn make, void *buf, size_t n, u64 off) {
+    ProcText *made = NULL;
+    if (!f || !f->priv || off == 0) {
+        char *tmp = kmalloc(PROC_TEXT_MAX);
+        if (!tmp) return -ENOMEM;
+        ssize_t len = make(v, tmp, PROC_TEXT_MAX);
+        if (len < 0) { kfree(tmp); return len; }
+        if (len > PROC_TEXT_MAX) len = PROC_TEXT_MAX;                     /* (snprintf says what it wanted, not what it wrote) */
+        made = kmalloc(sizeof *made + (size_t)len);
+        if (made) { made->len = (size_t)len; memcpy(made->text, tmp, (size_t)len); }
+        kfree(tmp);
+        if (!made) return -ENOMEM;
     }
+    ProcText *old = NULL;
+    u64 fl = irq_save();                                                /* two threads that share the file: the copy is swapped and read whole */
+    if (made && f) { old = f->priv; f->priv = made; }
+    const ProcText *t = f ? f->priv : made;
+    ssize_t r = 0;
+    if (off < t->len) {
+        r = (ssize_t)MIN(n, t->len - off);
+        memcpy(buf, t->text + off, (size_t)r);
+    }
+    irq_restore(fl);
+    kfree(old);
+    if (!f) kfree(made);
     return r;
 }
 
-static ssize_t proc_read(VNode *v, File *f, void *buf, size_t n, u64 off) {
-    (void)f;
-    const ProcEntry *e = v->priv;
-    char *tmp = kmalloc(16384);
-    if (!tmp) return -ENOMEM;
-    ssize_t r = slice_read(tmp, e->gen(tmp, 16384), buf, n, off);
-    kfree(tmp);
-    return r;
+static void text_closed(VNode *v, File *f) {
+    (void)v;
+    kfree(f->priv);
+    f->priv = NULL;
 }
+
+static ssize_t make_entry(VNode *v, char *b, size_t cap) { return (ssize_t)((const ProcEntry *)v->priv)->gen(b, cap); }
+
+static ssize_t proc_read(VNode *v, File *f, void *buf, size_t n, u64 off) { return text_read(v, f, make_entry, buf, n, off); }
 
 static ssize_t proc_write(VNode *v, File *f, const void *buf, size_t n, u64 off) {
     (void)f; (void)off;
@@ -258,15 +286,12 @@ static ssize_t proc_write(VNode *v, File *f, const void *buf, size_t n, u64 off)
     return e->wr ? e->wr(buf, n) : -EACCES;
 }
 
-static ssize_t pidfile_read(VNode *v, File *f, void *buf, size_t n, u64 off) {
-    (void)f;
-    char *tmp = kmalloc(16384);
-    if (!tmp) return -ENOMEM;
-    size_t len = gen_pidfile(v->priv, tmp, 16384);
-    ssize_t r = len ? slice_read(tmp, len, buf, n, off) : -ESRCH;
-    kfree(tmp);
-    return r;
+static ssize_t make_pidfile(VNode *v, char *b, size_t cap) {
+    size_t len = gen_pidfile(v->priv, b, cap);
+    return len ? (ssize_t)len : -ESRCH;                                 /* the process is gone */
 }
+
+static ssize_t pidfile_read(VNode *v, File *f, void *buf, size_t n, u64 off) { return text_read(v, f, make_pidfile, buf, n, off); }
 
 static void pidfile_release(VNode *v) { kfree(v->priv); }
 
@@ -541,9 +566,9 @@ static int proc_sub_readdir(VNode *dir, u64 cookie, DirEntry *out) {
 
 static const VNodeOps proc_root_ops = { .lookup = proc_root_lookup, .readdir = proc_root_readdir };
 static const VNodeOps proc_sub_ops = { .lookup = proc_sub_lookup, .readdir = proc_sub_readdir };
-static const VNodeOps proc_file_ops = { .read = proc_read, .write = proc_write };
+static const VNodeOps proc_file_ops = { .read = proc_read, .write = proc_write, .closed = text_closed };
 static const VNodeOps pid_dir_ops = { .lookup = pid_dir_lookup, .readdir = pid_dir_readdir };
-static const VNodeOps pid_file_ops = { .read = pidfile_read, .release = pidfile_release };
+static const VNodeOps pid_file_ops = { .read = pidfile_read, .closed = text_closed, .release = pidfile_release };
 static const VNodeOps proclink_ops = { .readlink = proclink_readlink, .release = proclink_release };
 static const VNodeOps pid_fd_ops = { .lookup = fd_dir_lookup, .readdir = fd_dir_readdir };
 

@@ -18,7 +18,7 @@
 
 # EXAMPLES
     echo -n abc | md5sum
-    md5sum /bin/gapsh > /tmp/sums
+    md5sum /ScarletDevilMansion/bin/gapsh > /tmp/sums
     md5sum -c /tmp/sums
 
 # SEE ALSO

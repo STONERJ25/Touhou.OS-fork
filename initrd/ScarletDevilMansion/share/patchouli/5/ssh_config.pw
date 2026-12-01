@@ -1,7 +1,7 @@
 .page ssh_config 5 the configuration of the ssh client
 
 # DESCRIPTION
-ssh(1), scp(1) and sftp(1) take their settings from, in this order: the command line (`-o`, `-p`, `-i`, ...), the user's file `~/.ssh/config` (or the file named by `-F`), and the system file `/etc/ssh/ssh_config`. For each keyword the FIRST value found is the one used; only `IdentityFile`, `LocalForward`, `RemoteForward`, `DynamicForward` and `SendEnv` collect every value.
+ssh(1), scp(1) and sftp(1) take their settings from, in this order: the command line (`-o`, `-p`, `-i`, ...), the user's file `~/.ssh/config` (or the file named by `-F`), and the system file `/Hakurei/etc/ssh/ssh_config`. For each keyword the FIRST value found is the one used; only `IdentityFile`, `LocalForward`, `RemoteForward`, `DynamicForward` and `SendEnv` collect every value.
 
 A line is `Keyword value` or `Keyword=value`. Keywords are not case-sensitive, blank lines and lines starting with `#` are ignored, and a value with blanks in it is put in double quotes. `~` stands for the home directory, and in file names `%d` for the home directory, `%u` for your user name here, `%h` for the host, `%r` for the user there, `%p` for the port, `%%` for a percent sign. The file may be written by you only; nothing in it is run.
 
@@ -23,7 +23,7 @@ A `Host` line starts a section: the lines after it count only for a host name (a
 @ StrictHostKeyChecking
     `ask` (the default), `accept-new`, `yes`, `no`; see ssh(1). A host key that has CHANGED is refused with every value.
 @ UserKnownHostsFile, GlobalKnownHostsFile, HashKnownHosts, HostKeyAlias
-    Where host keys are kept (`~/.ssh/known_hosts` and `/etc/ssh/ssh_known_hosts`; the first of several names is where new keys are written), whether the names written are hashed (default no), and the name to record and look up instead of the host name.
+    Where host keys are kept (`~/.ssh/known_hosts` and `/Hakurei/etc/ssh/ssh_known_hosts`; the first of several names is where new keys are written), whether the names written are hashed (default no), and the name to record and look up instead of the host name.
 @ ConnectTimeout
     Seconds to wait for the connection and the key exchange (`30`, `1m`).
 @ ServerAliveInterval, ServerAliveCountMax
@@ -44,7 +44,7 @@ Many keywords of OpenSSH are accepted and ignored because they make no differenc
 # FILES
 @ ~/.ssh/config
     The user's file.
-@ /etc/ssh/ssh_config
+@ /Hakurei/etc/ssh/ssh_config
     The system's file.
 
 # SEE ALSO

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """fatck_host -- the kernel's FAT checker (shared/fatck.c) and the fsck repair engine (shared/fatfix.c) on the host.
 
-The same C source that the kernel and /bin/fsck use is built into a freestanding Windows DLL with the clang/lld that tools/build.py
+The same C source that the kernel and /ScarletDevilMansion/bin/fsck use is built into a freestanding Windows DLL with the clang/lld that tools/build.py
 already needs, and driven through ctypes. That makes it cheap to hold the C checker against tools/mkdisk.py's independent Python
 checker over hundreds of damaged images (tests/case_fsck.py does so), without booting a VM for each.
 

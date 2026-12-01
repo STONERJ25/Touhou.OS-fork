@@ -1,0 +1,7 @@
+pwrite and pwritev, 4 threads x 48 rounds of 256 KiB at offsets of their own: 0 short calls, 0 read-backs with someone else's bytes
+plain write() beside them: 0 short; the shared offset moved from 1048576 by 819200 (200 records of 4096 bytes)
+the file: 1867776 bytes; regions not holding their thread's last round: 0; records not in their place: 0
+the offset after a pread of the whole file: 1867776
+O_APPEND through 2 descriptors at once, 300 records of 1500 bytes each: 900000 bytes, 600 whole records, 0 broken, 0 out of order
+cleaned: 1
+exit status: 0

@@ -7,8 +7,8 @@
  *   - the system UI font (kt_ui_*, at the end): what makes kc_text, kc_text_in, kc_text_width and every widget use Gensokyo Sans. docs/TTF.md has the rules.
  *
  *      KTtf *t = kt_new();
- *      kt_add_file(t, "/usr/share/fonts/body.ttf", 0);          // the first font wins; later ones fill in the characters it lacks
- *      kt_add_file(t, "/usr/share/fonts/cjk.ttc", 0);
+ *      kt_add_file(t, "/ScarletDevilMansion/share/fonts/body.ttf", 0);         // the first font wins; later ones fill in the characters it lacks
+ *      kt_add_file(t, "/ScarletDevilMansion/share/fonts/cjk.ttc", 0);
  *      ...
  *      int adv = kt_text(canvas, t, 14.0f, x, y, "Hello, \xE4\xB8\x96\xE7\x95\x8C", KC_INK);      // y is the top of the line box
  *

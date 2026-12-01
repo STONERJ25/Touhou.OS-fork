@@ -1,12 +1,12 @@
 """Kernel hardening, third round (docs/HARDENING.md): descriptor references, allocation failures on purpose, per-user limits on threads and on the memory of pipes and sockets.
-The guest programs live in user/test/ and are installed in /usr/lib/kernel-tests. Run with `python tools/qemu-slot.py --slots 3 -- python tests/run_all.py hardening3_`."""
+The guest programs live in user/test/ and are installed in /ScarletDevilMansion/lib/kernel-tests. Run with `python tools/qemu-slot.py --slots 3 -- python tests/run_all.py hardening3_`."""
 import re
 
 import test_shell
 from harness import test, Qemu
 
 PROMPT = test_shell.PROMPT
-TESTS_DIR = "/usr/lib/kernel-tests"
+TESTS_DIR = "/ScarletDevilMansion/lib/kernel-tests"
 
 
 def kerneltest(name, program, extra, ktargs="", mem="512M", timeout=240, done=None):

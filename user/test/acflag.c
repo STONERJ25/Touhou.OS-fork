@@ -4,7 +4,7 @@
  * every entry: SFMASK does it for SYSCALL, and the CLAC at the top of isr_common does it for interrupts and exceptions, which the CPU enters with the program's AC as it
  * was. If the interrupt path forgot, every timer tick that hits this loop would run its handler with SMAP effectively off, and trap_handler logs a warning.
  *
- * Run by tests/case_hardening2.py as /usr/lib/kernel-tests/acflag: it makes system calls with AC set (including ones that fail on a bad user pointer, which go through
+ * Run by tests/case_hardening2.py as /ScarletDevilMansion/lib/kernel-tests/acflag: it makes system calls with AC set (including ones that fail on a bad user pointer, which go through
  * the copy routines' fault path) while the timer ticks, then clears AC and prints ACFLAG PASS. The loop uses aligned accesses only, so it also survives a CPU whose CR0.AM
  * turns AC into an alignment check in user mode. The kernel's own side (a warning in the log) is what the test looks at. */
 #include <stdio.h>

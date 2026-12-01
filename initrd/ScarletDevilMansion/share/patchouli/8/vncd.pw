@@ -49,7 +49,7 @@ Updates only cost something while a viewer asks for them: when nobody watches, t
 @ /Hakurei/etc/vnc.passwd
     The password, root's, 0600.
 @ /HumanVillage/.system/etc/vnc.passwd
-    The copy kept on the volume; vncd puts it back into /etc when it starts.
+    The copy kept on the volume; vncd puts it back into /Hakurei/etc when it starts.
 
 Everything is logged under the name `vncd` (dmesg(1), and `TOUHOU.LOG` on the volume): who connected, who got in, wrong passwords, viewers that went away and why. No password is ever logged.
 

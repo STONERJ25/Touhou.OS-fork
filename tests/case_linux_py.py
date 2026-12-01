@@ -1,5 +1,5 @@
-"""L3 of docs/COMPAT.md: Python from the Linux root. The real python3 of the Ubuntu in WSL (3.12.3) and its standard library are unpacked into the guest by `linuxroot`
-(tools/make-linux-root.py --python), and a corpus of scripts (tests/linux/py, one per area of what a real program uses: arithmetic, text, hashing, compression, ctypes, sqlite3,
+"""L3 of docs/COMPAT.md: Python from the Linux distribution. The real python3 of the Ubuntu in WSL (3.12.3) and its standard library are unpacked into the guest's own root by
+`linuxroot` (tools/make-linux-root.py --python; docs/UNIFIED_ROOT.md, phase 1B), and a corpus of scripts (tests/linux/py, one per area of what a real program uses: arithmetic, text, hashing, compression, ctypes, sqlite3,
 the os module, subprocess, threads, signals, sockets, select and epoll, asyncio, mmap, multiprocessing) runs in it. What the same scripts print on a real Linux, run by
 tools/linux-oracle.py in WSL with a fixed environment, is stored in tests/linux/golden/py_NAME.txt and compared line by line.
 
@@ -96,7 +96,7 @@ def build_root(kind):
 
 
 class PyWorld:
-    """A guest booted as root with a network card, the Linux root with Python unpacked into /linux, and the scripts downloaded into /tmp/py.
+    """A guest booted as root with a network card, the distribution with Python unpacked into / by `linuxroot`, and the scripts downloaded into /tmp/py.
 
         with PyWorld("t-linux-py-x", ["arith"]) as w:
             out, rc = w.run("linux /usr/bin/python3 -c 'print(1 + 1)'")
@@ -119,7 +119,7 @@ class PyWorld:
             t0 = time.time()
             out, rc = root_run(self.vm, f"linuxroot /tmp/{archive}", timeout=600)
             assert rc == 0, f"linuxroot failed ({rc}): {out}"
-            self.unpack_seconds = time.time() - t0
+            self.unpack_seconds, self.unpack_output = time.time() - t0, out
             root_run(self.vm, f"rm /tmp/{archive}")                             # the archive in RAM is not needed any more
             root_run(self.vm, "mkdir /tmp/py /tmp/cc")
             for n in self.scripts:
@@ -192,6 +192,7 @@ def linux_py_first_program():
         out, rc = w.run("linux /usr/bin/python3 -c 'print(1+1)'", timeout=180)
         assert rc == 0 and out.strip().splitlines()[-1] == "2", f"print(1+1): {rc} {out!r}"
         print(f"     (the root unpacked in {w.unpack_seconds:.1f} s; python3 -c 'print(1+1)' first run: see the corpus for timings)")
+        print("     " + "\n     ".join(l for l in w.unpack_output.splitlines() if l.startswith("linuxroot: ")))
         out, rc = w.run("linux /usr/bin/python3 -c 'import sys; sys.exit(7)'", timeout=120)
         assert rc == 7, f"sys.exit(7): {rc} {out!r}"
         out, rc = w.run("linux /usr/bin/python3 -c '1/0' 2>&1", timeout=120)
@@ -202,13 +203,20 @@ def linux_py_first_program():
         assert rc == 0 and out.strip().splitlines()[-1] == "5050", f"a script file: {rc} {out!r}"
         out, rc = w.run("linux /bin/sh -c 'echo import_this_is_a_test | /usr/bin/python3 -c \"import sys; print(sys.stdin.read().upper(), end=chr(33))\"'", timeout=120)
         assert rc == 0 and "IMPORT_THIS_IS_A_TEST" in out and out.strip().endswith("!"), f"standard input from a pipe: {rc} {out!r}"
-        # a user without privileges: the files of the root are readable, the library cannot be compiled into the tree (every import is compiled again), the names come from the root's /etc
+        # a user without privileges: the distribution's files are readable, the library cannot be compiled into the tree (every import is compiled again), the names come from the
+        # one /etc of the system (TouhouOS's people, the distribution's system accounts merged in)
         out, rc = w.run("su reimu -c 'linux /usr/bin/python3 -c \"import os, pwd, json; print(os.getuid(), pwd.getpwuid(os.getuid()).pw_name, json.dumps([1, 2]))\"' 2>&1", timeout=300)
         assert rc == 0 and "1000 reimu [1, 2]" in out, f"python3 as an unprivileged user: {rc} {out!r}"
-        # since 2026-11-17 execve takes the personality from the file (docs/COMPAT.md, "The personality is chosen by the file"): the interpreter, a position-independent executable with a
-        # PT_INTERP, started by its path from the native shell with no `linux` in front, is a Linux program (the root is /linux in the real tree)
-        out, rc = w.run("/linux/usr/bin/python3 -c 'import sys; print(6 * 7, sys.version_info[:2])' 2>&1", timeout=180)
-        assert rc == 0 and out.strip().splitlines()[-1] == "42 (3, 12)", f"python3 started by its path from the native shell: {rc} {out!r}"
+        out, rc = w.run("linux /usr/bin/python3 -c 'import pwd, grp; print(pwd.getpwnam(\"daemon\").pw_uid, grp.getgrnam(\"shrine\").gr_gid, pwd.getpwuid(0).pw_gecos)' 2>&1", timeout=180)
+        assert rc == 0 and out.strip().splitlines()[-1] == "1 100 Yukari Yakumo", f"the accounts as glibc reads them: {rc} {out!r}"
+        # python3 typed in the native shell (docs/UNIFIED_ROOT.md, phase 1B): the path finds the distribution's /usr/bin/python3 after TouhouOS's own directories, and execve takes
+        # the personality from the file (docs/COMPAT.md, "The personality is chosen by the file"): a position-independent executable with a PT_INTERP is a Linux program
+        out, rc = w.run("which python3; python3 -c 'import sys; print(6 * 7, sys.version_info[:2], sys.executable)' 2>&1", timeout=180)
+        assert rc == 0 and out.strip().splitlines() == ["/usr/bin/python3", "42 (3, 12) /usr/bin/python3"], f"python3 typed in the native shell: {rc} {out!r}"
+        # a file Python writes in ~ is the native cat's
+        w.run("echo 'import pathlib; pathlib.Path.home().joinpath(\"py.txt\").write_text(\"from python\" + chr(10))' > /tmp/home.py")
+        out, rc = w.run("su reimu -c 'python3 /tmp/home.py'; cat /HumanVillage/reimu/py.txt", timeout=180)
+        assert out == "from python\n", f"a file python3 wrote in ~, read by the native cat: {rc} {out!r}"
 
 
 @test

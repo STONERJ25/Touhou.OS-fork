@@ -1,5 +1,7 @@
-# The environment and the files a Linux program expects the system to have: env, printenv, uname, /etc/os-release, /etc/passwd, the descriptors of /proc/self/fd (the shape
-# of the answer, not the numbers), /dev/null, /dev/zero, /dev/urandom, /dev/stdout. Run by a POSIX shell with an empty environment but PATH; compared with a real Linux.
+# The environment and the files a Linux program expects the system to have: env, printenv, uname, the distribution's os-release, /etc/passwd, the descriptors of
+# /proc/self/fd (the shape of the answer, not the numbers), /dev/null, /dev/zero, /dev/urandom, /dev/stdout. Run by a POSIX shell with an empty environment but PATH;
+# compared with a real Linux. The identity is read from /usr/lib/os-release, the distribution's own copy (Ubuntu's /etc/os-release is a link to it): on TouhouOS
+# /etc/os-release is the system's and says touhouos (rule 4 of docs/UNIFIED_ROOT.md), so it is the one file of /etc this script must not ask.
 echo "--- environment"
 env -i A=1 B=two /usr/bin/env | sort
 printenv PATH
@@ -8,7 +10,7 @@ unset FOO; sh -c 'echo "FOO is ${FOO:-unset} in a child"'
 echo "--- identity of the system"
 uname -s
 uname -m
-cat /etc/os-release | head -4
+cat /usr/lib/os-release | head -4
 grep -c '^root:' /etc/passwd
 head -1 /etc/passwd | cut -d: -f1,3,4
 echo "--- /proc/self/fd (a program's own descriptors)"

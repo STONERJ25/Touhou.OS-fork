@@ -26,8 +26,15 @@ INPUTS = BUILD / "linux-inputs"                       # statically linked test p
 TRACE = " linux.trace" if os.environ.get("LINUX_TRACE") else ""        # LINUX_TRACE=1 python tests/run_all.py linux_static logs every call to the serial console
 
 
+_inputs_built = False
+
+
 def build_inputs():
-    """Builds the statically linked programs (tests/linux/src) with gcc on a Linux: inside WSL on Windows, directly elsewhere (tools/linux-oracle.py --inputs)."""
+    """Builds the statically linked programs (tests/linux/src) with gcc on a Linux: inside WSL on Windows, directly elsewhere (tools/linux-oracle.py --inputs). Once per run of
+    the tests, not once per guest: every build takes WSL's lock for heavy jobs (tools/wslcap.py), which other worktrees share."""
+    global _inputs_built
+    if _inputs_built:
+        return
     if sys.platform == "win32":
         p = ORACLE.resolve()
         path = "/mnt/" + p.drive[0].lower() + "/" + "/".join(p.parts[1:])         # C:\Users\x\y -> /mnt/c/Users/x/y (WSL's default mount point)
@@ -36,6 +43,7 @@ def build_inputs():
     else:
         r = subprocess.run([sys.executable, str(ORACLE), "--inputs"], capture_output=True, text=True)
     assert r.returncode == 0, f"building the test programs failed:\n{r.stdout}\n{r.stderr}"
+    _inputs_built = True
 
 
 class _Quiet(http.server.SimpleHTTPRequestHandler):

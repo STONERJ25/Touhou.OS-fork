@@ -26,8 +26,8 @@ after.
 
 * `opendir/readdir` (with `d_type`), `lstat`, `rename` (fails with `EXDEV` across mounts), `mkdir`, `rmdir`, `unlink`, `symlink`,
   `readlink`, `chmod`, `chown`, `getpwuid`, `getgrgid`, **`statfs`** (free space for the status bar and Properties) and **`utime`**
-  (copies keep modification times) exist. There is no hard `link()`, no `lutimes` use for links, and **no `/bin/sh`**: a script
-  with `#!/bin/sh` cannot be executed directly, so the Explorer runs such scripts as `gapsh script`.
+  (copies keep modification times) exist. There is no hard `link()` and no `lutimes` use for links. A script whose `#!` names a shell that is not there (`#!/bin/bash`;
+  `/bin/sh` is a fallback link to `gapsh` since phase 1A of [UNIFIED_ROOT.md](UNIFIED_ROOT.md)) is run as `gapsh script`.
 * `tmp_readdir` walks the directory list from the start for every entry (the cookie is an index), so reading N entries costs O(N^2)
   list steps in the kernel. It is still fast enough (3000 entries in about 2 s in QEMU with the window answering throughout), and
   it is why folders are read in slices and why deletion reads the names of a folder before removing any of them.
@@ -39,7 +39,7 @@ after.
 * Limits met on the way: 64 open files per process (children of the Explorer close everything above 2), 12 windows per `KApp`
   (dialogs are `kwin_new` windows of the same app), `exec` refuses more than 32 KiB of arguments (`xargs touch` of 3000 names
   needs `-n`), a 1 KiB system clipboard (file clipboard instead).
-* Launching: `fork` + `execv` of `/bin/notebook`, `/bin/sketchbook`, `/bin/gapterm`, `/bin/explorer` with one argument each; the
+* Launching: `fork` + `execv` of `/ScarletDevilMansion/bin/notebook`, `/ScarletDevilMansion/bin/sketchbook`, `/ScarletDevilMansion/bin/gapterm`, `/ScarletDevilMansion/bin/explorer` with one argument each; the
   child does `setsid`, reads `/dev/null` and keeps stdout (so a test started from the console sees the children's traces).
 
 ## How it is built
@@ -94,7 +94,7 @@ freed the moment it ends.
   every 25 ms. It is fast enough, but a damage-aware draw would be kinder.
 * The PS/2 pointer drops packets when the host is busy (the tests re-home the pointer and click again) and the guest clock lags, so
   timing tests (type-ahead expiry) cannot rely on wall-clock sleeps.
-* `#!/bin/sh` scripts cannot run (no `/bin/sh`); a symlink to `gapsh` would fix it system-wide.
+* `#!/bin/bash` scripts run through `gapsh`, which is not bash; `#!/bin/sh` scripts run through the fallback `/usr/bin/sh` (`gapsh` too) until a Linux distribution brings its own.
 
 ## Tests
 

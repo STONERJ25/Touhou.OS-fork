@@ -3,10 +3,13 @@
  * secure pages, the address field, Go), an optional find bar, the page, a scroll bar and a status line. Everything about pages,
  * history and interaction is in the core (core.h); this file turns toolkit events into core calls and shows what comes back.
  *
- *   browser [--trace] [URL | PATH]
+ *   browser [--trace] [--no-js] [URL | PATH]
  *
  * --trace writes one line per navigation, title change and finished load to standard output (the tests read it). With nothing
- * to open it shows about:home.
+ * to open it shows about:home. --no-js opens every page without running its scripts.
+ *
+ * The browser's log is standard output: "browser: console log: ...", "... warn: ...", "... error: ..." lines are what the pages'
+ * scripts print with console.log and what they get wrong (uncaught exceptions, a script stopped by the time budget).
  */
 #include <kappa.h>
 #include <keys.h>
@@ -57,6 +60,49 @@ static Browser B;
 
 static void host_invalidate(void *user) { ((Browser *)user)->paint_pending = true; }
 static void host_clipboard(void *user, const char *text, size_t len) { kapp_clipboard_copy(((Browser *)user)->app, text, len); }
+
+static void host_log(void *user, int level, const char *line) {
+    (void)user;
+    printf("browser: console %s: %s\n", level >= 2 ? "error" : level == 1 ? "warn" : "log", line);
+    fflush(stdout);
+}
+
+/* alert(): a dialog of its own (k_messagebox runs until it is closed, so the page's script waits, as the standard says); the
+ * second button stops the page's dialogs, as browsers offer */
+static int host_alert(void *user, const char *text) {
+    Browser *b = user;
+    static const char *const buttons[] = { "OK", "No more dialogs" };
+    char title[200];
+    snprintf(title, sizeof title, "%.150s says", brc_title(b->core));
+    int r = k_messagebox(kapp_display(b->app), title, text, KI_INFO, buttons, 2);
+    kapp_redraw(b->app);
+    return r == 1;
+}
+
+static int host_confirm(void *user, const char *text) {
+    Browser *b = user;
+    static const char *const buttons[] = { "OK", "Cancel", "No more dialogs" };
+    char title[200];
+    snprintf(title, sizeof title, "%.150s asks", brc_title(b->core));
+    int r = k_messagebox(kapp_display(b->app), title, text, KI_QUESTION, buttons, 3);
+    kapp_redraw(b->app);
+    return r == 0 ? 1 : r == 2 ? 2 : 0;                                       /* Enter is OK; Esc and closing the box are Cancel */
+}
+
+/* View > Page Log: the last lines of the log (console output, script errors) for when nobody watches standard output */
+static void show_log(void) {
+    static const char *const ok[] = { "Close" };
+    char text[1200];
+    size_t o = 0;
+    unsigned n = brc_console_count(B.core), first = n > 10 ? n - 10 : 0;
+    text[0] = 0;
+    for (unsigned i = first; i < n && o + 90 < sizeof text; i++) {
+        const char *l = brc_console_line(B.core, i);
+        if (l) o += (size_t)snprintf(text + o, sizeof text - o, "%s%.76s%s", o ? "\n" : "", l, strlen(l) > 76 ? "..." : "");
+    }
+    k_messagebox(kapp_display(B.app), "Page log", o ? text : "Nothing in the log: no page has printed anything or failed.", KI_INFO, ok, 1);
+    kapp_redraw(B.app);
+}
 static void on_wake(KApp *app, int fd, void *user) { (void)app; (void)fd; brc_pump(((Browser *)user)->core, k_now_ms()); }
 
 /* ---------------------------------------------------------------- helpers */
@@ -210,8 +256,8 @@ static void cb_open_file(const char *path, void *user) {
 static void cmd_about(void) {
     static const char *const ok[] = { "Close" };
     k_messagebox(kapp_display(B.app), "About the browser",
-                 "Kyouko's browser (phase 1: pages without JavaScript).\n\nKyouko Kasodani is the yamabiko, the mountain echo: "
-                 "you shout an address and an answer comes back. Hatate looks at the page, Kosuzu will read its scripts, "
+                 "Kyouko's browser (phase 2: pages with JavaScript).\n\nKyouko Kasodani is the yamabiko, the mountain echo: "
+                 "you shout an address and an answer comes back. Hatate looks at the page, Kosuzu reads its scripts, "
                  "and Yukari opens the gaps the packets travel through.\n\nabout:browser lists the keys and the limits.",
                  KI_TORII, ok, 1);
 }
@@ -220,11 +266,12 @@ static void run_menubar(KUI *ui, int W) {
     static const char *const titles[] = { "File", "Edit", "View", "Go", "Help" };
     KMenuItem file[] = { { "Open Location...", 0, false, false, "Ctrl+L" }, { "Open File...", 0, false, false, "Ctrl+O" }, { "", 0, true, false, NULL }, { "Quit", 0, false, false, "Ctrl+Q" } };
     KMenuItem edit[] = { { "Copy", 0, false, false, "Ctrl+C" }, { "Select All", 0, false, false, "Ctrl+A" }, { "", 0, true, false, NULL }, { "Find in Page...", 0, false, false, "Ctrl+F" } };
-    KMenuItem view[] = { { "Reload", 0, false, false, "F5" }, { "Stop", 0, false, !brc_busy(B.core), "Esc" } };
+    KMenuItem view[] = { { "Reload", 0, false, false, "F5" }, { "Stop", 0, false, !brc_busy(B.core), "Esc" }, { "", 0, true, false, NULL },
+                         { "Page Log...", 0, false, false, NULL } };
     KMenuItem go[] = { { "Back", 0, false, !brc_can_back(B.core), "Alt+Left" }, { "Forward", 0, false, !brc_can_forward(B.core), "Alt+Right" }, { "Home", 0, false, false, NULL } };
     KMenuItem help[] = { { "Keys and Limits", 0, false, false, NULL }, { "About the Browser", 0, false, false, NULL } };
     const KMenuItem *menus[] = { file, edit, view, go, help };
-    int counts[] = { 4, 4, 2, 3, 2 };
+    int counts[] = { 4, 4, 4, 3, 2 };
     int r = k_menubar(ui, kr(0, 0, W, MENU_H), titles, menus, counts, 5);
     if (!r) return;
     kapp_redraw(B.app);
@@ -240,7 +287,7 @@ static void run_menubar(KUI *ui, int W) {
         else if (it == 1) brc_select_all(B.core);
         else if (it == 3) { open_find(ui); }
         break;
-    case 2: if (it == 0) brc_reload(B.core); else if (it == 1) brc_stop(B.core); break;
+    case 2: if (it == 0) brc_reload(B.core); else if (it == 1) brc_stop(B.core); else if (it == 3) show_log(); break;
     case 3: if (it == 0) brc_back(B.core); else if (it == 1) brc_forward(B.core); else brc_go(B.core, "about:home"); break;
     case 4: if (it == 0) brc_go(B.core, "about:browser"); else cmd_about(); break;
     }
@@ -252,9 +299,10 @@ static void handle_keys(KUI *ui) {
     BrCore *c = B.core;
     for (int i = 0; i < ui->nkeys; i++) {
         KKey *k = &ui->keys[i];
-        if (!k->down || !k->code) continue;
-        bool ctrl = (k->mods & MOD_CTRL) != 0, alt = (k->mods & MOD_ALT) != 0, shift = (k->mods & MOD_SHIFT) != 0;
+        if (!k->code) continue;
         bool in_field = ui->focus != 0;
+        if (!k->down) { if (!in_field) brc_key_up(c, k->code, k->mods); continue; }    /* keyup for the page's scripts */
+        bool ctrl = (k->mods & MOD_CTRL) != 0, alt = (k->mods & MOD_ALT) != 0, shift = (k->mods & MOD_SHIFT) != 0;
         bool used = true;
         if ((ctrl && !alt && k->code == KEY_L) || (!ctrl && !alt && k->code == KEY_F6)) B.want_addr_focus = true;
         else if (alt && !ctrl && k->code == KEY_LEFT) brc_back(c);
@@ -368,6 +416,8 @@ static void draw(KApp *app, KUI *ui, void *user) {
 
     bool busy = brc_busy(c);
     int want_tick = busy ? 100 : 1000;
+    int timer = brc_timer_wait(c);                                             /* the page's next timer or animation frame */
+    if (timer >= 0 && timer < want_tick) want_tick = timer < 10 ? 10 : timer;
     if (want_tick != B.tick_ms) { B.tick_ms = want_tick; kapp_set_tick(app, want_tick); }
     if (brc_has_field_focus(c) || busy || B.paint_pending) ui->redraw_soon = true;
     (void)find_field_id;
@@ -380,19 +430,22 @@ static void draw(KApp *app, KUI *ui, void *user) {
 int main(int argc, char **argv) {
     memset(&B, 0, sizeof B);
     const char *target = NULL;
+    bool no_js = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--trace")) B.trace = true;
-        else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) { puts("usage: browser [--trace] [URL | PATH]"); return 0; }
-        else if (argv[i][0] == '-' && argv[i][1]) { fprintf(stderr, "browser: unknown option %s\nusage: browser [--trace] [URL | PATH]\n", argv[i]); return 2; }
+        else if (!strcmp(argv[i], "--no-js")) no_js = true;
+        else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) { puts("usage: browser [--trace] [--no-js] [URL | PATH]"); return 0; }
+        else if (argv[i][0] == '-' && argv[i][1]) { fprintf(stderr, "browser: unknown option %s\nusage: browser [--trace] [--no-js] [URL | PATH]\n", argv[i]); return 2; }
         else target = argv[i];
     }
     KApp *app = kapp_new("Browser", 880, 620, FW_RESIZABLE);
     if (!app) return 1;
     B.app = app;
     B.scale = kapp_scale(app);
-    BrHost host = { &B, host_invalidate, host_clipboard };
+    BrHost host = { &B, host_invalidate, host_clipboard, host_log, host_alert, host_confirm };
     B.core = brc_new(&host, B.scale);
     if (!B.core) { fprintf(stderr, "browser: out of memory\n"); return 1; }
+    if (no_js) brc_set_scripting(B.core, false);
     kapp_set_draw(app, draw, NULL);
     kapp_set_minsize(app, 480, 320);
     kapp_watch_fd(app, brc_wake_fd(B.core), on_wake, &B);

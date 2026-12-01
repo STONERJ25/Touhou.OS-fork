@@ -93,7 +93,7 @@ The conversions are `%c %d %i %o %x %X %u %e %E %f %F %g %G %s` and `%%`, with t
 
 # EXAMPLES
     awk '{ print $1, $NF }' file
-    awk -F: '$3 >= 1000 { print $1 }' /Hakurei/etc/passwd
+    awk -F: '$3 >= 1000 { print $1 }' /etc/passwd
     awk '{ s += $1 } END { print s, s / NR }' numbers
     awk 'length > 72' file
     awk '!seen[$0]++' file

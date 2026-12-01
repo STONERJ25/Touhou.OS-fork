@@ -501,7 +501,7 @@ int jobs_command(int argc, char **argv, const char *which) {
 char *find_in_path(const char *name) {
     if (strchr(name, '/')) return access(name, X_OK) == 0 ? xstrdup(name) : NULL;
     const char *path = var_get("PATH");
-    if (!path) path = "/bin:/sbin";
+    if (!path) path = "/ScarletDevilMansion/bin:/ScarletDevilMansion/sbin:/usr/bin:/usr/sbin";
     while (*path) {
         const char *end = strchr(path, ':');
         size_t len = end ? (size_t)(end - path) : strlen(path);
@@ -515,7 +515,7 @@ char *find_in_path(const char *name) {
     return NULL;
 }
 
-/* "Did you mean ...?" for typos: nearest entry of /bin within edit distance 2. */
+/* "Did you mean ...?" for typos: nearest entry of /ScarletDevilMansion/bin (TouhouOS's programs) within edit distance 2. */
 static int edit_distance(const char *a, const char *b) {
     int la = (int)strlen(a), lb = (int)strlen(b);
     if (la > 30 || lb > 30) return 99;
@@ -536,7 +536,7 @@ static int edit_distance(const char *a, const char *b) {
 static void suggest(const char *cmd) {
     char best[64] = "";
     int bestd = 3;
-    DIR *dir = opendir("/bin");
+    DIR *dir = opendir("/ScarletDevilMansion/bin");
     if (dir) {
         for (struct dirent *e; (e = readdir(dir));) {
             if (e->d_name[0] == '.') continue;

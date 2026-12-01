@@ -449,12 +449,12 @@ def vnc_throttle_and_defaults():
 
 @test
 def vnc_password_kept():
-    """vncd -passwd writes /etc/vnc.passwd (0600 root) and a copy on the HUMANVILLAGE volume; after a restart vncd puts it back
+    """vncd -passwd writes /Hakurei/etc/vnc.passwd (0600 root) and a copy on the HUMANVILLAGE volume; after a restart vncd puts it back
     and the same password works"""
     from case_etc import hv_image, read_kept
     with hv_image("vnc-passwd") as img:
         with VncGuest("t-vnc-pw1", disk=img.path, desktop=False) as g:
-            out = g.out("ls -l /etc/vnc.passwd")
+            out = g.out("ls -l /Hakurei/etc/vnc.passwd")
             assert "-rw-------" in out and "root" in out, out
             g.viewer()
             g.vm.send("poweroff\n")

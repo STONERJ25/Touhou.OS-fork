@@ -120,6 +120,15 @@ void http_jar_free(HttpCookieJar *j);
 void http_jar_set(HttpCookieJar *j, const HttpUrl *from, const char *set_cookie, int64_t now);   /* one Set-Cookie value */
 int  http_jar_header(HttpCookieJar *j, const HttpUrl *to, int64_t now, char *buf, size_t cap);  /* "a=1; b=2" for a Cookie header */
 int  http_jar_count(const HttpCookieJar *j);
+/* How a browser uses the jar (RFC 6265bis): who asks, and whether the request is same-site. NULL: the HTTP API, same-site (what
+ * http_jar_set and http_jar_header do). */
+typedef struct HttpCookieContext {
+    int script;                 /* the "non-HTTP" API (a page's document.cookie): HttpOnly cookies are neither seen nor set */
+    int cross_site;             /* the request is cross-site: SameSite=Strict cookies stay home, Lax and unmarked ones too ... */
+    int top_level_get;          /* ... unless this is a top-level navigation with a safe method */
+} HttpCookieContext;
+void http_jar_set_ctx(HttpCookieJar *j, const HttpUrl *from, const char *set_cookie, int64_t now, const HttpCookieContext *c);
+int  http_jar_header_ctx(HttpCookieJar *j, const HttpUrl *to, int64_t now, const HttpCookieContext *c, char *buf, size_t cap);
 
 /* ---- fetching ---- */
 typedef struct HttpResult HttpResult;
@@ -147,6 +156,16 @@ typedef struct HttpOptions {
     int handshake_timeout_ms;   /* the TLS handshake alone, in total (TlsConfig.handshake_timeout_ms): 0: what is left of header_timeout_ms
                                    when it starts (the handshake is part of the header's deadline); a shorter value of tls->handshake_timeout_ms
                                    wins. A late handshake is HTTP_E_TLS with tls_error TLS_E_TIMEOUT. */
+    /* Methods other than GET (the browser's fetch and forms): the method, and a body sent with a Content-Length. A redirect follows
+     * the Fetch standard's HTTP-redirect fetch: 301 and 302 turn a POST into a GET, 303 turns any method but HEAD into a GET (both
+     * without the body), 307 and 308 repeat the method and the body. NULL method: GET (HEAD with `head`). */
+    const char *method;
+    const void *body;
+    size_t body_len;
+    /* Called before each request, the first and every redirect's, with the URL it goes to: the caller may append header lines
+     * ("Name: value\r\n") to extra, which holds cap bytes and already has extra_headers (and the jar's Cookie line). The browser
+     * adds its own cookies and the Origin header there, and learns which URL the Set-Cookie fields that follow came from. */
+    void (*on_request)(void *ctx, const HttpUrl *url, const char *method, char *extra, size_t cap);
 } HttpOptions;
 
 struct HttpResult {

@@ -1,6 +1,6 @@
 /* gstest: the per-thread GS base (SYS_gsbase, gap_set_gsbase; docs/WINDOWS.md, where winrun keeps the TEB of a Windows program).
  *
- * Run by tests/case_windows.py as /usr/lib/kernel-tests/gstest. Two threads with different bases read gs:[0] thousands of times across yields and sleeps
+ * Run by tests/case_windows.py as /ScarletDevilMansion/lib/kernel-tests/gstest. Two threads with different bases read gs:[0] thousands of times across yields and sleeps
  * (every context switch must bring the right base back); a signal handler sees the interrupted thread's base and the base survives the handler; a new
  * thread inherits the base; a forked child inherits it; execve clears it (the program runs itself again with --exec). Prints one line per check, "gstest: ok"
  * at the end, exit status 0 (1 on the first failure). */

@@ -12,7 +12,7 @@
  * What counts as a failure: a kernel panic or hang (the supervisor notices a worker that cannot be killed), a warning in the
  * kernel log, objects that do not come back (/proc/kstats before and after), a kernel that writes outside the buffer it was given
  * (canaries around output buffers) or returns something that is not a valid result. The workers themselves may die of anything.
- * The program lives in /usr/lib/kernel-tests, which is in nobody's PATH. The kernel command line "kerneltest=sysfuzz
+ * The program lives in /ScarletDevilMansion/lib/kernel-tests, which is in nobody's PATH. The kernel command line "kerneltest=sysfuzz
  * ktargs=seed:1,time:60" makes init run it as root (as `sysfuzz --config seed:1,time:60`; the keys are seed, time, workers, calls,
  * root, trace, only, stuck, verbose) and power off with its verdict as the exit status. tools/fuzz.py boots one such run per seed. */
 #include <stdio.h>
@@ -422,8 +422,8 @@ static u64 gen_path(W *w, int mut) {
         "/proc/self/stat", "/proc/self/cmdline", "/proc/self/fd", "/proc/self/fd/0", "/proc/self/cwd", "/proc/self/exe", "/proc/tasks",
         "/proc/mounts", "/proc/interrupts", "/proc/cpuinfo", "/proc/version", "/proc/uptime", "/proc/loadavg", "/proc/kstats",
         "/proc/net/dev", "/proc/net/tcp", "/proc/net/udp", "/proc/net/route", "/proc/net/arp", "/proc/pci", "/proc/partitions", "/proc/1/status",
-        "/proc/1/fd", "/proc/999999/status", "/bin/true", "/bin/hello", "/bin", "/etc", "/etc/passwd", "/tmp", "/dev", "/dev/pts", "/proc",
-        "/BambooForest", "/nonexistent", "/bin/true/x", "//", "/./.", "/proc/self/fd/../fd/../fd", "/dev/tty0", "/dev/pts/0",
+        "/proc/1/fd", "/proc/999999/status", "/ScarletDevilMansion/bin/true", "/ScarletDevilMansion/bin/hello", "/bin", "/etc", "/etc/passwd", "/tmp", "/dev", "/dev/pts", "/proc",
+        "/BambooForest", "/nonexistent", "/ScarletDevilMansion/bin/true/x", "//", "/./.", "/proc/self/fd/../fd/../fd", "/dev/tty0", "/dev/pts/0",
     };
     static const char *const local[] = { "f0", "f1", "f2", "d0", "d0/f3", "d0/d1", "d0/d1/f4", "l0", "l1", "loop1", "loop2", "sock0", "nope", "d0/../f0", "./f0", "f0/", "f0/x" };
     char tmp[1200];
@@ -1168,7 +1168,7 @@ static void scn_exec(W *w) {
     for (u64 i = 0; i < slen; i++) str[i] = 'x';
     str[slen] = 0;
     u64 *v = (u64 *)vec;
-    v[0] = (u64)"/usr/lib/kernel-tests/sysfuzz";
+    v[0] = (u64)"/ScarletDevilMansion/lib/kernel-tests/sysfuzz";
     v[1] = (u64)"--noop";
     for (u64 i = 0; i < count; i++) v[2 + i] = (u64)str + (pct(r, 90) ? 0 : slen);
     v[2 + count] = 0;

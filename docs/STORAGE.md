@@ -60,6 +60,14 @@ partition name has room for the full text. The mount policy accepts both spellin
    in the log and in `/proc/fatcheck`. `hvforce` on the kernel command line mounts read-write whatever the check says (dangerous);
    `hvcheck=off` skips the check, and a dirty volume is then read-only as it always was. `hvfsck=safe` makes the repairs of `fsck -a` between the
    check and the mount, and the second check decides ("Mending at boot").
+9. **The second volume, since 2026-12-01: OUTSIDEWORLD**, the Linux distribution's own ext4 volume (docs/UNIFIED_ROOT.md, "State: phase 4"). Only a
+   partition of an internal disk whose GPT type is "Linux filesystem data" and whose GPT name is `OUTSIDEWORLD`, holding an ext4 filesystem labelled
+   `OUTSIDEWORLD` (the block layer reads that label from the superblock, as it always did for `lsblk`; nothing is written to find it). It is mounted on
+   `/.boundary/OutsideWorld` only when the ext4 driver takes it read-write (clean, no errors, features it writes), after the initcalls and before the initrd is
+   unpacked, and its `usr var opt srv etc` are bind mounts on `/usr /var /opt /srv /etc` ("State: bind mounts"); otherwise it is left alone with one line and
+   the system runs as without it. Never a stick; the first one found; `nooutsideworld` skips it. Rule 2 above stays true for every other disk and partition.
+   A clean poweroff, restart or halt unmounts it after the last sync (the binds first, then the volume: `storage_shutdown`), so a journaled volume is left
+   without `needs_recovery`; HUMANVILLAGE needs no unmount for that, since FAT is marked clean by every sync.
 
 ### Sticks (USB)
 
@@ -183,8 +191,8 @@ The owner will often switch the machine off with the button after a hang, and th
 write `TOUHOU.LOG`), exactly when the log is needed. So a dirty HUMANVILLAGE volume is now *looked at* before the decision is made.
 
 ```
- shared/fatck.[ch]    the scanner, freestanding C: the same source runs in the kernel, in /bin/fsck and (as a DLL) in the host tests
- shared/fatfix.[ch]   the repair engine (/bin/fsck, the host tests, and the kernel with hvfsck=safe: "Mending at boot")
+ shared/fatck.[ch]    the scanner, freestanding C: the same source runs in the kernel, in /ScarletDevilMansion/bin/fsck and (as a DLL) in the host tests
+ shared/fatfix.[ch]   the repair engine (/ScarletDevilMansion/bin/fsck, the host tests, and the kernel with hvfsck=safe: "Mending at boot")
  kernel/fs/fat_check.c   kernel adapter: block device in, text out, /proc/fatcheck, the repair at boot;  kernel/include/fatcheck.h has the contract
  kernel/fs/mountpolicy.c check_before_mount(): runs it (and the repair), adds "fsck=ok|left" or "force" to the mount options
  user/bin/fsck/       the command line (fsck, fsck.fat, fsck.vfat)                  initrd/.../patchouli/8/fsck.pw
@@ -292,10 +300,10 @@ bare word, is said in the log and ignored. (The name is not `fsck=`: that is the
 `hvcheck=off` makes the word moot (the check it follows is skipped; the log says so). `hvforce` composes: the repair runs first, and what is still wrong is then
 mounted over as today.
 
-**What it does, and in what order.** `fat_repair_device()` (kernel/fs/fat_check.c) runs the repair engine of `/bin/fsck`, `fatfix_run()` with `FIX_SAFE` and no
+**What it does, and in what order.** `fat_repair_device()` (kernel/fs/fat_check.c) runs the repair engine of `/ScarletDevilMansion/bin/fsck`, `fatfix_run()` with `FIX_SAFE` and no
 questions, on the partition *before* it is mounted: no VFS mount of it exists yet, the policy lock is held, and the boot has not started any process. The engine
 runs in a session of its own over the `BlockDev`: reads are `blk_read`, writes `blk_write` in whole device sectors (4096 on a 4Kn disk), the barrier the engine asks
-for is `blk_flush`, memory comes from the kernel heap, the clock is `uptime_ms()`. The order of the writes is the engine's, as `/bin/fsck` has it: passes of *scan,
+for is `blk_flush`, memory comes from the kernel heap, the clock is `uptime_ms()`. The order of the writes is the engine's, as `/ScarletDevilMansion/bin/fsck` has it: passes of *scan,
 repair, flush*, and within a pass the FAT copies first, then cross-links (the second claimant gets a private copy of the shared clusters, flushed before anything
 links to it), `.` and `..`, repeated names, everything else in the order of the scan; lost chains last (`FOUND.000` is made with its `.` and `..` flushed before the
 root names it, then one `FILEnnnn.CHK` entry per chain); FSInfo when a pass changed nothing else; and the dirty flag (FAT[1] of every copy, the boot sector's flag
@@ -342,7 +350,7 @@ set it does check it (read-only, as always, so that the report in `/proc/fatchec
 because the device cannot be written; the mount is read-only as before and gets no `fsck=` word.
 
 **Can the engine run in the kernel as it is?** Yes, with one line: the questions of the brief, answered.
-* *Is it in the image?* No: `shared/fatfix.c` was compiled as an empty translation unit in the kernel build (`FATCK_REPAIR` is defined only by `/bin/fsck` and the host
+* *Is it in the image?* No: `shared/fatfix.c` was compiled as an empty translation unit in the kernel build (`FATCK_REPAIR` is defined only by `/ScarletDevilMansion/bin/fsck` and the host
   DLL). The guard became `defined(FATCK_REPAIR) || defined(KERNEL)`; nothing else in the file changed for the kernel.
 * *Memory.* All of it goes through `FatCkIo.alloc/release` (`kzalloc`/`kfree`, at most 24 live blocks): the scanner's (4 MiB of 16 KiB windows, a 64 KiB read-ahead
   stage, one cluster, a 2 MiB name arena, a bitmap of one bit per cluster: 740 KB for 5.9 million clusters, 5.9 MB for 47 million) and the repair's (a second bitmap
@@ -672,7 +680,7 @@ by the kernel were also mounted read-only with Linux's vfat driver and compared 
 `python tests/run_all.py usbstor` runs the tests of HUMANVILLAGE on a USB stick (`tests/case_usbstorage.py`, listed in USB.md): automount
 before the first session, persistence over two boots, hot-plug, the first-found rule, time stamps, the kernel log on the stick.
 
-`python tests/run_all.py storage` (about five minutes) - see `tests/case_storage.py`. `/bin/fstest` (user/bin/fstest.c) is a
+`python tests/run_all.py storage` (about five minutes) - see `tests/case_storage.py`. `/ScarletDevilMansion/bin/fstest` (user/bin/fstest.c) is a
 system-call level checker that the tests run inside the guest (errno values, open-then-unlink, renames over files and
 directories, 255-character and Unicode names, holes, cluster-boundary sizes, 700-entry directories); you can run it on any
 mounted volume (`fstest /HumanVillage/reimu`). Besides the scenarios listed in the task the suite covers: both virtio transports, 512 and 4096-byte sectors, 512 B and 4 KiB clusters, FAT16 root-directory
@@ -693,7 +701,7 @@ must match the disk byte for byte.
 * `fsck_boot_*` (`tests/case_fsck_boot.py`, boot the kernel with `hvfsck=safe`; "Mending at boot" has the list): the whole damage menu on FAT32 with 512- and
   4096-byte clusters, the same kinds of damage without the word, damage that needs `-y`, a read-only device, a 4Kn disk, the word itself, the log on the volume, the
   watchdog, and the power cuts (`TOUHOU_FSCKBOOT_CUTS`, `TOUHOU_FSCKBOOT_ONLY`).
-* `fsck_cmd_*` run `/bin/fsck` itself in the guest: `fsck_cmd_options_and_exit_codes` (one disk of ten small FAT12/16/32 volumes, damaged in their own ways, gone through
+* `fsck_cmd_*` run `/ScarletDevilMansion/bin/fsck` itself in the guest: `fsck_cmd_options_and_exit_codes` (one disk of ten small FAT12/16/32 volumes, damaged in their own ways, gone through
   with every option from a root shell; afterwards the host compares each volume with its own run of the same repairs), `_not_root`, `_asks` (the questions through
   the serial console), `_4kn` (a 4096-byte-sector disk), `_kernel_advice` and `_kernel_advice_remount` (the flow the kernel's message promises: `umount /HumanVillage`,
   `fsck -a`, restart or mount by hand, the volume is clean and writable), and `_after_power_cuts`: the images of random power cuts (the crash test's workload and
@@ -725,7 +733,7 @@ write order was then done on `cloud/fat-ordering` (cloud task 7, 2026-10-24), wh
   the ways two chains can meet, no room for `FOUND.000`, a damaged FSInfo pointer, a power cut in the middle of `fsck` (`fsck_c_repair_interrupted`), and a random-damage
   fuzz (3000 `-y` and 1500 `-a` cases clean). It found and fixed five ways the repair itself lost data or names, and two more in the interrupted runs ("Dirty volumes",
   "Held against the repair tests"); against the old engine the menu test fails for three of them.
-* `/bin/fsck`: `fsck_cmd_*` (see "Tests"). The assumptions of the hand-over all held: `lseek(SEEK_END)` gives the size of a `/dev` node, writes plus `ioctl(BLKFLSBUF)`
+* `/ScarletDevilMansion/bin/fsck`: `fsck_cmd_*` (see "Tests"). The assumptions of the hand-over all held: `lseek(SEEK_END)` gives the size of a `/dev` node, writes plus `ioctl(BLKFLSBUF)`
   on a node work (also on a 4096-byte-sector disk, whose size comes from `BLKSSZGET`), the `/proc/mounts` check, the prompts through the serial console, the exit
   codes (0, 1, 4, 8, 16, 32). What the guest runs found in the program: a mounted `vda10` stopped `fsck` from looking at `vda1` (a prefix match), a repair left alone
   was printed as "fixed", and quitting at a question dropped what had been agreed to; all fixed in `user/bin/fsck/main.c`. No kernel, `blk` or libc change was needed.
@@ -757,7 +765,7 @@ write order was then done on `cloud/fat-ordering` (cloud task 7, 2026-10-24), wh
 * More than 10000 lost chains: the 10001st is not saved (`FILE9999.CHK` is the last name); `-F` frees them.
 
 **Not started**
-* Power cuts *during* `/bin/fsck` in a guest (kill the VM at random moments of `fsck -y` on a damaged volume and require that a second `fsck` ends clean); the host test does
+* Power cuts *during* `/ScarletDevilMansion/bin/fsck` in a guest (kill the VM at random moments of `fsck -y` on a damaged volume and require that a second `fsck` ends clean); the host test does
   it per sector, which also tears writes, but with the engine's own model of the device. (The same engine in the kernel at boot is cut in a guest by `fsck_boot_power_cuts`.)
 * A way to look at (or mend) the volume the system is running from without leaving the desktop; `hvfsck=safe` ("Mending at boot", done 2026-11-08) is the answer for the
   repairs that lose nothing, the rest still needs `nohumanvillage` and `fsck -y` by hand.

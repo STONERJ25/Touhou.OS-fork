@@ -100,8 +100,10 @@ void brc_pointer_down(BrCore *c, int x, int y, int button, int clicks) {
     p->press_link = ok ? h.link : NULL;
     p->press_control = ok ? h.control : NULL;
     p->press_node = ok ? h.node : NULL;
+    p->press_clicks = clicks;
     p->sel_anchor = NULL;
     if (!ok) { if (p->focus) field_blur(c, p); return; }
+    if (p->script && !brs_mouse(p->script, h.element, "mousedown", x, y, 0, clicks, 0)) return;   /* prevented: no focus, no selection */
     if (h.control && field_is_text(h.control)) {                       /* a text field: it takes the caret, and the click is its own */
         field_focus(c, p, h.control, true, x * c->scale, y * c->scale);
         return;
@@ -134,11 +136,37 @@ void brc_pointer_up(BrCore *c, int x, int y, int button) {
     if (!was || p->dragged) { p->dragged = false; return; }
     WebHit h;
     if (!(x >= 0 && y >= 0 && x < c->vw && y < c->vh && page_hit(p, x, y, &h))) return;
-    if (p->press_control && field_is_text(p->press_control)) return;
+    if (p->script) brs_mouse(p->script, h.element, "mouseup", x, y, 0, p->press_clicks, 0);
     bool same = (h.link && h.link == p->press_link) || (h.control && h.control == p->press_control) || (!h.link && !h.control && h.node == p->press_node);
+    if (p->press_control && field_is_text(p->press_control)) {          /* a text field took the press: no activation, but scripts hear the click */
+        if (same && p->script) brs_mouse(p->script, h.element, "click", x, y, 0, 1, 0);
+        return;
+    }
     if (!same) return;
-    WebAction a = web_doc_activate(p->doc, h.node);
-    page_navigate_action(c, p, &a);
+    if (brs_active(p->script)) {
+        /* A check box or radio button clicked on itself changes before the click event, and back when a handler cancels it
+         * (HTML 4.10.5.1.15 and the DOM's "legacy-pre-activation behavior"); then input and change. */
+        WebNode *chk = h.control && h.control == h.element && web_node_is(h.control, "input") && !web_element_get_attr(h.control, "disabled") ? h.control : NULL;
+        const char *t = chk ? web_element_get_attr(chk, "type") : NULL;
+        bool radio = t && !strcasecmp(t, "radio");
+        if (!(t && (radio || !strcasecmp(t, "checkbox")))) chk = NULL;
+        bool before = chk && web_control_checked(chk);
+        if (chk) web_control_set_checked(chk, radio ? true : !before);
+        bool go = brs_mouse(p->script, h.element, "click", x, y, 0, 1, 0);
+        if (p->press_clicks == 2) brs_mouse(p->script, h.element, "dblclick", x, y, 0, 2, 0);
+        if (chk) {
+            if (!go) web_control_set_checked(chk, before);
+            else if (web_control_checked(chk) != before) {
+                brs_event(p->script, chk, "input", true, false);
+                brs_event(p->script, chk, "change", true, false);
+            }
+            p->layout_dirty = true;
+            core_invalidate(c);
+            return;
+        }
+        if (!go) return;                                                /* preventDefault: no navigation, no submission */
+    }
+    core_activate(c, p, h.node);
 }
 
 void brc_wheel(BrCore *c, int x, int y, int ticks) {
@@ -205,10 +233,23 @@ void brc_paste(BrCore *c, const char *text, size_t len) {
     field_insert(c, p, text, len);
 }
 
+/* where the page's key events go: the field being edited, the focused element, else the body */
+static WebNode *key_target(BrPage *p) {
+    if (!p->doc) return NULL;
+    WebNode *t = p->focus ? p->focus : web_doc_focus(p->doc);
+    return t ? t : web_doc_body(p->doc);
+}
+
+void brc_key_up(BrCore *c, uint8_t code, uint8_t mods) {
+    BrPage *p = c->page;
+    if (p && p->script && !p->dd_open) brs_key(p->script, key_target(p), "keyup", code, mods, 0);
+}
+
 bool brc_key(BrCore *c, uint8_t code, uint8_t mods, uint32_t ch) {
     BrPage *p = c->page;
     if (!p) return false;
     bool ctrl = (mods & MOD_CTRL) != 0, alt = (mods & MOD_ALT) != 0, shift = (mods & MOD_SHIFT) != 0;
+    if (p->script && !p->dd_open && !brs_key(p->script, key_target(p), "keydown", code, mods, ch)) return true;   /* a handler took the key */
     if (p->dd_open) return dropdown_key(c, p, code);
     if (p->focus && field_key(c, p, code, mods, ch)) return true;
     if (!p->doc) return false;
@@ -225,8 +266,7 @@ bool brc_key(BrCore *c, uint8_t code, uint8_t mods, uint32_t ch) {
     }
     WebNode *fe = web_doc_focus(p->doc);
     if (fe && !p->focus && (code == KEY_SPACE || code == KEY_ENTER || code == KEY_KPENTER)) {
-        WebAction a = web_doc_activate(p->doc, fe);
-        page_navigate_action(c, p, &a);
+        if (brs_mouse(p->script, fe, "click", 0, 0, 0, 1, 0)) core_activate(c, p, fe);    /* a key that presses a button is a click to scripts */
         return true;
     }
     switch (code) {

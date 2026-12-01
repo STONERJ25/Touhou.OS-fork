@@ -48,17 +48,17 @@ def rig_runstatus_applet():
             out, rc = test_shell.run(vm, cmd, timeout=timeout)
             return out.replace("\r", ""), rc
 
-        out, rc = sh("runstatus /bin/false")
+        out, rc = sh("runstatus /ScarletDevilMansion/bin/false")
         assert rc == 1 and "exit 1" in out, f"{rc} {out!r}"
-        out, rc = sh("runstatus /bin/true")
+        out, rc = sh("runstatus /ScarletDevilMansion/bin/true")
         assert rc == 0 and "exit 0" in out, f"{rc} {out!r}"
         out, rc = sh("runstatus -t 1 sleep 30")
         assert rc == 124 and "timed out" in out, f"{rc} {out!r}"
         out, rc = sh("runstatus -t 0.5 sleep 30")
         assert rc == 124, f"a fractional limit: {rc} {out!r}"
-        out, rc = sh("runstatus /bin/gapsh -c 'kill -8 $$'")
+        out, rc = sh("runstatus /ScarletDevilMansion/bin/gapsh -c 'kill -8 $$'")
         assert rc == 136 and "killed by signal 8 (SIGFPE)" in out, f"{rc} {out!r}"
-        out, rc = sh("runstatus /bin/gapsh -c 'exit 136'")
+        out, rc = sh("runstatus /ScarletDevilMansion/bin/gapsh -c 'exit 136'")
         assert rc == 136 and "exit 136" in out and "signal" not in out, f"an exit with 136 must not look like a signal: {rc} {out!r}"
         out, rc = sh("runstatus /no/such/program")
         assert rc == 127 and "cannot run" in out and "No such file" in out, f"{rc} {out!r}"
@@ -69,19 +69,19 @@ def rig_runstatus_applet():
         out, rc = sh("runstatus -b /no/such/manifest")
         assert rc == 125, f"{rc} {out!r}"
 
-        out, rc = sh("runstatus -o /tmp/rs.out /bin/gapsh -c 'echo one; echo two >&2; echo three'; cat /tmp/rs.out")
+        out, rc = sh("runstatus -o /tmp/rs.out /ScarletDevilMansion/bin/gapsh -c 'echo one; echo two >&2; echo three'; cat /tmp/rs.out")
         assert "one\ntwo\nthree\n" in out, f"standard output and standard error go to one file, in order: {out!r}"
-        out, rc = sh("echo some input > /tmp/rs.in; runstatus -i /tmp/rs.in -o /tmp/rs.out /bin/cat; cat /tmp/rs.out")
+        out, rc = sh("echo some input > /tmp/rs.in; runstatus -i /tmp/rs.in -o /tmp/rs.out /ScarletDevilMansion/bin/cat; cat /tmp/rs.out")
         assert "some input" in out, f"-i feeds the program's standard input: {out!r}"
-        out, rc = sh("mkdir -p /tmp/rs.dir; runstatus -C /tmp/rs.dir -o /tmp/rs.out /bin/gapsh -c pwd; cat /tmp/rs.out")
+        out, rc = sh("mkdir -p /tmp/rs.dir; runstatus -C /tmp/rs.dir -o /tmp/rs.out /ScarletDevilMansion/bin/gapsh -c pwd; cat /tmp/rs.out")
         assert "/tmp/rs.dir" in out, f"-C sets the working directory: {out!r}"
-        out, rc = sh("runstatus -o /tmp/s.out -e /tmp/s.err /bin/gapsh -c 'echo one; echo two >&2; echo three'; cat /tmp/s.out; echo ---; cat /tmp/s.err")
+        out, rc = sh("runstatus -o /tmp/s.out -e /tmp/s.err /ScarletDevilMansion/bin/gapsh -c 'echo one; echo two >&2; echo three'; cat /tmp/s.out; echo ---; cat /tmp/s.err")
         assert "one\nthree\n---\ntwo\n" in out, f"-e gives standard error a file of its own: {out!r}"
-        out, rc = sh("runstatus -e /tmp/x /bin/true")
+        out, rc = sh("runstatus -e /tmp/x /ScarletDevilMansion/bin/true")
         assert rc == 125 and "-e needs -o" in out, f"{rc} {out!r}"
 
         # a helper the program started and left running is killed with its group
-        out, rc = sh("runstatus /bin/gapsh -c 'sleep 100 & echo started'")
+        out, rc = sh("runstatus /ScarletDevilMansion/bin/gapsh -c 'sleep 100 & echo started'")
         assert "started" in out and rc == 0, f"{rc} {out!r}"
         out, rc = sh("ps | grep -c '[s]leep'")                          # ps shows the name of a process, not its arguments
         assert out.strip().endswith("0"), f"the program's helper is still running:\n{out}"

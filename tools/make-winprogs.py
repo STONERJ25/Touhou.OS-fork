@@ -40,6 +40,10 @@ W4_PROGRAMS = {
     "tls": (["tlssup"], []),
     "seh": ([], ["ntdll"]),
     "dlltest": (["tlssup"], ["helper"]),
+    "paths": ([], ["shell32", "ole32"]),
+    "view": ([], []),
+    "moves": ([], []),
+    "console": ([], ["ntdll"]),           # windows-console: the C runtime's kernel32 calls, RtlUnwindEx's consolidation and longjmp, the stack overflow
 }
 # W4: the test DLLs (tests/win/dllsrc, freestanding, DllMain is the entry): name -> (base, extra objects of tests/win/crt, more lld-link options). All at
 # one base: whichever is loaded second has to be moved. lld-link writes the import library NAME.lib next to NAME.dll.
@@ -81,7 +85,7 @@ def stale(out, deps):
 def main():
     clang, lld, dlltool = tool("clang"), tool("lld-link"), tool("llvm-dlltool")
     (ROOT / OUT / "obj").mkdir(parents=True, exist_ok=True)
-    for lib in ("kernel32", "user32", "ntdll"):
+    for lib in ("kernel32", "user32", "ntdll", "shell32", "ole32"):
         d, l = Path("tests/win") / f"{lib}.def", OUT / f"{lib}.lib"
         if stale(l, [d]):
             run([dlltool, "-m", "i386:x86-64", "-d", d.as_posix(), "-l", l.as_posix()])

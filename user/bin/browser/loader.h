@@ -7,7 +7,7 @@
  *   uint32_t id = brl_start(l, "https://example.org/", BR_F_MAIN, gen, BR_MAX_DOC_BYTES);
  *   ... in on_wake:  brl_drain(l);  BrEvent ev;  while (brl_next_event(l, &ev)) { ...brl_result / brl_take_data / brl_release... }
  *
- * Schemes: http and https (libhttp over libtls: certificates are checked against $SSL_CERT_FILE or /etc/ssl/cacert.pem, a
+ * Schemes: http and https (libhttp over libtls: certificates are checked against $SSL_CERT_FILE or /Hakurei/etc/ssl/cacert.pem, a
  * failure is an error with the library's own sentence and there is no way around it), file (a file, or a generated index of a
  * folder) and data. At most BR_FETCH_THREADS downloads run at once; main documents go first, then stylesheets, then the rest.
  * Every download is bounded: by size (the `max_bytes` of the request), by BR_TIMEOUT_MS of silence and by BR_DEADLINE_MS in all.
@@ -27,7 +27,27 @@
 
 typedef struct BrLoader BrLoader;
 
-typedef enum { BR_F_MAIN = 0, BR_F_STYLE, BR_F_IMAGE, BR_F_SCRIPT, BR_F_OTHER } BrFetchKind;
+typedef enum { BR_F_MAIN = 0, BR_F_STYLE, BR_F_IMAGE, BR_F_SCRIPT, BR_F_OTHER, BR_F_FETCH } BrFetchKind;   /* FETCH: a page's fetch() or XMLHttpRequest */
+
+/* What a request carries beyond its URL (a page's fetch and XMLHttpRequest; the browser's own requests take the defaults of
+ * brl_start: GET, cookies, same-site). */
+typedef struct BrRequest {
+    const char *method;              /* NULL: GET */
+    const char *headers;             /* "Name: value\r\n" lines (the caller has refused the forbidden names) */
+    const void *body;                /* copied */
+    size_t body_len;
+    const char *origin;              /* sent as the Origin header when not NULL */
+    const char *cors_origin;         /* a page's request in mode cors: sent as the Origin header at every request, redirects
+                                      * included, whose URL is of another origin (Fetch 3.1, "append a request Origin header") */
+    bool cookies;                    /* send the jar's cookies and keep the Set-Cookie fields of the answers (credentials) */
+    const char *cookie_origin;       /* with cookies: only while the request's URL is of this origin (credentials "same-origin":
+                                      * a redirect to another origin goes on without them) */
+    const char *site;                /* for SameSite (RFC 6265bis): the URL of the page that asks; every request, redirects
+                                      * included, is cross-site when its URL is not same-site with it. NULL: cross_site holds */
+    bool cross_site;                 /* the request is cross-site ... */
+    bool top_level;                  /* ... and a top-level navigation (Lax cookies go across sites when its method is GET) */
+    bool keep_headers;               /* keep the final response's header fields for brl_take_headers */
+} BrRequest;
 
 /* why a fetch failed (BrResult.error); 0 is success */
 enum {
@@ -37,6 +57,7 @@ enum {
 
 typedef struct BrResult {
     int status;                      /* the HTTP status (200 for files and data: URLs), 0 when none came */
+    char reason[64];                 /* its reason phrase ("OK"), what a page's Response.statusText says */
     int error;                       /* BR_E_* */
     int tls_error;                   /* TLS_E_* when error is BR_E_TLS */
     char error_text[512];            /* a sentence that says exactly what went wrong */
@@ -60,6 +81,15 @@ void brl_drain(BrLoader *l);
 /* Starts a fetch (a worker thread when one is free, else it waits). Returns its id (> 0), or 0 when it cannot be started. `gen`
  * labels the page the fetch belongs to, for brl_cancel_gen. */
 uint32_t brl_start(BrLoader *l, const char *url, BrFetchKind kind, unsigned gen, size_t max_bytes);
+uint32_t brl_start_req(BrLoader *l, const char *url, BrFetchKind kind, unsigned gen, size_t max_bytes, const BrRequest *rq);
+/* The final response's header fields, "name: value\n" each in the order they came (malloc'd; NULL when none were kept). */
+char *brl_take_headers(BrLoader *l, uint32_t id);
+
+/* The cookie jar every http(s) fetch of the loader uses (RFC 6265 in libhttp's cookie.c, behind a lock of its own: the workers
+ * read and fill it while the page reads it). For document.cookie: the cookies a script may see for url ("a=1; b=2", malloc'd),
+ * and a cookie a script sets (it cannot see or set HttpOnly ones). */
+char *brl_cookie_get(BrLoader *l, const char *url);
+void brl_cookie_set(BrLoader *l, const char *url, const char *cookie);
 void brl_cancel_gen(BrLoader *l, unsigned gen);     /* stops every fetch of that generation; they report nothing more */
 bool brl_next_event(BrLoader *l, BrEvent *ev);
 bool brl_result(BrLoader *l, uint32_t id, BrResult *out);       /* a copy of what is known so far */

@@ -96,7 +96,7 @@ static void groups_of(const Account *a, char *out, size_t cap) {
 
 static const char *passwd_path(void) {
     const char *p = getenv("KAPPA_PASSWD");                              /* lets tests point at a stand-in */
-    return p && *p ? p : "/bin/passwd";
+    return p && *p ? p : "/ScarletDevilMansion/bin/passwd";
 }
 
 /* Opens a terminal that runs passwd and waits for Enter. gapterm always starts a login shell, and that shell runs
@@ -119,7 +119,7 @@ static void change_password(const Account *a) {
     if (pid == 0) {
         setsid();
         setenv("HOME", dir, 1);
-        execl("/bin/gapterm", "gapterm", (char *)NULL);
+        execl("/ScarletDevilMansion/bin/gapterm", "gapterm", (char *)NULL);
         _exit(127);
     }
     trace("kappa-panel: password terminal started for %s", a->name);

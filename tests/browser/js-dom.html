@@ -1,0 +1,389 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>DOM checks</title>
+<style>#styled { color: rgb(0, 0, 255); width: 120px; } .pad { padding-left: 10px; }</style>
+</head>
+<body style="margin:0">
+<div id="root" class="a b" data-user-id="42" title="the root">
+  <p id="p1" class="para">One <b>bold</b> word</p>
+  <p id="p2" class="para">Two</p>
+  <ul id="ul"><li>a</li><li class="x">b</li><li>c</li></ul>
+  <a id="link" href="sub/page.html?q=1#top">link</a>
+  <img id="pic" src="red.png" alt="red">
+</div>
+<div id="styled" style="height: 30px">styled</div>
+<form id="form1" name="form1" action="done.html">
+  <input id="t1" name="who" value="Reimu">
+  <input id="c1" name="cb" type="checkbox" checked>
+  <input id="r1" name="r" type="radio" value="1" checked><input id="r2" name="r" type="radio" value="2">
+  <select id="s1" name="s"><option>first</option><option value="v2" selected>second</option><option>third</option></select>
+  <textarea id="ta" name="ta">some text</textarea>
+  <button id="b1" type="button">B</button>
+</form>
+<template id="tpl"><span class="in-template">t</span></template>
+<p id="out">running</p>
+<script>
+var passed = 0, failed = 0;
+function check(name, got, want) {
+  if (got === want || (got !== got && want !== want)) passed++;
+  else { failed++; console.error("FAIL", name, "got", JSON.stringify(got), "want", JSON.stringify(want)); }
+}
+function throws(name, fn, errName) {
+  try { fn(); failed++; console.error("FAIL", name, "did not throw"); }
+  catch (e) { if (errName && e.name !== errName) { failed++; console.error("FAIL", name, "threw", e.name, "want", errName); } else passed++; }
+}
+var $ = function (s) { return document.querySelector(s); };
+
+/* document */
+check("title", document.title, "DOM checks");
+check("readyState during parse", document.readyState, "loading");
+check("body", document.body.tagName, "BODY");
+check("head", document.head.localName, "head");
+check("documentElement", document.documentElement.nodeName, "HTML");
+check("documentElement lang", document.documentElement.getAttribute("lang"), "en");
+check("doc nodeType", document.nodeType, 9);
+check("defaultView", document.defaultView, window);
+check("window.document", window.document, document);
+check("currentScript", document.currentScript.tagName, "SCRIPT");
+check("URL is file", document.URL.indexOf("file:///"), 0);
+check("location.href", location.href, document.URL);
+check("location.protocol", location.protocol, "file:");
+check("location.pathname end", location.pathname.slice(-11), "js-dom.html");
+check("compatMode", document.compatMode, "CSS1Compat");
+check("characterSet", document.characterSet, "UTF-8");
+
+/* lookup */
+var root = document.getElementById("root");
+check("getElementById", root.id, "root");
+check("getElementById missing", document.getElementById("nope"), null);
+check("identity", document.getElementById("root"), root);
+check("querySelector", document.querySelector("#ul .x").textContent, "b");
+check("querySelectorAll length", document.querySelectorAll("p.para").length, 2);
+check("querySelectorAll forEach", (function () { var n = 0; document.querySelectorAll("li").forEach(function () { n++; }); return n; })(), 3);
+check("qsa item", document.querySelectorAll("li").item(2).textContent, "c");
+check("getElementsByTagName", document.getElementsByTagName("li").length, 3);
+check("getElementsByClassName", document.getElementsByClassName("para")[1].id, "p2");
+check("element querySelector", root.querySelector("b").textContent, "bold");
+check("matches", root.matches("div.a.b"), true);
+check("closest", document.querySelector("b").closest("div").id, "root");
+check("closest none", document.querySelector("b").closest("table"), null);
+throws("bad selector", function () { document.querySelector("p[["); }, "SyntaxError");
+check("getElementsByName", document.getElementsByName("who")[0].id, "t1");
+
+/* tree */
+var p1 = document.getElementById("p1");
+check("parentNode", p1.parentNode, root);
+check("parentElement", p1.parentElement.id, "root");
+check("firstChild text", p1.firstChild.nodeType, 3);
+check("firstChild data", p1.firstChild.data, "One ");
+check("childNodes length", p1.childNodes.length, 3);
+check("children", root.children.length, 5);
+check("firstElementChild", root.firstElementChild.id, "p1");
+check("lastElementChild", root.lastElementChild.id, "pic");
+check("nextElementSibling", p1.nextElementSibling.id, "p2");
+check("previousElementSibling", document.getElementById("p2").previousElementSibling.id, "p1");
+check("nodeName text", p1.firstChild.nodeName, "#text");
+check("ownerDocument", p1.ownerDocument, document);
+check("contains", root.contains(document.querySelector("b")), true);
+check("contains not", p1.contains(root), false);
+check("isConnected", p1.isConnected, true);
+check("textContent", p1.textContent, "One bold word");
+check("innerHTML", p1.innerHTML, "One <b>bold</b> word");
+check("outerHTML", document.getElementById("p2").outerHTML, "<p id=\"p2\" class=\"para\">Two</p>");
+check("instanceof HTMLElement", root instanceof HTMLElement, true);
+check("instanceof Element", root instanceof Element, true);
+check("instanceof Node", root instanceof Node, true);
+check("instanceof EventTarget", root instanceof EventTarget, true);
+check("text instanceof Text", p1.firstChild instanceof Text, true);
+check("input class", document.getElementById("t1") instanceof HTMLInputElement, true);
+check("compareDocumentPosition", p1.compareDocumentPosition(document.getElementById("p2")) & 4, 4);
+
+/* creating and changing */
+var d = document.createElement("DIV");
+check("createElement tagName", d.tagName, "DIV");
+check("createElement detached", d.parentNode, null);
+check("createElement not connected", d.isConnected, false);
+d.id = "made";
+d.className = "one two";
+d.appendChild(document.createTextNode("hello"));
+root.appendChild(d);
+check("appendChild", document.getElementById("made"), d);
+check("appended text", d.textContent, "hello");
+check("lastChild", root.lastElementChild, d);
+var first = document.createElement("span");
+root.insertBefore(first, root.firstChild);
+check("insertBefore", root.firstChild, first);
+check("removeChild returns", root.removeChild(first), first);
+check("removed", first.parentNode, null);
+throws("removeChild not a child", function () { p1.removeChild(d); });
+var frag = document.createDocumentFragment();
+frag.appendChild(document.createElement("i"));
+frag.appendChild(document.createElement("i"));
+d.appendChild(frag);
+check("fragment moved", d.getElementsByTagName("i").length, 2);
+check("fragment empty", frag.childNodes.length, 0);
+d.append("x", document.createElement("u"));
+check("append strings", d.lastChild.nodeName, "U");
+d.prepend("first ");
+check("prepend", d.firstChild.data, "first ");
+var c = d.cloneNode(true);
+check("cloneNode deep", c.querySelectorAll("i").length, 2);
+check("cloneNode shallow", d.cloneNode(false).childNodes.length, 0);
+check("clone id", c.id, "made");
+d.innerHTML = "<em class=\"e\">new</em> text<br>";
+check("innerHTML set", d.firstChild.tagName, "EM");
+check("innerHTML text", d.textContent, "new text");
+d.textContent = "plain <b>";
+check("textContent set", d.innerHTML, "plain &lt;b&gt;");
+d.insertAdjacentHTML("beforeend", "<span id=\"adj\">adj</span>");
+check("insertAdjacentHTML", document.getElementById("adj").parentNode, d);
+d.remove();
+check("remove()", document.getElementById("made"), null);
+var r1 = document.createElement("b"), r2 = document.createElement("i");
+root.appendChild(r1);
+r1.replaceWith(r2);
+check("replaceWith", r2.parentNode, root);
+root.replaceChild(r1, r2);
+check("replaceChild", r1.parentNode === root && r2.parentNode === null, true);
+r1.remove();
+throws("appendChild cycle", function () { p1.appendChild(root); });
+
+/* attributes */
+check("getAttribute", root.getAttribute("title"), "the root");
+check("getAttribute missing", root.getAttribute("nope"), null);
+root.setAttribute("data-x", "1");
+check("setAttribute", root.getAttribute("data-x"), "1");
+check("hasAttribute", root.hasAttribute("data-x"), true);
+root.removeAttribute("data-x");
+check("removeAttribute", root.hasAttribute("data-x"), false);
+check("toggleAttribute", root.toggleAttribute("hidden-flag"), true);
+root.toggleAttribute("hidden-flag");
+check("attributes", root.attributes.length, 4);
+check("dataset read", root.dataset.userId, "42");
+root.dataset.fooBar = "yes";
+check("dataset write", root.getAttribute("data-foo-bar"), "yes");
+check("dataset keys", Object.keys(root.dataset).join(","), "userId,fooBar");
+delete root.dataset.fooBar;
+check("dataset delete", root.hasAttribute("data-foo-bar"), false);
+throws("bad attribute name", function () { root.setAttribute("a b", "1"); });
+
+/* classList */
+check("classList", root.classList.length, 2);
+root.classList.add("c");
+check("classList add", root.className, "a b c");
+root.classList.remove("a");
+check("classList remove", root.className, "b c");
+check("classList toggle off", root.classList.toggle("b"), false);
+check("classList toggle on", root.classList.toggle("z"), true);
+check("classList contains", root.classList.contains("z"), true);
+check("classList force", root.classList.toggle("z", true), true);
+check("classList replace", root.classList.replace("z", "y"), true);
+check("classList value", root.classList.value, "c y");
+throws("classList empty", function () { root.classList.add(""); }, "SyntaxError");
+root.className = "a b";
+
+/* style */
+var st = document.getElementById("styled");
+check("style read", st.style.height, "30px");
+st.style.backgroundColor = "red";
+check("style write", st.style.backgroundColor, "red");
+check("style attribute", st.getAttribute("style").indexOf("background-color") >= 0, true);
+st.style.setProperty("margin-top", "4px");
+check("setProperty", st.style.getPropertyValue("margin-top"), "4px");
+st.style.removeProperty("margin-top");
+check("removeProperty", st.style.marginTop, "");
+check("computed color", getComputedStyle(st).color, "rgb(0, 0, 255)");
+check("computed width", getComputedStyle(st).width, "120px");
+st.classList.add("pad");
+check("computed after class", getComputedStyle(st).paddingLeft, "10px");
+st.classList.remove("pad");
+st.style.width = "300px";
+check("computed after style", getComputedStyle(st).width, "300px");
+check("offsetWidth", st.offsetWidth, 300);
+check("offsetHeight", st.offsetHeight, 30);
+var rect = st.getBoundingClientRect();
+check("rect width", rect.width, 300);
+check("rect right", rect.right, rect.left + 300);
+st.style.display = "none";
+check("display none", st.offsetWidth, 0);
+st.style.display = "";
+
+/* forms */
+var t1 = document.getElementById("t1");
+check("input value", t1.value, "Reimu");
+t1.value = "Marisa";
+check("input value set", t1.value, "Marisa");
+check("defaultValue", t1.defaultValue, "Reimu");
+check("input type", t1.type, "text");
+check("input name", t1.name, "who");
+check("input form", t1.form.id, "form1");
+var c1 = document.getElementById("c1");
+check("checked", c1.checked, true);
+c1.checked = false;
+check("checked set", c1.checked, false);
+check("defaultChecked", c1.defaultChecked, true);
+document.getElementById("r2").checked = true;
+check("radio group", document.getElementById("r1").checked, false);
+var s1 = document.getElementById("s1");
+check("selectedIndex", s1.selectedIndex, 1);
+check("select value", s1.value, "v2");
+check("options", s1.options.length, 3);
+check("option text value", s1.options[0].value, "first");
+s1.value = "third";
+check("select value set", s1.selectedIndex, 2);
+s1.selectedIndex = 0;
+check("selectedIndex set", s1.value, "first");
+s1.add(new Option("fourth", "v4"));
+check("new Option", s1.options[3].value, "v4");
+check("textarea value", document.getElementById("ta").value, "some text");
+document.getElementById("ta").value = "changed";
+check("textarea set", document.getElementById("ta").value, "changed");
+var form = document.forms.form1;
+check("document.forms named", form.id, "form1");
+check("form.elements", form.elements.length, 7);
+check("form.elements named", form.elements.who, t1);
+check("form action", form.action.slice(-9), "done.html");
+check("form method", form.method, "get");
+t1.value = "";
+t1.required = true;
+check("validity", t1.validity.valueMissing, true);
+check("checkValidity", t1.checkValidity(), false);
+t1.value = "x";
+check("checkValidity ok", t1.checkValidity(), true);
+
+/* links and pictures */
+var link = document.getElementById("link");
+check("a.href resolved", link.href.indexOf("file:///") === 0 && link.href.slice(-21), "sub/page.html?q=1#top");
+check("a.search", link.search, "?q=1");
+check("a.hash", link.hash, "#top");
+check("img.src", document.getElementById("pic").src.slice(-7), "red.png");
+check("img.alt", document.getElementById("pic").alt, "red");
+
+/* URL and URLSearchParams */
+var u = new URL("b/c?x=1&y=two+words#h", "http://example.org/a/");
+check("URL href", u.href, "http://example.org/a/b/c?x=1&y=two+words#h");
+check("URL parts", [u.protocol, u.host, u.pathname, u.search, u.hash, u.origin].join(" "), "http: example.org /a/b/c ?x=1&y=two+words #h http://example.org");
+check("searchParams", u.searchParams.get("y"), "two words");
+u.searchParams.set("z", "a&b");
+check("searchParams update", u.search, "?x=1&y=two+words&z=a%26b");
+u.hash = "";
+check("URL hash set", u.href, "http://example.org/a/b/c?x=1&y=two+words&z=a%26b");
+check("URLSearchParams", new URLSearchParams({ a: "1", b: "x y" }).toString(), "a=1&b=x+y");
+check("URLSearchParams string", new URLSearchParams("?q=%E3%81%82&q=2").getAll("q").join(","), "あ,2");
+throws("bad URL", function () { new URL("not a url"); }, "TypeError");
+check("URL.canParse", URL.canParse("/x", "https://h/"), true);
+check("URL relative to the page", new URL("x.html", document.baseURI).href.slice(-6), "x.html");
+
+/* template */
+check("template content", document.getElementById("tpl").content.firstChild.className, "in-template");
+check("template not in doc", document.querySelector(".in-template"), null);
+
+/* events */
+var order = [];
+root.addEventListener("ping", function (e) { order.push("root-bubble"); });
+root.addEventListener("ping", function (e) { order.push("root-capture"); }, true);
+p1.addEventListener("ping", function (e) { order.push("target:" + e.eventPhase + ":" + (e.target === p1) + ":" + (e.currentTarget === p1)); });
+document.addEventListener("ping", function () { order.push("document"); });
+window.addEventListener("ping", function () { order.push("window"); });
+var r = p1.dispatchEvent(new CustomEvent("ping", { bubbles: true, cancelable: true, detail: 7 }));
+check("event order", order.join(","), "root-capture,target:2:true:true,root-bubble,document,window");
+check("dispatch result", r, true);
+order = [];
+p1.addEventListener("halt", function (e) { e.stopPropagation(); e.preventDefault(); order.push("p1"); });
+root.addEventListener("halt", function () { order.push("root"); });
+check("preventDefault result", p1.dispatchEvent(new Event("halt", { bubbles: true, cancelable: true })), false);
+check("stopPropagation", order.join(","), "p1");
+var once = 0;
+p1.addEventListener("one", function () { once++; }, { once: true });
+p1.dispatchEvent(new Event("one"));
+p1.dispatchEvent(new Event("one"));
+check("once", once, 1);
+var removed = 0, fn = function () { removed++; };
+p1.addEventListener("rm", fn);
+p1.removeEventListener("rm", fn);
+p1.dispatchEvent(new Event("rm"));
+check("removeEventListener", removed, 0);
+var handled = null;
+p1.onclick = function (e) { handled = e.type; };
+p1.click();
+check("onclick property", handled, "click");
+p1.onclick = null;
+p1.setAttribute("onpoke", "this.setAttribute(\"data-poked\", event.type)");
+p1.dispatchEvent(new Event("poke"));
+check("handler attribute", p1.getAttribute("data-poked"), "poke");
+var errorsBefore = 0;
+p1.addEventListener("bad", function () { throw new Error("listener error (expected)"); });
+p1.addEventListener("bad", function () { errorsBefore++; });
+p1.dispatchEvent(new Event("bad"));
+check("a throwing listener does not stop the others", errorsBefore, 1);
+var ev = document.createEvent("Event");
+ev.initEvent("legacy", true, true);
+check("createEvent", ev.type, "legacy");
+
+/* window */
+check("innerWidth", window.innerWidth > 0, true);
+check("navigator", typeof navigator.userAgent, "string");
+check("btoa", btoa("Gensokyo"), "R2Vuc29reW8=");
+check("atob", atob("R2Vuc29reW8="), "Gensokyo");
+check("matchMedia", matchMedia("(min-width: 100px)").matches, true);
+check("matchMedia max", matchMedia("(max-width: 100px)").matches, false);
+check("performance.now", typeof performance.now(), "number");
+check("self", self, window);
+check("setTimeout id", typeof setTimeout(function () {}, 1000), "number");
+
+/* async: microtasks, timers, DOMContentLoaded, load */
+var asyncDone = [];
+Promise.resolve().then(function () { asyncDone.push("microtask"); });
+queueMicrotask(function () { asyncDone.push("queueMicrotask"); });
+setTimeout(function (a, b) { asyncDone.push("timeout:" + a + b); }, 0, "x", "y");
+var tid = setTimeout(function () { asyncDone.push("cleared timer ran"); }, 0);
+clearTimeout(tid);
+document.addEventListener("DOMContentLoaded", function () {
+  asyncDone.push("DOMContentLoaded:" + document.readyState);
+  check("parsed to the end", document.getElementById("late") !== null, true);
+});
+window.addEventListener("load", function () {
+  asyncDone.push("load:" + document.readyState);
+  /* MutationObserver (after the parse: the engine reports the changes scripts make once the page is parsed) */
+  var muts = [], p2 = document.getElementById("p2"), seenBy = null;
+  var mo = new MutationObserver(function (records, obs) {
+    seenBy = obs;
+    records.forEach(function (r) {
+      muts.push(r.type + ":" + (r.attributeName || "") + ":" + r.addedNodes.length + "/" + r.removedNodes.length + ":" + (r.oldValue === null ? "-" : r.oldValue));
+    });
+  });
+  mo.observe(p2, { attributes: true, attributeOldValue: true, childList: true, characterData: true, subtree: true });
+  p2.setAttribute("data-m", "1");
+  p2.setAttribute("DATA-M", "2");
+  p2.appendChild(document.createElement("i"));
+  p2.firstChild.data = "Zwei";
+  p2.removeChild(p2.lastChild);
+  document.getElementById("p1").setAttribute("data-elsewhere", "x");
+  var filtered = [], mo2 = new MutationObserver(function (records) { records.forEach(function (r) { filtered.push(r.attributeName); }); });
+  mo2.observe(p2, { attributeFilter: ["title"] });
+  p2.setAttribute("title", "t");
+  p2.setAttribute("lang", "en");
+  check("records wait for a microtask", muts.length, 0);
+  var gone = new MutationObserver(function () { muts.push("disconnected observer called"); });
+  gone.observe(p2, { attributes: true });
+  p2.setAttribute("data-z", "1");
+  gone.disconnect();
+  throws("observe without what", function () { mo.observe(p2, {}); }, "TypeError");
+  setTimeout(function () {
+    check("mutation records", muts.join(" "), "attributes:data-m:0/0:- attributes:data-m:0/0:1 childList::1/0:- characterData::0/0:- childList::0/1:- " +
+          "attributes:title:0/0:- attributes:lang:0/0:- attributes:data-z:0/0:-");
+    check("observer argument", seenBy, mo);
+    check("attributeFilter", filtered.join(","), "title");
+    mo.disconnect();
+    mo2.disconnect();
+    var seen = asyncDone.join(",");
+    check("microtasks first", asyncDone.slice(0, 2).join(","), "microtask,queueMicrotask");
+    check("DOMContentLoaded before load", seen.indexOf("DOMContentLoaded:interactive") >= 0 && seen.indexOf("DOMContentLoaded") < seen.indexOf("load:complete"), true);
+    check("timer with arguments", seen.indexOf("timeout:xy") >= 0, true);
+    check("cleared timer", seen.indexOf("cleared") < 0, true);
+    document.getElementById("out").textContent = failed ? "FAILED " + failed : "PASSED " + passed;
+    console.log(failed ? "DOM checks: " + failed + " failed, " + passed + " passed" : "DOM checks: all " + passed + " passed");
+  }, 10);
+});
+</script>
+<p id="late">parsed after the script</p>
+</body></html>

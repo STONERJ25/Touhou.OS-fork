@@ -1,7 +1,8 @@
 /*
  * Calendar time with POSIX time zones.
  *
- * The zone comes from $TZ, else the first line of /etc/timezone, else UTC. The format is the POSIX one:
+ * The zone comes from $TZ, else the first line of /Hakurei/etc/timezone (TouhouOS's own setting: a distribution's /etc/timezone holds a
+ * zone name such as Europe/Berlin, which this code does not read), else UTC. The format is the POSIX one:
  *     NAME offset [DSTNAME [offset] [,start[/time],end[/time]]]
  * with the offset as hours (and optional :minutes) WEST of Greenwich, and rules like M3.2.0 (month 3, second Sunday).
  * Examples:  UTC    JST-9    EST5EDT,M3.2.0,M11.1.0    CET-1CEST,M3.5.0,M10.5.0/3
@@ -14,6 +15,7 @@
 #include <stdlib.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <syspaths.h>
 
 static const char *const wday_names[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
 static const char *const mon_names[] = { "January", "February", "March", "April", "May", "June", "July", "August",
@@ -138,7 +140,7 @@ static void zone_load(void) {
     const char *tz = getenv("TZ");
     char buf[96];
     if (!tz || !*tz) {
-        int fd = open("/etc/timezone", O_RDONLY);
+        int fd = open(GAP_TIMEZONE, O_RDONLY);
         if (fd >= 0) {
             ssize_t n = read(fd, buf, sizeof buf - 1);
             close(fd);

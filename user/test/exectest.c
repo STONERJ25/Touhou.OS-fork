@@ -1,6 +1,6 @@
 /* exectest: execve's limits as seen from user space (docs/HARDENING.md).
  *
- * Run by tests/case_hardening.py as /usr/lib/kernel-tests/exectest. The program execs itself with argument lists of every
+ * Run by tests/case_hardening.py as /ScarletDevilMansion/lib/kernel-tests/exectest. The program execs itself with argument lists of every
  * shape; the copy that comes out the other end (--child) checks that everything arrived intact. Limits (kernel/include/process.h):
  * 32768 entries per vector, 128 KiB per string (NUL included), 512 KiB for all strings plus their pointers; E2BIG beyond that. */
 #include <stdio.h>
@@ -15,7 +15,7 @@
 #define MAX_ARGS   32768
 #define MAX_STRING (128 * 1024)
 
-static const char *g_self = "/usr/lib/kernel-tests/exectest";
+static const char *g_self = "/ScarletDevilMansion/lib/kernel-tests/exectest";
 static int g_fail;
 
 #define CHECK(cond) do { if (!(cond)) { printf("  FAIL %s:%d: %s (errno %d)\n", __FILE__, __LINE__, #cond, errno); g_fail++; } } while (0)
@@ -239,7 +239,7 @@ static void test_args_plus_env(void) {
 
 /* NULL vectors, pointers into nowhere */
 static void test_odd_pointers(void) {
-    int rc = run_prog("/bin/hello", NULL, NULL);                                /* argc == 0 is legal; hello may do what it likes about it */
+    int rc = run_prog("/ScarletDevilMansion/bin/hello", NULL, NULL);                                /* argc == 0 is legal; hello may do what it likes about it */
     printf("exectest: NULL argv and envp -> %d\n", rc);
     CHECK(rc < 200 || rc >= 300);                                               /* it started: not an exec error */
 

@@ -42,8 +42,8 @@ class ClientGuest(Guest):
         out, rc = self.run(f"ssh-keygen -q -t ed25519 -N '{passphrase}' -C 'test key {name}' -f /tmp/{name}")
         assert rc == 0, out
         if authorize:
-            self.run("mkdir -p /etc/ssh/authorized_keys")
-            self.run(f"cat /tmp/{name}.pub >> /etc/ssh/authorized_keys/marisa; chmod 644 /etc/ssh/authorized_keys/marisa")
+            self.run("mkdir -p /Hakurei/etc/ssh/authorized_keys")
+            self.run(f"cat /tmp/{name}.pub >> /Hakurei/etc/ssh/authorized_keys/marisa; chmod 644 /Hakurei/etc/ssh/authorized_keys/marisa")
 
     def ssh(self, args, timeout=120, kh="/tmp/kh", batch=True):
         """Runs `ssh ARGS` in the guest (no config file; known_hosts in `kh`; BatchMode unless batch=False) and returns (output, status). The kernel log lines
@@ -298,7 +298,7 @@ def sshclient_keygen_keyscan_and_passphrases():
         out, rc = g.run("ssh-keygen -l -f /tmp/pk")                                         # the private file's public half needs no passphrase
         assert shown_fp in out, out
 
-        g.run("mkdir -p /etc/ssh/authorized_keys; cat /tmp/pk.pub >> /etc/ssh/authorized_keys/marisa; chmod 644 /etc/ssh/authorized_keys/marisa")
+        g.run("mkdir -p /Hakurei/etc/ssh/authorized_keys; cat /tmp/pk.pub >> /Hakurei/etc/ssh/authorized_keys/marisa; chmod 644 /Hakurei/etc/ssh/authorized_keys/marisa")
         g.run("ssh-keygen -q -t ed25519 -N '' -f /tmp/unlisted")
         vm = g.vm
         base = "ssh -F /dev/null -o UserKnownHostsFile=/tmp/kh -o StrictHostKeyChecking=accept-new -o PasswordAuthentication=no -i /tmp/unlisted -i /tmp/pk marisa@127.0.0.1"

@@ -1,6 +1,6 @@
 """docs/COMPAT.md, "A Linux-shaped /proc": a program of the Linux personality sees /proc as proc(5) describes it, a native program sees the native /proc it always saw.
 
-Two kinds of test. The facts about the formats come from tests/linux/src/proc_probe.c (static, and as a dynamic PIE from the Linux root): it reads /proc/self/stat, status, statm, cmdline,
+Two kinds of test. The facts about the formats come from tests/linux/src/proc_probe.c (static, and as a dynamic PIE of the distribution): it reads /proc/self/stat, status, statm, cmdline,
 environ, maps, smaps, limits, mountinfo, the links, fd, task, a child process, /proc/stat, uptime, loadavg, meminfo, cpuinfo, /proc/sys ... and prints one line per fact, with no number
 that differs between machines, so its output on TouhouOS must equal the stored output of a real Linux (tools/linux-oracle.py). Then the real procps and util-linux programs of the Linux
 root (ps, free, uptime, pidof, pgrep, pkill, top, vmstat, nproc, lscpu, kill) are run in the guest and their output is checked by shape: the headers, the columns, plausible numbers, the
@@ -23,14 +23,15 @@ from case_linux_exec import Guest, golden_run
 def linux_proc_probe_matches_linux():
     """proc_probe reads the Linux view of /proc (the stat, status, statm, cmdline, environ, comm, maps and smaps of itself, a thread and a child that sleeps and then is a zombie, limits,
     mountinfo, the links self, thread-self, exe, cwd, root, fd and fdinfo, /proc/stat, uptime, loadavg, meminfo, cpuinfo, version, filesystems, partitions and /proc/sys/...) and says for
-    each fact whether it holds: the same lines as the stored output of a real Linux, as a static program without a Linux root, with the root mounted, and as a dynamic one started by name"""
+    each fact whether it holds: the same lines as the stored output of a real Linux, as a static program without a distribution, with the distribution in /, and as a dynamic one
+    started by name"""
     if skip_reason():
         print("SKIP:", skip_reason())
         return
     with Guest("t-linux-proc-probe", ["proc_probe", "dyn_proc_probe"], late_root=True) as w:
-        golden_run(w, "proc_probe", "FOO=bar linux /tmp/proc_probe alpha beta", timeout=240)          # real paths: no Linux root is mounted yet
+        golden_run(w, "proc_probe", "FOO=bar linux /tmp/proc_probe alpha beta", timeout=240)          # no distribution installed yet
         w.mount_root()
-        golden_run(w, "proc_probe", "FOO=bar linux /tmp/proc_probe alpha beta", timeout=240)          # the same program inside the Linux root
+        golden_run(w, "proc_probe", "FOO=bar linux /tmp/proc_probe alpha beta", timeout=240)          # the same program with the distribution in / (one tree: nothing changes)
         golden_run(w, "dyn_proc_probe", "FOO=bar /tmp/dyn_proc_probe alpha beta", timeout=240)        # dynamically linked, and started from the native shell by its name
 
 
@@ -92,7 +93,9 @@ def linux_proc_procps_programs():
         print("SKIP:", skip_reason())
         return
     with Guest("t-linux-proc-procps", []) as w:
-        sh = "linux /bin/sh -c"
+        # the shell gets the PATH a Linux login has: started from the native shell it would inherit TouhouOS's, which finds TouhouOS's pidof, sleep and pkill first
+        # (docs/UNIFIED_ROOT.md, "PATH across personalities"), and this test is about the distribution's procps
+        sh = "linux /usr/bin/env PATH=/usr/bin:/bin /bin/sh -c"
         problems = []
 
         def check(what, cond, shown):

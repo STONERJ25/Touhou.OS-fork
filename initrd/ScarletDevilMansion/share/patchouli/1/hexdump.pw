@@ -13,7 +13,7 @@ Runs of identical sixteen-byte lines are replaced by a single `*`.
     The canonical layout. It is the only layout there is, so the option changes nothing; it is accepted because everyone types it.
 
 # EXAMPLES
-    hexdump -C /bin/hello | head
+    hexdump -C /ScarletDevilMansion/bin/hello | head
     echo "gensokyo" | hexdump -C
 
 # SEE ALSO

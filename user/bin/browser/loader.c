@@ -49,6 +49,16 @@ typedef struct BrFetch {
     int stop;                        /* why our callback stopped libhttp: 0, or a BR_E_* */
     HttpResult *hr;                  /* the worker's own result, read by its callbacks */
     pthread_t thread;
+    /* the request (brl_start_req) */
+    char *method, *headers;
+    uint8_t *body;
+    size_t body_len;
+    char *origin, *cors_origin, *cookie_origin, *site;
+    bool cookies, cross_site, top_level, keep_headers;
+    HttpUrl cur;                     /* the URL being asked right now (a redirect changes it): Set-Cookie fields belong to it */
+    bool cur_get;                    /* ... and whether its method is GET */
+    char *resp_headers;              /* the final response's fields, when kept */
+    size_t resp_len, resp_cap;
 } BrFetch;
 
 struct BrLoader {
@@ -58,6 +68,8 @@ struct BrLoader {
     int running;
     int pipefd[2];
     bool wake_pending;
+    pthread_mutex_t jar_lock;        /* the jar has a lock of its own: a worker holds it only for a moment, never with `lock` */
+    HttpCookieJar *jar;
 };
 
 /* what the workers share across loaders: the name resolver's cache (libc keeps it without a lock) and the root store */
@@ -96,6 +108,14 @@ static void unlink_fetch(BrLoader *l, BrFetch *f) {
     for (BrFetch **pp = &l->list; *pp; pp = &(*pp)->next)
         if (*pp == f) { *pp = f->next; break; }
     free_chunks(f);
+    free(f->method);
+    free(f->headers);
+    free(f->body);
+    free(f->origin);
+    free(f->cors_origin);
+    free(f->cookie_origin);
+    free(f->site);
+    free(f->resp_headers);
     free(f);
 }
 
@@ -146,7 +166,7 @@ static void headers_locked(BrFetch *f) {
 static void pump_locked(BrLoader *l);
 static void *worker(void *arg);
 
-static int priority(const BrFetch *f) { return f->kind == BR_F_MAIN ? 0 : (f->kind == BR_F_STYLE || f->kind == BR_F_SCRIPT) ? 1 : 2; }
+static int priority(const BrFetch *f) { return f->kind == BR_F_MAIN ? 0 : (f->kind == BR_F_STYLE || f->kind == BR_F_SCRIPT || f->kind == BR_F_FETCH) ? 1 : 2; }
 
 /* starts waiting fetches while threads are free: the best class first, oldest first inside it */
 static void pump_locked(BrLoader *l) {
@@ -196,7 +216,10 @@ BrLoader *brl_new(void) {
     BrLoader *l = calloc(1, sizeof *l);
     if (!l) return NULL;
     pthread_mutex_init(&l->lock, NULL);
-    if (pipe(l->pipefd) != 0) { free(l); return NULL; }
+    pthread_mutex_init(&l->jar_lock, NULL);
+    l->jar = http_jar_new();
+    if (!l->jar) { free(l); return NULL; }
+    if (pipe(l->pipefd) != 0) { http_jar_free(l->jar); free(l); return NULL; }
     for (int i = 0; i < 2; i++) fcntl(l->pipefd[i], F_SETFL, fcntl(l->pipefd[i], F_GETFL, 0) | O_NONBLOCK);
     l->next_id = 1;
     return l;
@@ -216,6 +239,7 @@ void brl_free(BrLoader *l) {
     while (l->list) unlink_fetch(l, l->list);
     close(l->pipefd[0]);
     close(l->pipefd[1]);
+    http_jar_free(l->jar);
     free(l);
 }
 
@@ -230,6 +254,16 @@ void brl_drain(BrLoader *l) {
 }
 
 uint32_t brl_start(BrLoader *l, const char *url, BrFetchKind kind, unsigned gen, size_t max_bytes) {
+    BrRequest rq;
+    memset(&rq, 0, sizeof rq);
+    rq.cookies = true;                                           /* the browser's own requests: same-site, with cookies */
+    rq.top_level = kind == BR_F_MAIN;
+    return brl_start_req(l, url, kind, gen, max_bytes, &rq);
+}
+
+static char *dup_or_null(const char *s) { return s ? strdup(s) : NULL; }
+
+uint32_t brl_start_req(BrLoader *l, const char *url, BrFetchKind kind, unsigned gen, size_t max_bytes, const BrRequest *rq) {
     if (!url || strlen(url) >= BR_MAX_URL) return 0;
     BrFetch *f = calloc(1, sizeof *f);
     if (!f) return 0;
@@ -239,6 +273,27 @@ uint32_t brl_start(BrLoader *l, const char *url, BrFetchKind kind, unsigned gen,
     f->max_bytes = max_bytes ? max_bytes : BR_MAX_SUB_BYTES;
     snprintf(f->url, sizeof f->url, "%s", url);
     snprintf(f->res.url, sizeof f->res.url, "%s", url);
+    if (rq) {
+        f->method = dup_or_null(rq->method);
+        f->headers = dup_or_null(rq->headers);
+        f->origin = dup_or_null(rq->origin);
+        f->cors_origin = dup_or_null(rq->cors_origin);
+        f->cookie_origin = dup_or_null(rq->cookie_origin);
+        f->site = dup_or_null(rq->site);
+        if (rq->body && rq->body_len) {
+            f->body = malloc(rq->body_len);
+            if (f->body) { memcpy(f->body, rq->body, rq->body_len); f->body_len = rq->body_len; }
+        }
+        f->cookies = rq->cookies;
+        f->cross_site = rq->cross_site;
+        f->top_level = rq->top_level;
+        f->keep_headers = rq->keep_headers;
+        if ((rq->method && !f->method) || (rq->headers && !f->headers) || (rq->origin && !f->origin) || (rq->cors_origin && !f->cors_origin) ||
+            (rq->cookie_origin && !f->cookie_origin) || (rq->site && !f->site) || (rq->body && rq->body_len && !f->body)) {
+            free(f->method); free(f->headers); free(f->origin); free(f->cors_origin); free(f->cookie_origin); free(f->site); free(f->body); free(f);
+            return 0;
+        }
+    }
     pthread_mutex_lock(&l->lock);
     f->id = l->next_id++;
     f->next = l->list;
@@ -302,6 +357,38 @@ uint8_t *brl_take_data(BrLoader *l, uint32_t id, size_t *len) {
     }
     pthread_mutex_unlock(&l->lock);
     return buf;
+}
+
+char *brl_take_headers(BrLoader *l, uint32_t id) {
+    char *h = NULL;
+    pthread_mutex_lock(&l->lock);
+    BrFetch *f = find_locked(l, id);
+    if (f && f->resp_headers) { h = f->resp_headers; f->resp_headers = NULL; f->resp_len = f->resp_cap = 0; }
+    pthread_mutex_unlock(&l->lock);
+    return h;
+}
+
+/* ---------------------------------------------------------------- the cookie jar (its own lock) */
+
+char *brl_cookie_get(BrLoader *l, const char *url) {
+    HttpUrl u;
+    if (http_url_parse(url, &u) != 0) return strdup("");             /* file:, data:, about: pages keep no cookies */
+    char *buf = malloc(16384);
+    if (!buf) return NULL;
+    HttpCookieContext cx = { 1, 0, 0 };                              /* a script: HttpOnly cookies stay hidden */
+    pthread_mutex_lock(&l->jar_lock);
+    http_jar_header_ctx(l->jar, &u, (int64_t)time(NULL), &cx, buf, 16384);
+    pthread_mutex_unlock(&l->jar_lock);
+    return buf;
+}
+
+void brl_cookie_set(BrLoader *l, const char *url, const char *cookie) {
+    HttpUrl u;
+    if (!cookie || http_url_parse(url, &u) != 0) return;
+    HttpCookieContext cx = { 1, 0, 0 };
+    pthread_mutex_lock(&l->jar_lock);
+    http_jar_set_ctx(l->jar, &u, cookie, (int64_t)time(NULL), &cx);
+    pthread_mutex_unlock(&l->jar_lock);
 }
 
 void brl_release(BrLoader *l, uint32_t id) {
@@ -617,13 +704,77 @@ static void on_status(void *ctx, int status, const char *reason) {
     (void)reason;
     BrFetch *f = ctx;
     if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) dns_lock(f);
+    if (f->keep_headers) {                                           /* a new response: only the final one's fields are kept */
+        pthread_mutex_lock(&f->l->lock);
+        f->resp_len = 0;
+        if (f->resp_headers) f->resp_headers[0] = 0;
+        pthread_mutex_unlock(&f->l->lock);
+    }
+}
+
+/* Whether the cookies go with the request to u (and its Set-Cookie fields count), and as what (RFC 6265bis 5.2): the request is
+ * cross-site when u is not same-site with the page that asks; a top-level navigation with GET takes Lax cookies across sites. */
+static bool cookie_context(const BrFetch *f, const HttpUrl *u, bool get, HttpCookieContext *cx) {
+    if (!f->cookies) return false;
+    if (f->cookie_origin) {                                          /* credentials "same-origin": none for another origin */
+        char o[300];
+        br_origin_http(u, o, sizeof o);
+        if (strcmp(o, f->cookie_origin)) return false;
+    }
+    cx->script = 0;
+    cx->cross_site = f->site ? !br_same_site_http(f->site, u) : f->cross_site;
+    cx->top_level_get = f->top_level && get;
+    return true;
+}
+
+/* before each request (the first and every redirect's): the jar's cookies for that URL and the page's Origin */
+static void on_request(void *ctx, const HttpUrl *url, const char *method, char *extra, size_t cap) {
+    BrFetch *f = ctx;
+    f->cur = *url;
+    f->cur_get = method && !strcmp(method, "GET");
+    size_t n = strlen(extra);
+    HttpCookieContext cx;
+    if (cookie_context(f, url, f->cur_get, &cx)) {
+        char cookie[4096];
+        pthread_mutex_lock(&f->l->jar_lock);
+        int k = http_jar_header_ctx(f->l->jar, url, (int64_t)time(NULL), &cx, cookie, sizeof cookie);
+        pthread_mutex_unlock(&f->l->jar_lock);
+        if (k > 0 && n + strlen(cookie) + 12 < cap) n += (size_t)snprintf(extra + n, cap - n, "Cookie: %s\r\n", cookie);
+    }
+    const char *origin = f->origin;
+    if (!origin && f->cors_origin) {                                 /* a CORS request that a redirect took to another origin */
+        char o[300];
+        br_origin_http(url, o, sizeof o);
+        if (strcmp(o, f->cors_origin)) origin = f->cors_origin;
+    }
+    if (origin && n + strlen(origin) + 12 < cap) snprintf(extra + n, cap - n, "Origin: %s\r\n", origin);
 }
 
 static int on_header(void *ctx, const char *name, const char *value) {
     BrFetch *f = ctx;
-    if (f->kind != BR_F_MAIN && strcasecmp(name, "Content-Length") == 0) {
+    if (f->kind != BR_F_MAIN && f->kind != BR_F_FETCH && strcasecmp(name, "Content-Length") == 0) {
         long long n = atoll(value);
         if (n > 0 && (unsigned long long)n > f->max_bytes) { f->stop = BR_E_TOO_BIG; return 1; }
+    }
+    HttpCookieContext cx;
+    if (strcasecmp(name, "Set-Cookie") == 0 && cookie_context(f, &f->cur, f->cur_get, &cx)) {
+        pthread_mutex_lock(&f->l->jar_lock);
+        http_jar_set_ctx(f->l->jar, &f->cur, value, (int64_t)time(NULL), &cx);
+        pthread_mutex_unlock(&f->l->jar_lock);
+    }
+    if (f->keep_headers) {
+        size_t add = strlen(name) + strlen(value) + 3;
+        pthread_mutex_lock(&f->l->lock);
+        if (f->resp_len + add + 1 <= 65536) {                        /* 64 KiB of fields at most, as libhttp reads */
+            if (f->resp_len + add + 1 > f->resp_cap) {
+                size_t nc = f->resp_cap ? f->resp_cap * 2 : 1024;
+                while (nc < f->resp_len + add + 1) nc *= 2;
+                char *nb = realloc(f->resp_headers, nc);
+                if (nb) { f->resp_headers = nb; f->resp_cap = nc; }
+            }
+            if (f->resp_len + add + 1 <= f->resp_cap) f->resp_len += (size_t)snprintf(f->resp_headers + f->resp_len, f->resp_cap - f->resp_len, "%s: %s\n", name, value);
+        }
+        pthread_mutex_unlock(&f->l->lock);
     }
     return 0;
 }
@@ -689,6 +840,17 @@ static int test_timeout_ms(void) {
     return v > 0 ? v : BR_TIMEOUT_MS;
 }
 
+/* a header line that starts with name (lower case, with its colon) in "Name: value\r\n" lines */
+static bool has_field(const char *lines, const char *name) {
+    size_t n = strlen(name);
+    for (const char *p = lines; p && *p;) {
+        if (strncasecmp(p, name, n) == 0) return true;
+        const char *nl = strchr(p, '\n');
+        p = nl ? nl + 1 : NULL;
+    }
+    return false;
+}
+
 static void fetch_http(BrFetch *f) {
     bool https = br_url_kind(f->url) == BR_URL_HTTPS;
     TlsConfig tc;
@@ -712,7 +874,13 @@ static void fetch_http(BrFetch *f) {
     o.tls = &tc;
     o.max_redirects = BR_MAX_REDIRECTS;
     o.timeout_ms = test_timeout_ms();
-    o.extra_headers = "Accept-Language: en\r\n";
+    char *extra = malloc((f->headers ? strlen(f->headers) : 0) + 32);
+    if (extra) sprintf(extra, "%s%s", has_field(f->headers, "accept-language:") ? "" : "Accept-Language: en\r\n", f->headers ? f->headers : "");
+    o.extra_headers = extra ? extra : "Accept-Language: en\r\n";
+    o.method = f->method;
+    o.body = f->body;
+    o.body_len = f->body_len;
+    o.on_request = on_request;
     o.on_body = on_body;
     o.on_status = on_status;
     o.on_header = on_header;
@@ -722,8 +890,10 @@ static void fetch_http(BrFetch *f) {
     dns_lock(f);
     int rc = http_get(f->url, &o, &hr);
     dns_unlock(f);
+    free(extra);
     pthread_mutex_lock(&f->l->lock);
     f->res.status = hr.status;
+    snprintf(f->res.reason, sizeof f->res.reason, "%s", hr.reason);
     snprintf(f->res.url, sizeof f->res.url, "%s", hr.url[0] ? hr.url : f->url);
     snprintf(f->res.content_type, sizeof f->res.content_type, "%s", hr.content_type);
     f->res.redirects = hr.redirects;

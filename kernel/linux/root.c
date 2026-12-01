@@ -1,7 +1,9 @@
 /*
- * The Linux root (docs/COMPAT.md, "The Linux root"). The model is chroot(2) as its manual page describes it, plus an overlay of five directories of the real system (the
- * design is ours; nothing of an implementation of Linux was read). A Linux distribution's files (the dynamic linker, the C library, /bin/ls, /etc/passwd ...) are third-party data that the
- * user provides: `linuxroot` unpacks an archive of them into a tmpfs mounted on /linux, and a Linux program started from a native one runs with that tree as its "/".
+ * A Linux root of its own on /linux (docs/COMPAT.md, "The Linux root on a disk"). The model is chroot(2) as its manual page describes it, plus an overlay of five directories
+ * of the real system (the design is ours; nothing of an implementation of Linux was read). A Linux distribution's files (the dynamic linker, the C library, /bin/ls ...) are
+ * third-party data that the user provides. Since phase 1B of docs/UNIFIED_ROOT.md (2026-11-30) `linuxroot` installs them into the system's own root and nothing is mounted
+ * on /linux, so linux_root_get() finds nothing and a Linux program runs in the real root like any other. What follows applies to a volume mounted on /linux by hand (a
+ * read-only ext4 Linux disk, docs/EXT4.md): a Linux program started from a native one then runs with that tree as its "/" (until phase 4 puts the whole root on ext4).
  *
  * The rules, all of them in this file or in resolve() of kernel/fs/vfs.c:
  *   - Process.root is the top of the tree (NULL: the real root). A lookup that a process makes with its credentials starts there; the kernel's own lookups do not.

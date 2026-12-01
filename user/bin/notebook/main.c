@@ -424,7 +424,7 @@ static void spawn_window(const char *path) {
         int nul = open("/dev/null", O_RDONLY);
         if (nul >= 0) { dup2(nul, 0); close(nul); }
         char *argv[3] = { "notebook", (char *)path, NULL };
-        execv("/bin/notebook", argv);
+        execv("/ScarletDevilMansion/bin/notebook", argv);
         _exit(127);
     }
     A.children++;

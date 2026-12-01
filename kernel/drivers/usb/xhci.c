@@ -309,9 +309,11 @@ static int wait_flag(Xhci *x, volatile bool *flag, u32 timeout_ms) {
     }
 }
 
-/* Sleeps for `ms`, keeping the event ring drained (other devices' reports must not wait for an enumeration). */
+/* Sleeps for `ms` by the uptime (measured, not counted in sleeps of a millisecond: see usb_msleep), keeping the event ring drained (other
+ * devices' reports must not wait for an enumeration). */
 static void x_sleep(Xhci *x, u32 ms) {
-    for (u32 i = 0; i < ms && !x->hc.dead; i++) {
+    u64 end = uptime_ms() + ms;
+    while (!x->hc.dead && uptime_ms() < end) {
         task_sleep_ms(1);
         x_pump(x);
     }
@@ -1023,8 +1025,10 @@ static void bios_handoff(Xhci *x) {
     if (val & LEGACY_BIOS_OWNED) {
         wr32(x->cap, off, val | LEGACY_OS_OWNED);
         bool ok = false;
-        for (int i = 0; i < 1000; i++) {                                // up to one second
+        u64 end = uptime_ms() + 1000;                                   // up to one second, by the clock (not a count of sleeps: see usb_msleep)
+        for (;;) {
             if (!(rd32(x->cap, off) & LEGACY_BIOS_OWNED)) { ok = true; break; }
+            if (uptime_ms() >= end) break;
             task_sleep_ms(1);
         }
         if (!ok) {

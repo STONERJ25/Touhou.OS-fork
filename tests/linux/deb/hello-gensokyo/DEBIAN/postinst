@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+echo "hello-gensokyo postinst: $1"
+if [ "$1" = configure ]; then
+    update-alternatives --install /usr/bin/gensokyo-greeting gensokyo-greeting /usr/bin/hello-gensokyo 50
+fi

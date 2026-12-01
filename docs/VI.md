@@ -1,6 +1,6 @@
 # vi: status and how to resume
 
-`vi` is a modal vi/vim-lite editor, installed as `/bin/vi` (`vim` and `view` are kappabox applets in
+`vi` is a modal vi/vim-lite editor, installed as `/ScarletDevilMansion/bin/vi` (`vim` and `view` are kappabox applets in
 `user/bin/kappabox/vilinks.c` that exec it; `view` starts read-only). Manual page: `share/patchouli/1/vi.pw`.
 `pnote` stays the default `$EDITOR`.
 

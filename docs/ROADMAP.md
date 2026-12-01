@@ -37,7 +37,8 @@ since 2026-11-03; see the project notes.)
 - [x] networking: NICs (virtio, e1000/e1000e, rtl8139 tested in QEMU; I217-I219 and rtl8168 written but never run on hardware), ARP/IP/UDP/TCP, DHCP/DNS, tools (docs/NETWORK.md)
 - [x] IPv6 beside IPv4 (2026-11-17, checked in QEMU only: link-local and SLAAC addresses with duplicate address detection, router advertisements with RDNSS, neighbour discovery, fragments and path MTU, ICMPv6, dual-stack AF_INET6 sockets, `getaddrinfo` with AAAA, `ping6`, `static6`; docs/NETWORK.md "IPv6")
 - [x] networking on the real PC: the Dell's I219 carries every update, ssh session and on-device check since 2026-10-25; IPv6 on the home LAN (2026-11-29: `fetch https://ipv6.google.com/`, `ping6`); IPv6 in libhttp (https to names and literals), ssh and the update tools ([NETWORK](NETWORK.md))
-- [ ] networking, next: MLD and DHCPv6 (an agent is on it since 2026-11-29), RTL8168 never run on hardware, SACK, a Kappa network panel
+- [x] networking, second round (2026-11-30): MLD reports, DHCPv6 (bound on the Dell's home router), deadlines for the TLS handshake and the headers of a download
+- [ ] networking, next: RTL8168 never run on hardware, SACK, IPv4 multicast, updates pulled as a stream, a Kappa network panel
 - [x] audio core: Intel HDA / AC97, mixer, `play`, `beep`, `volume`
 - [x] audio rest: generic HDA codec path walk, Jukebox, songs, `.mod` player, system sounds, panel volume (docs/AUDIO.md; the codec walk is verified in QEMU only)
 - [x] sound file formats: a FLAC decoder (RFC 9639), WAV in all its kinds, RF64, AIFF, AIFF-C, Sun .au; tags, seeking, gapless albums in the Jukebox (docs/AUDIO.md "Sound file formats"; FLAC verified against Microsoft's decoder and reference libFLAC)
@@ -51,18 +52,25 @@ since 2026-11-03; see the project notes.)
 - [ ] the remaining small tools (not started)
 - [x] C compiler `mcc` that runs on the OS and compiles itself (merged on `agent/selfhost`; see [SELFHOST.md](SELFHOST.md))
 - [x] read-only ext2/ext3/ext4 (`mount -t ext4 -o ro`), so a Linux disk or stick can be read and the Linux root can live on a disk instead of in RAM (docs/EXT4.md; checked in QEMU on generated images and under AddressSanitizer on the host, not yet on a real Linux disk)
-- [ ] ext4, next: a real Linux stick on the Dell, a hash-tree lookup for huge directories, journal replay in memory (read only), extended attributes and ACLs; writing stays out of scope
+- [x] ext4, second round (2026-11-30): hash-tree lookups for huge directories, journal replay in memory (the disk untouched), extended attributes and ACLs read (docs/EXT4.md)
+- [x] ext4 that writes, with a jbd2 journal (2026-12-01, phases 3a and 3b of [UNIFIED_ROOT](UNIFIED_ROOT.md)): randomized runs against Linux and e2fsck, crash cuts replayed to the last commit, an independent review fixed ([EXT4](EXT4.md))
+- [ ] ext4, next: lazy checkpoints, casefold directories, ACLs in permission checks, a Linux kernel mounting our volumes, a real Linux stick on the Dell
 - [x] consistency check of a dirty FAT volume at mount, an `fsck` tool (not yet run on real hardware) and a power-cut-safe FAT write order (docs/STORAGE.md)
 - [x] kernel hardening: syscall fuzzer fixes and larger `exec` limits (docs/HARDENING.md)
 - [x] kernel hardening, second round: SMAP, resource limits (`ulimit`), a reserve of pages and an OOM killer, a soft-lockup detector (docs/HARDENING.md; QEMU only, not yet on the Dell)
-- [ ] kernel hardening, next: a hard-lockup detector (an NMI from a performance counter), failure injection for allocations (the `ENOMEM` paths), limits on threads per user and on the memory pipes and sockets pin, the panic-screen cases that are left
+- [x] kernel hardening, third round (2026-11-30): failure injection for allocations (`failalloc=`), threads counted in a user's process limit, a per-user limit on the memory pipes and sockets pin, every descriptor held by a reference (docs/HARDENING.md)
+- [ ] kernel hardening, next: a hard-lockup detector (an NMI from a performance counter), fuzzing under failure injection, the panic-screen cases that are left
 - [x] install to an internal disk, so no stick is needed (the Dell's NVMe beside Windows, 2026-10-25, [INSTALL](INSTALL.md)); updates over the network with a fallback kernel: pushed ([UPDATE](UPDATE.md)), from far away through a jump host ([REMOTE_UPDATE](REMOTE_UPDATE.md)), and pulled by the machine itself from a signed folder (2026-11-29)
 - [ ] package format and `gapget`, text editor syntax colours for more languages
 
 ## Long term
+- [ ] **one tree for every personality**: a Linux distribution's root and Windows' `C:\` are the system's own root and homes, on an ext4 root that TouhouOS writes ([UNIFIED_ROOT](UNIFIED_ROOT.md); planned with the owner on 2026-11-30). Phases 1 to 4 done on 2026-12-01 in QEMU (the layout, the Windows view, ext4 with a journal, the OUTSIDEWORLD volume with bind mounts: `apt-get install` survives a restart); 1A and 1B also on the Dell; next: phase 5, the Dell's own OUTSIDEWORLD partition (the owner's go), a TouhouOS-side mkfs
 - [ ] SMP (the other cores are idle), IOAPIC/MSI instead of polling
 - [ ] Japanese text (a double-width bitmap font for kana and common kanji)
 - [ ] self-hosting toolchain: userland rebuilt by `make` + `mcc` + `mas` inside the OS is done; the kernel (needs named sections, a no-SSE mode and a kernel layout in `mld`) and the libraries other than libgap are not ([SELFHOST.md](SELFHOST.md))
 - [x] PC-98 emulator for the user's own game copies (see ASSETS.md): the five games run on its 386 model, TH01's first stage plays, and it is a desktop application ([PC98](PC98.md), [PC98_APP](PC98_APP.md)); next: the games played through on real hardware
-- [ ] Linux programs, next: a page cache that outlives the last close for disk files, the remaining calls of [COMPAT](COMPAT.md)
-- [ ] Windows programs, next: C++ exceptions and Microsoft's static C runtime, then graphical programs ([WINDOWS](WINDOWS.md))
+- [x] dpkg and apt in the Linux root (2026-12-01), real file locks shared with native programs, the owner's PATH rule across personalities
+- [ ] Linux programs, next: setuid for the distribution's programs (after a review of the credential calls), a page cache that outlives the last close for disk files, `PATH_MAX` 4096, the remaining calls of [COMPAT](COMPAT.md)
+- [x] Windows console programs built by others (2026-12-01): twelve real programs from the development PC run with Windows 11's output; C runtime start-up, consolidated unwinds, stack overflow ([WINDOWS](WINDOWS.md))
+- [ ] Windows programs, next: `CreateProcessW`, a built-in `msvcrt.dll`, a real C++ runtime's exceptions, then graphical programs
+- [x] JavaScript in the browser, `fetch`/XHR with CORS, cookies, `localStorage` (2026-12-01, [BROWSER](BROWSER.md)); next: modules, script navigation, persistent cookies

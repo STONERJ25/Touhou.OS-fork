@@ -13,7 +13,7 @@
  * `hvforce` on the kernel command line mounts read-write whatever the check says; `hvcheck=off` skips the check (a dirty volume is then
  * read-only, as before). The reports are kept for /proc/fatcheck.
  *
- * With `hvfsck=safe` the policy follows a check that found damage (-1, scan complete) with fat_repair_device(): the engine of /bin/fsck
+ * With `hvfsck=safe` the policy follows a check that found damage (-1, scan complete) with fat_repair_device(): the engine of /ScarletDevilMansion/bin/fsck
  * runs with FIX_SAFE (what `fsck -a` does, never a repair that costs a name or part of a file) on the unmounted volume, a second check
  * reads the volume again from the device, and the answer of that second check (0, 1, 2 or -1, with the same meaning as above) decides
  * the mount. Only a volume that came out of the first check as damaged is touched; harmless leftovers keep the path of verdict 2.

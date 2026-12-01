@@ -3,7 +3,7 @@
 #
 #   cd /ScarletDevilMansion/src && make              everything into $(OUT) (default /tmp/build)
 #   make OUT=/tmp/b2 libgap kappabox                 only those, somewhere else
-#   make install DESTDIR=/tmp/newroot                copy the programs to $(DESTDIR)/bin
+#   make install DESTDIR=/tmp/newroot                copy the programs to $(DESTDIR)$(BINDIR)
 #   make clean
 #
 # The libraries other than libgap (libkappa, libfairy, ...) and crt0.o come from the system root: rebuilding them is the same
@@ -13,11 +13,11 @@ SRC    := $(patsubst %/,%,$(dir $(abspath $(firstword $(MAKEFILE_LIST)))))
 ROOT   ?= /ScarletDevilMansion
 OUT    ?= /tmp/build
 DESTDIR ?=
-BINDIR ?= /bin
+BINDIR ?= /ScarletDevilMansion/bin
 
 CC      = mcc
 AR      = mar
-MAS    ?= /bin/mas
+MAS    ?= /ScarletDevilMansion/bin/mas
 
 # every library of the system root except libgap, which is rebuilt here: -lkappa -lfairy ...
 SYSLIBS := $(patsubst $(ROOT)/lib/lib%.a,-l%,$(filter-out $(ROOT)/lib/libgap.a,$(wildcard $(ROOT)/lib/lib*.a)))

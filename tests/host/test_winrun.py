@@ -342,5 +342,74 @@ class EdgeCases(Fixture):
         self.refused(b, "entry point")
 
 
+# ---------------------------------------------------------------------- phase 2 of docs/UNIFIED_ROOT.md: the Windows view (user/bin/winrun/paths.c)
+
+def build_pathtool():
+    OUT.mkdir(parents=True, exist_ok=True)
+    exe = OUT / "pathtool"
+    srcs = [REPO / "user" / "bin" / "winrun" / "paths.c", REPO / "tests" / "win" / "pathtool.c"]
+    deps = srcs + [REPO / "user" / "bin" / "winrun" / "winrun.h", REPO / "user" / "bin" / "winrun" / "pe.h"]
+    if exe.exists() and all(d.stat().st_mtime <= exe.stat().st_mtime for d in deps):
+        return exe
+    cc = shutil.which("gcc") or shutil.which("clang")
+    if not cc:
+        raise unittest.SkipTest("no C compiler")
+    # (-Wno-format-truncation: paths.c cuts its outputs to the caller's sizes with snprintf on purpose)
+    r = subprocess.run([cc, "-O1", "-g", "-std=gnu17", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-format-truncation", "-Werror", "-fsanitize=address,undefined",
+                        "-fno-sanitize-recover=all", "-I", str(REPO / "user" / "bin" / "winrun"), *map(str, srcs), "-o", str(exe)], capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError("build of pathtool failed:\n" + r.stdout + r.stderr)
+    return exe
+
+
+def pathtool(*args, cwd=None):
+    r = subprocess.run([str(build_pathtool()), *map(str, args)], capture_output=True, text=True, timeout=600, cwd=cwd)
+    assert r.returncode == 0, f"pathtool {args[:3]} failed (status {r.returncode}):\n{r.stdout[-3000:]}\n{r.stderr[-4000:]}"
+    return r.stdout
+
+
+class WindowsView(unittest.TestCase):
+    """paths.c on the host, under the address and undefined-behaviour sanitizers: GetFullPathName's 25 cases of the paths test program against what Windows 11
+    printed (the PATHS text of tests/case_windows.py), the two directions of the mapping, every byte value in a name, random round trips and random input"""
+
+    def test_full_paths_are_windows_11s(self):
+        import tempfile
+        text = (REPO / "tests" / "case_windows.py").read_text(encoding="utf-8")
+        block = re.search(r'\nPATHS = """(.*?)"""', text, re.S).group(1).encode("utf-8").decode("unicode_escape")
+        cases = re.findall(r"^full \[(.*)\]: \[(.*)\] length ok 1, part \[(.*)\]$", block, re.M)
+        self.assertEqual(len(cases), 25)
+        with tempfile.TemporaryDirectory() as tmp:
+            run_in = Path(tmp) / "pathsrun"                               # the directory's name is part of the output ("C:" gives its last component)
+            run_in.mkdir()
+            out = pathtool("full", *[c[0] for c in cases], cwd=run_in).splitlines()
+            cwd = "C:" + str(run_in).replace("/", "\\")
+            for (name, want, part), got in zip(cases, out):
+                with self.subTest(name):
+                    m = re.match(r"^\[(.*)\] part \[(.*)\]$", got)
+                    self.assertTrue(m, got)
+                    self.assertEqual((m.group(1).replace(cwd, "<cwd>", 1), m.group(2)), (want, part))
+
+    def test_both_directions(self):
+        pairs = [("/HumanVillage/reimu/x.txt", "C:\\Users\\reimu\\x.txt"), ("/ScarletDevilMansion/windows/ProgramData/a", "C:\\ProgramData\\a"),
+                 ("/ScarletDevilMansion/windows/system32", "C:\\Windows\\system32"), ("/opt/program-files-x86/App", "C:\\Program Files (x86)\\App"),
+                 ("/opt/program-files", "C:\\Program Files"), ("/opt/program-filesX", "C:\\opt\\program-filesX"), ("/", "C:\\"),
+                 ("/tmp/a:b/c.", "C:\\tmp\\a\uf03ab\\c\uf02e"), ("/HumanVillage", "C:\\Users")]
+        self.assertEqual(pathtool("win", *[p[0] for p in pairs]).splitlines(), [p[1] for p in pairs])
+        self.assertEqual(pathtool("native", *[p[1] for p in pairs]).splitlines(), [p[0] for p in pairs])
+        more = [("c:\\USERS\\Reimu", "/HumanVillage/Reimu"), ("C:/Program Files (x86)/a", "/opt/program-files-x86/a"), ("D:\\x", "error 3"),
+                ("\\\\server\\share\\x", "error 3"), ("nul", "device nul"), ("\\\\.\\COM1", "device COM1"), ("C:\\a\\b\\..\\c.", "/a/c"),
+                ("\\\\?\\C:\\Windows\\x", "/ScarletDevilMansion/windows/x"), ("/HumanVillage/reimu/../reimu/./n.txt", "/HumanVillage/reimu/n.txt")]
+        self.assertEqual(pathtool("native", *[p[0] for p in more]).splitlines(), [p[1] for p in more])
+
+    def test_every_byte_of_a_name(self):
+        self.assertEqual(pathtool("names").strip(), "names ok")
+
+    def test_random_round_trips(self):
+        self.assertEqual(pathtool("roundtrip", 7, 20000).strip(), "roundtrip ok")
+
+    def test_random_input_never_crashes(self):
+        self.assertEqual(pathtool("fuzz", 11, 20000).strip(), "fuzz ok")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -89,7 +89,7 @@ def selfhost_mmake_guest():
     with Qemu(cmdline="text", name="t-selfhost-mmake", esp=esp, mem="768M") as vm:
         vm.expect(USER_PROMPT, timeout=300)
         sh = Sh(vm)
-        out = sh.ok("make --version; mmake --version; ls -l /bin/make")
+        out = sh.ok("make --version; mmake --version; ls -l /ScarletDevilMansion/bin/make")
         assert out.count("mmake 0.1") == 2 and "make" in out and "mmake" in out.splitlines()[-1], f"step 1: {out}"
         sh.ok("cp -r /selfhost-test /tmp/p && cd /tmp/p")
         # the sources are dated 2000, the objects built below get today's time: nothing depends on how fast this PC is (file times are whole seconds)
@@ -154,7 +154,7 @@ def selfhost_rebuild_userland():
             log = sh.ok("grep -c '^mcc ' /tmp/make.log; grep -c ': error: ' /tmp/make.log; ls -l /tmp/build/lib /tmp/build/bin")
             assert "libgap.a" in log and "kappabox" in log and "mmake" in log and "mcc" in log, log
             assert log.splitlines()[1].strip() == "0", "mcc reported errors while building:\n" + sh.ok("grep ': error: ' /tmp/make.log | head")
-            out = sh.ok("grep -c '^/bin/mas ' /tmp/make.log; ls -l /tmp/build/bin/mas")
+            out = sh.ok("grep -c '^/ScarletDevilMansion/bin/mas ' /tmp/make.log; ls -l /tmp/build/bin/mas")
             assert out.splitlines()[0].strip() == "2" and "/tmp/build/bin/mas" in out, f"crt0 and setjmp should have been assembled by mas:\n{out}"
             # nothing left to do, and the right things rebuild when a source changes (the mtimes of tmpfs files decide)
             out = sh.ok("cd /ScarletDevilMansion/src && make OUT=/tmp/build libgap kappabox")
@@ -166,23 +166,23 @@ def selfhost_rebuild_userland():
             assert sum(1 for ln in todo if " -c " in ln) == 1, f"only string.o should be compiled again:\n{out}"
             assert any("libgap.a" in ln and "mar" in ln for ln in todo) and any("kappabox" in ln and "-nostdlib" in ln for ln in todo), out
             # install, and run the rebuilt programs
-            sh.ok("cd /ScarletDevilMansion/src && make OUT=/tmp/build install DESTDIR=/tmp/newroot > /tmp/install.log 2>&1; ls -l /tmp/newroot/bin", timeout=1500)
-            out = sh.ok("/tmp/newroot/bin/kappabox echo hello from the rebuilt kappabox | /tmp/newroot/bin/kappabox sed s/hello/greetings/")
+            sh.ok("cd /ScarletDevilMansion/src && make OUT=/tmp/build install DESTDIR=/tmp/newroot > /tmp/install.log 2>&1; ls -l /tmp/newroot/ScarletDevilMansion/bin", timeout=1500)
+            out = sh.ok("/tmp/newroot/ScarletDevilMansion/bin/kappabox echo hello from the rebuilt kappabox | /tmp/newroot/ScarletDevilMansion/bin/kappabox sed s/hello/greetings/")
             assert "greetings from the rebuilt kappabox" in out, out
-            out = sh.ok("printf 'b 2\\na 1\\n' | /tmp/newroot/bin/kappabox sort | /tmp/newroot/bin/kappabox awk '{print $2 $1}'")
+            out = sh.ok("printf 'b 2\\na 1\\n' | /tmp/newroot/ScarletDevilMansion/bin/kappabox sort | /tmp/newroot/ScarletDevilMansion/bin/kappabox awk '{print $2 $1}'")
             assert "1a" in out and "2b" in out, out
-            out = sh.ok("/tmp/newroot/bin/mmake --version && /tmp/newroot/bin/mcc --version")
+            out = sh.ok("/tmp/newroot/ScarletDevilMansion/bin/mmake --version && /tmp/newroot/ScarletDevilMansion/bin/mcc --version")
             assert "mmake 0.1" in out and "mcc 0.1" in out, out
             # a program linked against the rebuilt libgap and the assembler objects of the rebuilt tree
-            sh.ok("cp /selfhost-test/t.c /tmp/t.c && /tmp/newroot/bin/mcc -nostdlib /tmp/build/obj/libc/crt0.o /tmp/t.c /tmp/build/lib/libgap.a -o /tmp/t")
+            sh.ok("cp /selfhost-test/t.c /tmp/t.c && /tmp/newroot/ScarletDevilMansion/bin/mcc -nostdlib /tmp/build/obj/libc/crt0.o /tmp/t.c /tmp/build/lib/libgap.a -o /tmp/t")
             out = sh.ok("/tmp/t")
             assert "libgap 6" in out, out
             # the rebuilt compiler compiles itself to the same bytes as the compiler that built it
-            sh.ok("/tmp/newroot/bin/mcc -nostdlib /tmp/build/obj/libc/crt0.o /ScarletDevilMansion/src/mcc/main.c /tmp/build/lib/libgap.a -o /tmp/mcc-again", timeout=900)
+            sh.ok("/tmp/newroot/ScarletDevilMansion/bin/mcc -nostdlib /tmp/build/obj/libc/crt0.o /ScarletDevilMansion/src/mcc/main.c /tmp/build/lib/libgap.a -o /tmp/mcc-again", timeout=900)
             out = sh.ok("cmp /tmp/mcc-again /tmp/build/bin/mcc && echo mcc-same")
             assert "mcc-same" in out, out
             # to the disk for the host, then the machine stops cleanly
-            sh.ok("cp /tmp/newroot/bin/kappabox /HumanVillage/selfhost/kappabox && cp /tmp/build/lib/libgap.a /HumanVillage/selfhost/libgap.a && sync")
+            sh.ok("cp /tmp/newroot/ScarletDevilMansion/bin/kappabox /HumanVillage/selfhost/kappabox && cp /tmp/build/lib/libgap.a /HumanVillage/selfhost/libgap.a && sync")
             vm.send("poweroff\n")
             assert vm.wait_exit(60) is not None, "the guest did not power off:\n" + vm.text()[-1500:]
         img.check()
@@ -197,7 +197,7 @@ def selfhost_rebuild_userland():
         rebuilt = BUILD / "selfhost-kappabox"
         rebuilt.write_bytes(kb)
     # a second guest boots with the rebuilt kappabox in its initrd (every applet of the system is that one program) and passes the shell test table
-    esp_b = U.make_esp("t-selfhost-b", {"bin/kappabox": rebuilt})
+    esp_b = U.make_esp("t-selfhost-b", {"ScarletDevilMansion/bin/kappabox": rebuilt})
     failures = []
     with Qemu(cmdline="text", name="t-selfhost-b", esp=esp_b, mem="768M") as vm:
         vm.expect(USER_PROMPT, timeout=300)

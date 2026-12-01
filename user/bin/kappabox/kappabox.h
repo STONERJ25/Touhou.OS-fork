@@ -1,7 +1,7 @@
 /*
  * kappabox: Nitori's toolbox, one binary with many applets (BusyBox style).
  * An applet is any function declared with APPLET(name) in a .c file next to this header; tools/build.py finds them,
- * writes the dispatch table and installs a /bin/<name> symlink to kappabox for each one.
+ * writes the dispatch table and installs a /ScarletDevilMansion/bin/<name> symlink to kappabox for each one.
  */
 #ifndef KAPPABOX_H
 #define KAPPABOX_H

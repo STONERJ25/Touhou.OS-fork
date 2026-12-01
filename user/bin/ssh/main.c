@@ -3,7 +3,7 @@
  *     [-R [bind:]port:host:hostport] [user@]host [command [argument ...]]
  *
  * The command line and the config files say the same things in the same words, so every option here becomes an ssh_config keyword (-p 2222 is "Port 2222") and
- * the first value for a keyword wins: the command line is read first, then ~/.ssh/config (or -F file), then /etc/ssh/ssh_config.
+ * the first value for a keyword wins: the command line is read first, then ~/.ssh/config (or -F file), then /Hakurei/etc/ssh/ssh_config.
  *
  * Exit status: the remote command's; 255 when ssh itself failed (nothing to connect to, host key refused, login refused, connection lost).
  * Not supported, and said so rather than ignored when asked for: agent and X11 forwarding (-A -X -Y), jump hosts and proxy commands (-J, ProxyCommand), -f,

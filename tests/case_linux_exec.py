@@ -30,8 +30,9 @@ def ensure_inputs():
 
 
 class Guest(World):
-    """A World (a root shell, the programs in /tmp, the Linux root) that builds the inputs only once per run, and can leave the unpacking of the root for later:
-    Guest(name, files, late_root=True) has /tmp/linux-root.tar and says nothing is mounted until guest.mount_root()."""
+    """A World (a root shell, the programs in /tmp, the distribution in /) that builds the inputs only once per run, and can leave the unpacking of the distribution for later:
+    Guest(name, files, late_root=True) has /tmp/linux-root.tar and nothing installed until guest.mount_root() runs `linuxroot` (the name is from the days of the tree on
+    /linux)."""
 
     def __init__(self, name, files=(), late_root=False, **kw):
         super().__init__(name, files, root=not late_root, **kw)
@@ -59,7 +60,7 @@ class Guest(World):
         t0 = time.time()
         out, rc = root_run(self.vm, "linuxroot /tmp/linux-root.tar", timeout=300)
         assert rc == 0, f"linuxroot failed ({rc}): {out}"
-        self.unpack_seconds = time.time() - t0
+        self.unpack_seconds, self.unpack_output = time.time() - t0, out
         root_run(self.vm, "rm /tmp/linux-root.tar")
 
     def download(self, name, to):
@@ -124,16 +125,16 @@ def golden_run(w, golden, cmd, timeout=90):
 @test
 def linux_exec_native_shell_starts_linux_programs():
     """A Linux program is started from the native shell by its name, with no `linux` in front: the file decides. A static glibc program (OS/ABI GNU and the ABI note), a
-    program with only the ABI note, a freestanding one with only OS/ABI GNU, all with no Linux root mounted (they run with real paths), then, with the root mounted, a dynamic
-    PIE and one with only a PT_INTERP: each prints what a real Linux prints. The native programs keep working, a file with both kinds of marker is refused, and one with none
-    keeps the native shell's personality"""
+    program with only the ABI note, a freestanding one with only OS/ABI GNU, all with no distribution installed, then, with the distribution in /, a dynamic PIE and one with
+    only a PT_INTERP: each prints what a real Linux prints. The native programs keep working, a file with both kinds of marker is refused, and one with none keeps the native
+    shell's personality"""
     if skip_reason():
         print("SKIP:", skip_reason())
         return
     ensure_inputs()
     make_marker_files()
     with Guest("t-linux-exec-shell", ["glibc_hello", "dyn_hello", "glibc_libc"] + MARKED, late_root=True) as w:
-        # no Linux root yet: Linux programs run with real paths
+        # no distribution yet: the static programs need none
         out, rc = w.run("linuxroot; echo")
         assert "no Linux root" in out, out
         golden_run(w, "glibc_hello", "/tmp/glibc_hello")
@@ -143,13 +144,13 @@ def linux_exec_native_shell_starts_linux_programs():
         # the native side
         out, rc = w.run("/tmp/x_nomark alpha")                                       # no marker: the native shell's personality
         assert rc == 0 and "Hello from Gensokyo, userland!" in out and "argv[1] = alpha" in out, f"an unmarked native program: {rc} {out!r}"
-        out, rc = w.run("/bin/hello")
+        out, rc = w.run("/ScarletDevilMansion/bin/hello")
         assert rc == 0 and "Hello from Gensokyo, userland!" in out, f"a native program: {rc} {out!r}"
         out, rc = w.run("/tmp/x_both 2>&1")
         assert rc != 0 and "Hello" not in out, f"a file with both kinds of marker must not run: {rc} {out!r}"
         print(f"     (both markers: status {rc}, {out.strip()!r})")
 
-        # the root is mounted now: the Linux program enters it, and its dynamic linker is found there
+        # the distribution is in / now: a dynamic program's linker is /lib64/ld-linux-x86-64.so.2 of the one tree
         w.mount_root()
         golden_run(w, "dyn_hello", "FOO=bar /tmp/dyn_hello alpha beta")
         golden_run(w, "glibc_hello", "/tmp/glibc_hello")
@@ -160,48 +161,56 @@ def linux_exec_native_shell_starts_linux_programs():
         assert out == "hello from a dynamic PIE program\n", out
         out, rc = w.run("/tmp/x_both 2>&1")
         assert rc != 0 and "Hello" not in out, f"both markers, with a root: {rc} {out!r}"
-        # an explicit request: `linux` makes a program with no marker a Linux program (and reads its path in the Linux root), for that one exec
+        # an explicit request: `linux` makes a program with no marker a Linux program, for that one exec
         golden_run(w, "lnx_hello", "linux /tmp/x_plain")
 
 
 @test
 def linux_exec_native_tools_from_a_linux_shell():
-    """A Linux shell starts a native tool by its path: the path is read in the Linux root (so the tool is in /tmp, one of the five directories of the machine), the tool runs under
-    the native personality (uname says Gensokyo, /proc/self/status has the native format) outside the Linux root, keeps the working directory when that is visible, hands back
-    its exit status, and works in a pipeline with a Linux program. A `#!` script follows its interpreter: the same script prints Gensokyo when the native shell runs it and Linux
-    when a Linux shell does, and a native shell that runs a script whose interpreter is a Linux program runs it the Linux way"""
+    """A Linux shell starts a native tool by its path, in one tree (docs/UNIFIED_ROOT.md, phase 1B): the tool runs under the native personality (uname says Gensokyo,
+    /proc/self/status has the native format), keeps the working directory whatever it is (/usr is the same directory on both sides), hands back its exit status, and works in a
+    pipeline with a Linux program; TouhouOS's own tools are found by their path, as the native shell finds them. A `#!` script follows its interpreter, which is the same file
+    for everyone now: a `#!/bin/sh` script runs under the distribution's dash (it reads the Linux format of its own /proc/self/stat) whoever starts it, a script that names
+    TouhouOS's shell runs natively even from a Linux shell, and one that names a copy of dash runs the Linux way from the native shell"""
     if skip_reason():
         print("SKIP:", skip_reason())
         return
     with Guest("t-linux-exec-tools", []) as w:
-        w.run("cp /bin/kappabox /tmp/kappabox && chmod +x /tmp/kappabox")
+        w.run("cp /ScarletDevilMansion/bin/kappabox /tmp/kappabox && chmod +x /tmp/kappabox")
         sh = "linux /bin/sh -c"
         out, rc = w.run(f"{sh} '/tmp/kappabox uname -s'")
         assert (out, rc) == ("Gensokyo\n", 0), f"a native tool run by a Linux shell: {rc} {out!r}"
+        out, rc = w.run(f"{sh} '/ScarletDevilMansion/bin/uname -s'")
+        assert (out, rc) == ("Gensokyo\n", 0), f"TouhouOS's own uname, by its path from a Linux shell: {rc} {out!r}"
         out, rc = w.run(f"{sh} '/bin/uname -s'")
         assert (out, rc) == ("Linux\n", 0), f"the Linux uname: {rc} {out!r}"
         out, rc = w.run(f"{sh} 'cd /tmp && /tmp/kappabox readlink /proc/self/cwd'")
-        assert (out, rc) == ("/tmp\n", 0), f"the working directory is kept when it is visible on both sides: {rc} {out!r}"
+        assert (out, rc) == ("/tmp\n", 0), f"the working directory is kept: {rc} {out!r}"
         out, rc = w.run(f"{sh} 'cd /usr && /tmp/kappabox readlink /proc/self/cwd'")
-        assert (out, rc) == ("/\n", 0), f"a directory of the Linux tree is not visible to a native program: it starts in /: {rc} {out!r}"
+        assert (out, rc) == ("/usr\n", 0), f"the distribution's /usr is the native program's /usr: {rc} {out!r}"
         out, rc = w.run(f"{sh} '/tmp/kappabox false; echo status=$?'")
         assert (out, rc) == ("status=1\n", 0), f"the native tool's exit status: {rc} {out!r}"
         out, rc = w.run(f"{sh} '/tmp/kappabox cat /proc/self/status'")
         assert rc == 0 and "\nPGid:\t" in out and out.startswith("Name:\t") and "TracerPid" not in out, f"/proc/self/status in the native format: {rc} {out!r}"
         out, rc = w.run(f"{sh} '/tmp/kappabox ls / | /bin/cat'")
-        assert rc == 0 and "Hakurei" in out.split(), f"a native program sees the real root (and a pipe joins it to a Linux program): {rc} {out!r}"
+        assert rc == 0 and "Hakurei" in out.split(), f"a native program sees the root (and a pipe joins it to a Linux program): {rc} {out!r}"
         out, rc = w.run(f"{sh} '/bin/ls / | /tmp/kappabox wc -l'")
         assert rc == 0 and int(out.strip()) >= 10, f"a Linux program feeds a native one: {rc} {out!r}"
 
-        # scripts follow their interpreter
-        w.run("printf '#!/bin/sh\\nuname -s\\n' > /tmp/s_uname.sh && chmod +x /tmp/s_uname.sh")
-        out, rc = w.run("/tmp/s_uname.sh")
-        assert (out, rc) == ("Gensokyo\n", 0), f"a script run by the native shell, interpreter /bin/sh (the native one): {rc} {out!r}"
-        out, rc = w.run(f"{sh} /tmp/s_uname.sh")
-        assert (out, rc) == ("Linux\n", 0), f"the same script run by a Linux shell: its /bin/sh is the root's dash: {rc} {out!r}"
-        w.run("cp /linux/usr/bin/dash /tmp/dash_copy && chmod +x /tmp/dash_copy && printf '#!/tmp/dash_copy\\nuname -s\\n' > /tmp/s_linux.sh && chmod +x /tmp/s_linux.sh")
+        # scripts follow their interpreter: the shell reads its own /proc/self/stat, whose second field is the comm in parentheses in the Linux format (a script's comm is
+        # the script's own name, as on Linux) and the parent's pid in the native one
+        who = "read -r a b c < /proc/self/stat; echo \"$b\""
+        w.run(f"printf '#!/bin/sh\\n{who}\\n' > /tmp/s_who.sh && chmod +x /tmp/s_who.sh")
+        out, rc = w.run("/tmp/s_who.sh")
+        assert (out, rc) == ("(s_who.sh)\n", 0), f"a #!/bin/sh script run by the native shell: /bin/sh is the distribution's dash: {rc} {out!r}"
+        out, rc = w.run(f"{sh} /tmp/s_who.sh")
+        assert (out, rc) == ("(s_who.sh)\n", 0), f"the same script run by a Linux shell: {rc} {out!r}"
+        w.run(f"printf '#!/ScarletDevilMansion/bin/sh\\n{who}\\n' > /tmp/s_native.sh && chmod +x /tmp/s_native.sh")
+        out, rc = w.run(f"{sh} /tmp/s_native.sh")
+        assert rc == 0 and out.strip().isdigit(), f"a script that names TouhouOS's shell, run by a Linux shell, runs natively: {rc} {out!r}"
+        w.run(f"cp /usr/bin/dash /tmp/dash_copy && chmod +x /tmp/dash_copy && printf '#!/tmp/dash_copy\\n{who}\\n' > /tmp/s_linux.sh && chmod +x /tmp/s_linux.sh")
         out, rc = w.run("/tmp/s_linux.sh")
-        assert (out, rc) == ("Linux\n", 0), f"a script that names a Linux interpreter, started by the native shell: {rc} {out!r}"
+        assert (out, rc) == ("(s_linux.sh)\n", 0), f"a script that names a Linux interpreter, started by the native shell: {rc} {out!r}"
 
 
 @test
@@ -218,5 +227,5 @@ def linux_exec_inherit_switch_restores_the_old_rule():
         out, rc = w.run("FOO=bar /tmp/dyn_hello alpha beta 2>&1")
         assert rc != 0 and "hello from" not in out, f"without the markers a Linux PIE cannot start from the native shell: {rc} {out!r}"
         golden_run(w, "dyn_hello", "FOO=bar linux /tmp/dyn_hello alpha beta")
-        out, rc = w.run("/bin/hello")
+        out, rc = w.run("/ScarletDevilMansion/bin/hello")
         assert rc == 0 and "Hello from Gensokyo, userland!" in out, f"{rc} {out!r}"

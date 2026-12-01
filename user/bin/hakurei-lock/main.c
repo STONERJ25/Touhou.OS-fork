@@ -1,6 +1,6 @@
 /*
  * hakurei-lock: locks the screen. One full-screen window of the kind the window server treats as the only thing that
- * exists: no shortcuts, no focus changes, nothing in front of it. The password is checked by /sbin/pwcheck, a setuid
+ * exists: no shortcuts, no focus changes, nothing in front of it. The password is checked by /ScarletDevilMansion/sbin/pwcheck, a setuid
  * helper that only ever answers for the user running it.
  */
 #include <kappa.h>
@@ -27,7 +27,7 @@ static KApp *g_app;
 static uint32_t *g_wall;
 static int g_wall_w, g_wall_h;
 
-/* Asks /sbin/pwcheck whether `pw` is the caller's password. */
+/* Asks /ScarletDevilMansion/sbin/pwcheck whether `pw` is the caller's password. */
 static bool password_ok(const char *pw) {
     int fds[2];
     if (pipe(fds) < 0) return false;
@@ -37,7 +37,7 @@ static bool password_ok(const char *pw) {
         dup2(fds[0], 0);
         close(fds[0]);
         close(fds[1]);
-        execl("/sbin/pwcheck", "pwcheck", (char *)NULL);
+        execl("/ScarletDevilMansion/sbin/pwcheck", "pwcheck", (char *)NULL);
         _exit(127);
     }
     close(fds[0]);

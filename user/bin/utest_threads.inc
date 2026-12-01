@@ -341,7 +341,7 @@ static void *th_forker(void *arg) {
 
 static void *th_execer(void *arg) {
     (void)arg;
-    execl("/bin/hello", "hello", "from", "thread", (char *)NULL);
+    execl("/ScarletDevilMansion/bin/hello", "hello", "from", "thread", (char *)NULL);
     _exit(111);
     return NULL;
 }

@@ -124,6 +124,41 @@ static void test_sched(void) {
     CHECK(task_count() == 2, );              /* kmain + idle are left once detached tasks are reaped */
 }
 
+/* The kernel's relative waits count in ticks (kernel/sched/task.c, task_sleep_ms): drivers take N sleeps of 1 ms for N milliseconds and poll once per
+ * sleep. From the rounded-up uptime (1e013e0, 2026-11-30) a 1 ms sleep took mostly two ticks and sem_wait_timeout(1) three, and the USB sticks' bring-up
+ * overran the boot's rendezvous. A deadline a caller took from the rounded-up uptime and hands over as deadline - uptime_ms() (as poll, epoll,
+ * timerfd and the socket timeouts do) must still never come early. Run while nothing else wants the CPU, so every sleeper runs at its tick. */
+static void test_sleep_ticks(void) {
+    klog("selftest", "sleeps: one tick per millisecond, deadlines never early");
+    enum { N = 100 };
+    u64 t0 = timer_ticks();
+    for (int i = 0; i < N; i++) task_sleep_ms(1);
+    u64 sleep_ticks = timer_ticks() - t0;
+    Semaphore s;
+    sem_init(&s, 0);
+    int posted = 0;
+    t0 = timer_ticks();
+    for (int i = 0; i < N; i++) posted += sem_wait_timeout(&s, 1);
+    u64 sem_ticks = timer_ticks() - t0;
+    WaitQueue wq;
+    wq_init(&wq);
+    int early = 0;
+    for (int i = 0; i < 10; i++) {
+        u64 start = uptime_ns(), deadline = uptime_ms_ceil() + 3;
+        u64 f = irq_save();
+        wq_block_timeout(&wq, deadline - uptime_ms());
+        irq_restore(f);
+        if (uptime_ns() < start + 3000000) early++;
+    }
+    klog("selftest", "%d sleeps of 1 ms took %lu ticks, %d semaphore waits of 1 ms %lu; deadlines early: %d of 10", N, (unsigned long)sleep_ticks, N,
+         (unsigned long)sem_ticks, early);
+    /* In QEMU 100 to 103 ticks each; with the rounded-up base 175 and 245 (2026-12-01: a sleep took two ticks unless the tick came late in its
+     * millisecond), so the bound sits halfway. */
+    CHECK(sleep_ticks >= N && sleep_ticks < N * 7 / 5, );
+    CHECK(posted == 0 && sem_ticks >= N && sem_ticks < N * 7 / 5, );
+    CHECK(early == 0, );
+}
+
 static void test_vmm(void) {
     klog("selftest", "vmm: user mappings");
     paddr_t pml4 = vmm_new_user_pml4();
@@ -148,6 +183,7 @@ void selftest_run(void) {
     g_failures += fbcon_selftest();             /* kernel/gfx/fbcon.c: the diff renderer must leave the screen equal to the grid */
     g_failures += fb_tune_selftest();           /* kernel/gfx/fbtune.c: MTRR decisions over made-up firmware layouts, the update sequence on the real registers */
     g_failures += pci_selftest();               /* kernel/drivers/pci.c: BAR sizes from read-backs, waking a function from D3hot */
+    test_sleep_ticks();
     test_sched();
     if (g_failures) {
         printk("SELFTEST FAIL (%d failures)\n", g_failures);

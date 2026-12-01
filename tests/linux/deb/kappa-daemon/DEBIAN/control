@@ -1,0 +1,10 @@
+Package: kappa-daemon
+Version: 1.0
+Architecture: all
+Maintainer: TouhouOS tests <tests@touhouos.invalid>
+Installed-Size: 1
+Section: misc
+Priority: optional
+Description: a test package that adds a system account, for dpkg on TouhouOS
+ Its postinst adds the system user kappad with useradd, as packages with a
+ daemon of their own do.

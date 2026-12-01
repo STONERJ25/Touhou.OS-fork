@@ -20,7 +20,7 @@ Options can be combined (`-nE`) and must come first.
 0, 1 if a file could not be read, 2 for an unknown option.
 
 # EXAMPLES
-    cat /Hakurei/etc/hostname
+    cat /etc/hostname
     cat -n script.sh
     cat a.txt - b.txt > all.txt
     cat > note.txt

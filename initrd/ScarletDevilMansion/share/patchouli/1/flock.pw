@@ -1,0 +1,36 @@
+.page flock 1 run a command while holding a lock on a file
+
+# SYNOPSIS
+*flock* [*-s*|*-x*] [*-n*] [*-F*] _FILE_ _COMMAND_ [_ARGUMENT_...]
+*flock* [*-s*|*-x*] [*-n*] [*-F*] _FILE_ *-c* _COMMAND-LINE_
+
+# DESCRIPTION
+`flock` opens _FILE_ (making it if there is none), locks it, runs _COMMAND_ and lets the lock go when the command ends. Two `flock` commands on the same file take turns; so do a script and a Linux program that locks the same file, because the system keeps one table of file locks for every kind of program: the record locks of fcntl(2) and the whole-file locks of flock(2), from native programs and Linux programs alike.
+
+The lock is advisory: it keeps out only the programs that ask for it too.
+
+# OPTIONS
+@ *-s*
+    A shared lock: other shared locks may be held beside it, an exclusive one waits.
+@ *-x*
+    An exclusive lock (the default).
+@ *-n*
+    Do not wait: when the lock is taken, end at once with status 1.
+@ *-F*
+    Take an fcntl(2) record lock on the whole file instead of a flock(2) lock: the kind dpkg and apt take on their lock files (`/var/lib/dpkg/lock-frontend`), so that `flock -n -F /var/lib/dpkg/lock-frontend true` says whether a package tool is at work.
+@ *-c* _COMMAND-LINE_
+    Run _COMMAND-LINE_ with the shell.
+
+# EXIT STATUS
+The command's status; 1 when the lock was taken and *-n* was given; 64 for wrong arguments, 66 when _FILE_ cannot be opened, 126 and 127 when the command cannot be run.
+
+# EXAMPLES
+    flock /tmp/backup.lock cp -r ~/notes /tmp/notes.copy
+    flock -n /tmp/backup.lock -c 'echo nobody else is copying'
+    flock -n -F /var/lib/dpkg/lock-frontend true || echo dpkg is busy
+
+# NOTES
+`cat /proc/locks` lists every lock of the system: its kind (POSIX for fcntl(2) record locks, OFDLCK for open file description locks, FLOCK), whether it is a read or a write lock, the process, the file and the range.
+
+# SEE ALSO
+linuxroot(8), gapsh(1)

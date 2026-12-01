@@ -1,10 +1,10 @@
-.page netconf 8 apply /etc/network.conf: static addresses at boot
+.page netconf 8 apply /Hakurei/etc/network.conf: static addresses at boot
 
 # SYNOPSIS
 *netconf* [*-n*] [_FILE_]
 
 # DESCRIPTION
-`netconf` reads network.conf(5) (by default `/etc/network.conf`) and gives every network card that has a `static` line its address, its default route and its name servers (written to `/etc/resolv.conf`). A card with a `dhcp` line, or with no line, is left alone: the DHCP client asks for its address as usual. A card with a static address never asks.
+`netconf` reads network.conf(5) (by default `/Hakurei/etc/network.conf`) and gives every network card that has a `static` line its address, its default route and its name servers (written to `/etc/resolv.conf`). A card with a `dhcp` line, or with no line, is left alone: the DHCP client asks for its address as usual. A card with a static address never asks.
 
 A `static6` line gives the card an IPv6 address (and, with `gateway`, a default route over IPv6) beside whatever its IPv4 line does. The address goes through duplicate address detection like any other (`ip -6 addr` shows it as `tentative` for a second); `netconf` does not wait for that. Running `netconf` again with the same line is harmless: an address that is already there is left as it is. The DHCP hold below concerns `static` lines only.
 

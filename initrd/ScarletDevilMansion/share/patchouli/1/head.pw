@@ -21,8 +21,8 @@
 A count may end in `k` or `K` (times 1024), `m` or `M` (times 1048576) or `b` (times 512).
 
 # EXAMPLES
-    head -3 /Hakurei/etc/passwd
-    ls -l /bin | head -n 20
+    head -3 /etc/passwd
+    ls -l /ScarletDevilMansion/bin | head -n 20
     head -c 16 /dev/random | xxd
     head -n -1 notes.txt
 

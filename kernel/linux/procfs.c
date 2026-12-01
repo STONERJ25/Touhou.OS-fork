@@ -321,7 +321,10 @@ static size_t gen_mounts_view(char *b, size_t cap, bool info) {
     for (int i = 0; vfs_mount_list(i, t, sizeof t, y, sizeof y, s, sizeof s) && o.n + 200 < cap; i++) {
         if (!shown_mount_path(t, in_root, shown, sizeof shown)) continue;
         const char *opts = (vfs_mount_flags(i) & MNT_RDONLY) ? "ro,relatime" : "rw,relatime";
-        if (info) bp(&o, "%d %d 0:%d / %s %s - %s %s %s\n", i + 1, i + 1 == rootid ? 0 : rootid ? rootid : 1, i + 1, shown, opts, linux_fstype(y), s[0] ? s : "none", (vfs_mount_flags(i) & MNT_RDONLY) ? "ro" : "rw");
+        char froot[64];
+        vfs_mount_root(i, froot, sizeof froot);                         /* a bind mount shows a directory of its filesystem: mountinfo's fourth field names it */
+        if (info) bp(&o, "%d %d 0:%u %s %s %s - %s %s %s\n", i + 1, i + 1 == rootid ? 0 : rootid ? rootid : 1, vfs_mount_dev(i), froot, shown, opts, linux_fstype(y),
+                     s[0] ? s : "none", (vfs_mount_flags(i) & MNT_RDONLY) ? "ro" : "rw");      /* 0:N is the st_dev of its files (stat says the same) */
         else bp(&o, "%s %s %s %s 0 0\n", s[0] ? s : "none", shown, linux_fstype(y), opts);
     }
     return o.n;

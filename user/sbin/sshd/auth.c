@@ -5,14 +5,17 @@
  * under .system root's). Without a volume the key lives in RAM and changes at every boot, which the client's known_hosts will complain about; the log
  * says so. The fingerprint is logged in the format ssh-keygen -l prints, for the first connection of a client.
  *
- * Login: the "publickey" method only. A key is accepted when it is listed in /etc/ssh/authorized_keys/NAME (put there by the image, root's) or in
+ * Login: the "publickey" method only. A key is accepted when it is listed in /Hakurei/etc/ssh/authorized_keys/NAME (put there by the image, root's) or in
  * ~NAME/.ssh/authorized_keys. Only ssh-ed25519 lines are read; a line with options in front is ignored, because options cannot be honoured here.
- * root never logs in by ssh: come in as a resident with sudo.
+ * root never logs in by ssh: come in as a resident with sudo. Nor does any account that is not a resident who could log in at the console, whatever
+ * key its home holds (lookup_account below): a system account, a locked one, one whose shell refuses logins.
  */
 #include "sshd.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pwd.h>
+#include <shadow.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -24,8 +27,10 @@
 
 #define HOSTKEY_VOLUME_DIR "/HumanVillage/.system"
 #define HOSTKEY_VOLUME     HOSTKEY_VOLUME_DIR "/ssh_host_ed25519_key"
-#define HOSTKEY_RAM        "/etc/ssh_host_ed25519_key"
-#define KEYS_DIR           "/etc/ssh/authorized_keys"
+#define HOSTKEY_RAM        "/Hakurei/etc/ssh_host_ed25519_key"
+#define KEYS_DIR           "/Hakurei/etc/ssh/authorized_keys"
+#define RESIDENT_UID_MIN   1000                      /* a resident's uid: what adduser gives (user/bin/kappabox/admin.c) and the HUMANVILLAGE volume maps */
+#define RESIDENT_UID_MAX   59999                     /* to its owner (kernel/fs/fat32.c, users_from_passwd) */
 
 uint8_t g_host_pk[32];
 uint8_t g_host_blob[51];
@@ -164,21 +169,86 @@ static bool key_authorized(const Account *a, const uint8_t *blob, size_t blob_le
     return listed_in(path, a, false, blob, blob_len);
 }
 
-/* Is there a resident of that name who may log in by ssh? Never root, and the shell has to exist. */
-static bool lookup_account(const uint8_t *name, size_t n, Account *a) {
+/* Is SHELL one of the programs that stand in an account's passwd line to refuse logins (nologin, false, true), under its own name or under the name a
+ * link leads to (/bin/mysh -> /usr/sbin/nologin; the kappabox applets are links named after themselves, so their own name counts)? */
+static bool refuses_logins(const char *shell) {
+    static const char *const refusers[] = { "nologin", "false", "true", NULL };
+    char cur[PATH_MAX];
+    snprintf(cur, sizeof cur, "%s", shell);
+    for (int hop = 0; hop < 8; hop++) {
+        const char *b = strrchr(cur, '/');
+        b = b ? b + 1 : cur;
+        for (int i = 0; refusers[i]; i++)
+            if (!strcmp(b, refusers[i])) return true;
+        char t[PATH_MAX];
+        ssize_t n = readlink(cur, t, sizeof t - 1);
+        if (n <= 0) break;
+        t[n] = 0;
+        if (t[0] == '/') snprintf(cur, sizeof cur, "%s", t);
+        else {
+            char *s = strrchr(cur, '/');
+            if (s) s[1] = 0; else cur[0] = 0;
+            if (strlen(cur) + strlen(t) >= sizeof cur) break;
+            strcat(cur, t);
+        }
+    }
+    return false;
+}
+
+/* Is there a resident of that name who may log in by ssh? Every rule is one that login(1) and su(1) keep as well, or one that keeps the server to the
+ * residents (docs/SSH.md, "Who may come in"; docs/reviews/2026-12-01-unify.md, F2):
+ *   - never root (0): a resident logs in and uses sudo;
+ *   - the uid is a resident's, RESIDENT_UID_MIN to RESIDENT_UID_MAX. An account below 1000 is the system's or a Linux distribution's (linuxroot adds
+ *     daemon, bin, ..., _apt, and nobody at 65534, with homes inside the distribution's own files: a key found there is the distribution's key);
+ *   - its /etc/shadow entry exists and is not locked: a password field that begins with '!' or '*' is locked, and an account without an entry has no
+ *     password either; gap_authenticate turns both away, so login and su do too (an empty field means "no password" and is not locked);
+ *   - its shell is a login shell: a regular file that can be run and is not one of the programs that refuse logins. login and su start the shell, where
+ *     such a program says no by itself; ssh -N, ssh -W and the sftp subsystem never start it, so the server has to say no first;
+ *   - its name, home and shell fit Account's fields (a home cut short would be a different directory).
+ * Returns false and, for an account that exists but may not come in, the reason in *why (the client sees an ordinary failure either way, so it still
+ * cannot tell an unknown name from a refused one). */
+static bool lookup_account(const uint8_t *name, size_t n, Account *a, const char **why) {
+    static char reason[200];
+    *why = NULL;
     char nm[32];
     if (n == 0 || n >= sizeof nm) return false;
     memcpy(nm, name, n);
     nm[n] = 0;
     if (strlen(nm) != n) return false;
     struct passwd *p = getpwnam(nm);
-    if (!p || p->pw_uid == 0) return false;
+    if (!p) return false;
+    if (p->pw_uid == 0) { *why = "root never logs in by ssh: come in as a resident and use sudo"; return false; }
+    if (p->pw_uid < RESIDENT_UID_MIN || p->pw_uid > RESIDENT_UID_MAX) {
+        snprintf(reason, sizeof reason, "uid %u is a system account's, not a resident's (%d to %d)", (unsigned)p->pw_uid, RESIDENT_UID_MIN, RESIDENT_UID_MAX);
+        *why = reason;
+        return false;
+    }
+    if (strlen(p->pw_name) >= sizeof a->name || strlen(p->pw_dir) >= sizeof a->home || strlen(p->pw_shell) >= sizeof a->shell) {
+        *why = "its home or shell is longer than sshd takes";
+        return false;
+    }
+    char hash[160];
+    if (gap_shadow_lookup(nm, hash, sizeof hash) != 0) { *why = "it has no entry in /etc/shadow"; return false; }
+    bool locked = hash[0] == '!' || hash[0] == '*';
+    memset(hash, 0, sizeof hash);
+    if (locked) { *why = "the account is locked (its /etc/shadow entry begins with '!' or '*')"; return false; }
+    struct stat st;
+    if (p->pw_shell[0] != '/' || stat(p->pw_shell, &st) != 0 || !S_ISREG(st.st_mode) || access(p->pw_shell, X_OK) != 0) {
+        snprintf(reason, sizeof reason, "its shell %.120s does not exist or cannot be run", p->pw_shell);
+        *why = reason;
+        return false;
+    }
+    if (refuses_logins(p->pw_shell)) {
+        snprintf(reason, sizeof reason, "its shell %.120s refuses logins", p->pw_shell);
+        *why = reason;
+        return false;
+    }
     snprintf(a->name, sizeof a->name, "%s", p->pw_name);
     a->uid = (int)p->pw_uid;
     a->gid = (int)p->pw_gid;
     snprintf(a->home, sizeof a->home, "%s", p->pw_dir);
     snprintf(a->shell, sizeof a->shell, "%s", p->pw_shell);
-    return access(a->shell, X_OK) == 0;
+    return true;
 }
 
 /* ------------------------------------------------------------------------------------------------ the method */
@@ -266,7 +336,8 @@ int auth_run(Conn *c, Account *who) {
             const uint8_t *pk = NULL;
             Account acct;
             memset(&acct, 0, sizeof acct);
-            bool listed = str_is(alg, al, "ssh-ed25519") && parse_key_blob(blob, bl, &pk) && lookup_account(user, ul, &acct) &&
+            const char *refused = NULL;                  /* an account that exists but may not come in: why (for the log only) */
+            bool listed = str_is(alg, al, "ssh-ed25519") && parse_key_blob(blob, bl, &pk) && lookup_account(user, ul, &acct, &refused) &&
                           key_authorized(&acct, blob, bl);
             if (!has_sig) {
                 if (listed) {
@@ -317,7 +388,7 @@ int auth_run(Conn *c, Account *who) {
                 }
             }
             slog("failed publickey for %s from %s port %u (%s)", shown, c->peer, c->peer_port,
-                 listed ? "bad signature" : "no such resident, or the key is not authorized");
+                 listed ? "bad signature" : refused ? refused : "no such resident, or the key is not authorized");
             failures++;
         }
         send_failure(c);

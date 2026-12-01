@@ -68,12 +68,24 @@ void scroll_into_view(BrCore *c, BrPage *p, WebNode *el) {
 
 /* ---------------------------------------------------------------- activations the engine reports */
 
-void page_navigate_action(BrCore *c, BrPage *p, WebAction *a) {
+void page_navigate_action(BrCore *c, BrPage *p, WebAction *a) { core_action(c, p, a, true); }
+
+/* What web_doc_activate (or a form's submit()) asked for. With `events`, a submission first fires the form's submit event,
+ * and a handler that calls preventDefault keeps the page where it is (HTML 4.10.21.3 "form submission algorithm", step "fire
+ * submit"; form.submit() skips it). A javascript: URL runs in the page. */
+void core_action(BrCore *c, BrPage *p, WebAction *a, bool events) {
     switch (a->kind) {
     case WEB_ACT_NAVIGATE: case WEB_ACT_SUBMIT:
-        if (a->kind == WEB_ACT_SUBMIT && a->post) { brc_note(c, "This form sends its data with POST, which the browser cannot do yet"); break; }
+        if (a->kind == WEB_ACT_SUBMIT && events && a->node && !brs_event(p->script, a->node, "submit", true, true)) break;
+        if (a->kind == WEB_ACT_SUBMIT && a->post) {                    /* its entries, application/x-www-form-urlencoded, as the body */
+            if (a->url) brc_navigate_post(c, a->url, a->body ? a->body : "", a->body ? a->body_len : 0, "application/x-www-form-urlencoded");
+            break;
+        }
         if (a->url) {
-            if (!strncasecmp(a->url, "javascript:", 11)) brc_note(c, "Scripts are not supported yet");
+            if (!strncasecmp(a->url, "javascript:", 11)) {
+                if (brs_active(p->script)) brs_run_url(p->script, a->url);
+                else brc_note(c, p->script ? "Scripts are off for this page" : "This page runs no scripts");
+            }
             else if (!strncasecmp(a->url, "mailto:", 7)) brc_note(c, "The browser does not hand mailto: links to a mail program");
             else brc_navigate(c, a->url, BR_NAV_LINK);
         }
@@ -90,6 +102,23 @@ void page_navigate_action(BrCore *c, BrPage *p, WebAction *a) {
     if (a->body) web_free(p->doc, a->body);
     a->url = NULL;
     a->body = NULL;
+}
+
+static bool is_checkable(WebNode *n) {
+    if (!web_node_is(n, "input")) return false;
+    const char *t = web_element_get_attr(n, "type");
+    return t && (!strcasecmp(t, "checkbox") || !strcasecmp(t, "radio"));
+}
+
+/* A click's default action (the click event was not cancelled): a link, a submission, a check box changed through its label */
+void core_activate(BrCore *c, BrPage *p, WebNode *node) {
+    if (!p->doc || !node) return;
+    WebAction a = web_doc_activate(p->doc, node);
+    if (a.kind == WEB_ACT_TOGGLED && a.node && is_checkable(a.node)) {
+        brs_event(p->script, a.node, "input", true, false);
+        brs_event(p->script, a.node, "change", true, false);
+    }
+    core_action(c, p, &a, true);
 }
 
 /* ---------------------------------------------------------------- text fields */
@@ -208,10 +237,15 @@ static size_t caret_from_click(BrCore *c, BrPage *p, WebNode *n, int x_dev, int 
 }
 
 void field_focus(BrCore *c, BrPage *p, WebNode *node, bool at_click, int x_dev, int y_dev) {
-    if (p->focus != node) {
+    bool arrived = p->focus != node;
+    if (arrived) {
+        if (p->focus) field_blur(c, p);                                /* the other field's change and blur events first */
         p->focus = node;
         web_doc_set_focus(p->doc, node);
         p->field_scroll = 0;
+        free(p->focus_value);
+        const char *fv = web_control_value(node);
+        p->focus_value = strdup(fv ? fv : "");
     }
     const char *v = web_control_value(node);
     size_t len = v ? strlen(v) : 0;
@@ -222,14 +256,24 @@ void field_focus(BrCore *c, BrPage *p, WebNode *node, bool at_click, int x_dev, 
     scroll_into_view(c, p, node);
     p->layout_dirty = true;
     core_invalidate(c);
+    if (arrived) brs_event(p->script, node, "focus", false, false);
 }
 
 void field_blur(BrCore *c, BrPage *p) {
     if (!p->focus) return;
+    WebNode *was = p->focus;
+    char *before = p->focus_value;
+    p->focus_value = NULL;
     p->focus = NULL;
     if (p->doc) web_doc_set_focus(p->doc, NULL);
     p->layout_dirty = true;
     core_invalidate(c);
+    if (p->script) {                                                  /* a field whose value changed since it got the focus: change (HTML 4.10.5.5) */
+        const char *v = web_control_value(was);
+        if (before && v && strcmp(before, v)) brs_event(p->script, was, "change", true, false);
+        brs_event(p->script, was, "blur", false, false);
+    }
+    free(before);
 }
 
 bool field_selection_text(BrPage *p, char **text, size_t *len) {
@@ -255,6 +299,7 @@ static void set_value(BrCore *c, BrPage *p, const char *nv, size_t caret) {
     ensure_visible(c, p);
     p->layout_dirty = true;
     core_invalidate(c);
+    if (p->focus) brs_event(p->script, p->focus, "input", true, false);   /* the person changed the value (last: a handler may change it again) */
 }
 
 void field_insert(BrCore *c, BrPage *p, const char *s, size_t n) {
@@ -522,6 +567,20 @@ void dropdown_open(BrCore *c, BrPage *p, WebNode *select) {
     core_invalidate(c);
 }
 
+/* an option chosen in the open list: the select changes, the list closes, and the page's scripts hear input and change */
+static void select_choose(BrCore *c, BrPage *p, int index) {
+    WebNode *sel = p->dd.select;
+    int before = web_select_index(sel);
+    web_select_set_index(sel, index);
+    dropdown_close(c, p);
+    p->layout_dirty = true;
+    core_invalidate(c);
+    if (sel && before != index) {
+        brs_event(p->script, sel, "input", true, false);
+        brs_event(p->script, sel, "change", true, false);
+    }
+}
+
 /* where the list goes: below the control, above it when there is no room, and how many rows show */
 static void dd_geometry(BrCore *c, BrPage *p, BrRect *list, int *row_h, int *first, int *rows) {
     int s = c->scale;
@@ -590,10 +649,7 @@ bool dropdown_pointer(BrCore *c, BrPage *p, int x, int y, int what) {
     int row = (dy - list.y0 - s) / row_h;
     if (row >= rows || first + row >= p->dd.n) return true;
     if (what == 0) { if (p->dd.hover != first + row) { p->dd.hover = first + row; core_invalidate(c); } return true; }
-    web_select_set_index(p->dd.select, first + row);
-    dropdown_close(c, p);
-    p->layout_dirty = true;
-    core_invalidate(c);
+    select_choose(c, p, first + row);
     return true;
 }
 
@@ -605,8 +661,8 @@ bool dropdown_key(BrCore *c, BrPage *p, uint8_t code) {
     case KEY_HOME: p->dd.hover = 0; break;
     case KEY_END: p->dd.hover = p->dd.n - 1; break;
     case KEY_ENTER: case KEY_KPENTER: case KEY_SPACE:
-        if (p->dd.hover >= 0) web_select_set_index(p->dd.select, p->dd.hover);
-        dropdown_close(c, p);
+        if (p->dd.hover >= 0) select_choose(c, p, p->dd.hover);
+        else dropdown_close(c, p);
         p->layout_dirty = true;
         break;
     case KEY_ESC: case KEY_TAB: dropdown_close(c, p); break;

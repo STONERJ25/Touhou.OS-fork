@@ -1,17 +1,22 @@
 /*
- * ext2, ext3 and ext4, read only: the volume, inode, extent, block map and directory parser behind kernel/fs/ext4.c (the VFS glue). Written from the published
- * description of the on-disk layout (the kernel.org "ext4 Disk Layout" document and the e2fsprogs manual pages ext4(5) and mke2fs(8)), checked against the
- * observed behaviour of mke2fs, dumpe2fs, debugfs and e2fsck; no source of Linux or e2fsprogs was read. docs/EXT4.md lists what is supported and what was checked against what.
+ * ext2, ext3 and ext4: the volume, inode, extent, block map and directory parser behind kernel/fs/ext4.c (the VFS glue), the writer (ext4_write.c) and the journal it
+ * writes through (ext4_journal.c). Written from the published description of the on-disk layout (the kernel.org "ext4 Disk Layout" document and the e2fsprogs manual pages ext4(5),
+ * mke2fs(8), e2fsck(8) and debugfs(8)), checked against the observed behaviour of mke2fs, dumpe2fs, debugfs and e2fsck; no source of Linux or e2fsprogs was read.
+ * docs/EXT4.md lists what is supported and what was checked against what.
  *
- * Two rules shape every function here:
+ * Three rules shape every function here:
  *   - the volume is not trusted. Every length, block number, extent, count and inode number is checked before it is used, loops are bounded by counters or by a
  *     strictly decreasing quantity (a damaged or hostile image ends in -EIO, never in a hang, an overrun or a panic), nothing recurses on volume data, and memory has
  *     fixed ceilings (E4_CACHE_BYTES, E4_RA_BYTES, one inode's inline data);
- *   - nothing here writes. There is no write path of any kind, and none will be added: the device is only ever asked to read.
+ *   - the reader (ext4_core.c) never writes: a volume opened without a write callback (Ext4Dev.write == NULL) is never written, whatever is asked of it. Writing is the
+ *     business of ext4_write.c and ext4_journal.c, and only for a volume that ext4_rw_check() accepted (docs/EXT4.md, "Writing": only features it writes correctly, a
+ *     journal only of the kind it writes);
+ *   - one Ext4File per inode: ext4_file_open() hands out the inode that is already open (with a reference) instead of a second copy, so that a change made through one
+ *     path (a rename that drops a link, a write) is seen by every other holder, and no stale copy is ever written back over a newer one.
  *
- * The parser knows nothing of the VFS, of locks or of block devices. It reads through Ext4Dev (a byte-granular read callback) and allocates through the E4_* macros, so the
- * very same source is built for the host (tests/host/ext4tool.c, with -DEXT4_HOST) and run under AddressSanitizer in the tests. The caller serialises: one Ext4Vol (and the
- * Ext4Files made from it) is used by one thread at a time. Buffers handed to the read callback are always heap memory, never the stack (the block layer's rule).
+ * The parser knows nothing of the VFS, of locks or of block devices. It reads and writes through Ext4Dev (byte-granular callbacks) and allocates through the E4_* macros, so
+ * the very same source is built for the host (tests/host/ext4tool.c, with -DEXT4_HOST) and run under AddressSanitizer in the tests. The caller serialises: one Ext4Vol (and
+ * the Ext4Files made from it) is used by one thread at a time. Buffers handed to the callbacks are always heap memory, never the stack (the block layer's rule).
  */
 #ifndef EXT4_PRIV_H
 #define EXT4_PRIV_H
@@ -63,6 +68,7 @@ typedef int64_t s64;
 #define E4_INDEX_MAX_ENTRIES (1u << 20)         /* ... unless it has more entries than this (the table would take 8 MiB) */
 #define E4_INLINE_AREA   56                    /* bytes of directory entries in i_block of an inline directory (after the parent's inode number) */
 #define E4_DX_MAX_HOPS   64                     /* leaves a lookup follows for one hash that spills over block boundaries; more than that and the directory is scanned instead */
+#define E4_OHASH         64                     /* chains of the registry of open inodes */
 
 /* ---- file types, the numbers of the C library's dirent.h and stat.h ---- */
 #define E4_DT_UNKNOWN 0
@@ -137,7 +143,12 @@ typedef struct Ext4Dev {
     void *ctx;
     u64 size;                                                 /* bytes */
     u32 sector;                                               /* the device's sector size (an alignment hint only) */
+    int (*write)(void *ctx, u64 off, const void *buf, size_t len);    /* NULL: a read-only volume (the reader never calls it; the writer refuses to start) */
+    int (*flush)(void *ctx);                                  /* the device's own write cache to the medium (may be NULL) */
 } Ext4Dev;
+
+static inline void e4_st16(u8 *p, u32 x) { p[0] = (u8)x; p[1] = (u8)(x >> 8); }
+static inline void e4_st32(u8 *p, u32 x) { p[0] = (u8)x; p[1] = (u8)(x >> 8); p[2] = (u8)(x >> 16); p[3] = (u8)(x >> 24); }
 
 typedef struct Ext4Vol Ext4Vol;
 typedef struct Ext4File Ext4File;
@@ -180,9 +191,27 @@ struct Ext4File {
     u32 hmask;                                  /* slots - 1 */
     bool hdone;                                 /* the index was built, or building it was given up (the lookup then reads the blocks in order) */
     bool dx_bad;                                /* the directory's hash tree was found damaged (logged once): its lookups read the blocks instead */
+    /* a hashed directory listed in hash order (ext4_dir_next): its leaves in the index's order, and the sorted keys of the last leaf read; the writer drops both
+       whenever the directory changes (dir_changed) */
+    u32 *dxl_hash, *dxl_lblk, dxl_n, dxl_version;
+    bool dxl_ok;
+    u64 *dxk_key;                               /* the leaf's names' keys, sorted, and where each entry is in the leaf */
+    u32 *dxk_off;
+    u32 dxk_n, dxk_lblk;
+    bool dxk_ok;
     u8 *ra;                                     /* read-ahead window */
     u64 ra_off;
     u32 ra_len;
+    /* the registry of open inodes (one Ext4File per inode, see the rules above) */
+    int refs;
+    Ext4File *onext;
+    /* the writer (ext4_write.c) */
+    bool idirty;                                /* fields above changed in memory and not yet written to the inode (ext4_inode_flush writes them) */
+    bool doomed;                                /* the writer removed its last name: freed at the last ext4_file_close() */
+    bool reshape;                               /* its extent tree has more nodes than its entries need: packed again before the call returns */
+    u64 goal;                                   /* where the next block of this file should go (the volume block after its last allocation) */
+    bool orphan;                                /* on the orphan list (a journaled volume: doomed while somebody still has it open) */
+    u32 orphan_next;                            /* the next inode of the list (stored in i_dtime while on it) */
 };
 
 typedef struct Ext4DirEnt {                     /* what a directory walk returns */
@@ -215,7 +244,25 @@ typedef int (*Ext4XattrFn)(void *ctx, const Ext4Xattr *a);      /* nonzero: stop
 #define EOPNOTSUPP 95
 #endif
 
-typedef struct Ext4Slot { u64 blk; u8 *buf; } Ext4Slot;
+typedef struct Ext4Slot { u64 blk; u8 *buf; bool dirty; } Ext4Slot;      /* dirty: changed by the writer; without a journal written back before the slot is reused and at
+                                                                         * every sync, with one handed to the running transaction (ext4_journal.c) */
+
+/* jbd2, the journal's format (big-endian): block types, feature bits (s_feature_incompat at 0x28 of its superblock) and tag flags */
+#define JBD_MAGIC 0xC03B3998u
+#define JBD_DESCRIPTOR 1u
+#define JBD_COMMIT 2u
+#define JBD_REVOKE 5u
+#define JBD_FEAT_REVOKE 0x1u
+#define JBD_FEAT_64BIT 0x2u
+#define JBD_FEAT_ASYNC 0x4u
+#define JBD_FEAT_CSUM2 0x8u
+#define JBD_FEAT_CSUM3 0x10u
+#define JBD_FEAT_FAST 0x20u
+#define JBD_TAG_ESCAPE 0x1u
+#define JBD_TAG_SAME_UUID 0x2u
+#define JBD_TAG_LAST 0x8u
+
+typedef struct Ext4Jnl Ext4Jnl;                 /* the journal a read-write mount writes (ext4_journal.c) */
 
 /* One block of the journal's replay: the volume block `blk` reads as the journal's copy in volume block `jblk` (E4_OV_ESCAPED: its first four bytes were the journal's
  * magic number, which the journal stores as zeros). Sorted by blk; the newest transaction's copy is the one kept. */
@@ -253,6 +300,7 @@ struct Ext4Vol {
     Ext4Ov *ov;
     u32 nov;
     u32 jr_trans, jr_blocks, jr_revoked, jr_badsum;   /* transactions replayed, blocks they gave, copies left out (revoked; failed their checksum) */
+    u32 jr_end;                                 /* the sequence number after the last transaction replayed (the next one's) */
     bool jr_done;                               /* the journal was replayed (jr_why says why not, when the volume needed it) */
     char jr_why[120];
     /* the cache of metadata blocks */
@@ -261,6 +309,29 @@ struct Ext4Vol {
     /* counters for the tests */
     u64 n_reads, n_read_bytes, n_hits, n_misses;
     u64 n_dx, n_dx_fallback;                    /* lookups the hash tree answered; directories whose tree was given up */
+    /* open inodes */
+    Ext4File *ohash[E4_OHASH];
+    /* the writer (ext4_write.c); everything below is zero for a read-only volume */
+    bool rw;                                    /* ext4_rw_begin() succeeded: the volume is being written */
+    bool csum;                                  /* metadata_csum: crc32c checksums on every structure */
+    bool gdt_csum;                              /* uninit_bg (gdt_csum) without metadata_csum: crc16 of the group descriptors */
+    u32 csum_seed;                              /* crc32c of the uuid, or s_checksum_seed (metadata_csum_seed) */
+    u8 *sb;                                     /* the superblock as read at the mount (1024 bytes), changed and written back by the writer */
+    u8 *gstate;                                 /* per group: 1 = never allocate here (its uninitialised block bitmap did not add up; logged once) */
+    u64 free_blocks, free_inodes;               /* the volume's free counts, kept up to date by every allocation */
+    u32 dir_rotor;                              /* where the search for a new directory's group starts */
+    u32 gen_next;                               /* i_generation of the next new inode */
+    int wr_err;                                 /* the first write error (sticky: the volume is not marked clean at the unmount) */
+    u64 n_writes, n_write_bytes;
+    u32 touched[16], ntouched;                  /* inodes written since the caller last looked (the glue refreshes their vnodes) */
+    u64 now_sec;                                /* the time the writer stamps (set by the caller before each operation) */
+    u32 now_ns;
+    Ext4Jnl *jnl;                               /* the journal of a journaled volume being written (NULL: none, or read only) */
+    u32 ndirty;                                 /* dirty slots of the cache (about: the journal's commit counts them itself) */
+    u64 n_commits;                              /* transactions committed */
+    int err;                                    /* the first error the writer could not undo (e4_error): from then on nothing is changed or written */
+    u64 sync_writes;                            /* n_writes after the last sync wrote the superblock (a sync with nothing new writes nothing) */
+    u64 nchange;                                /* metadata blocks changed so far (an operation that fails after its first change cannot be undone) */
 };
 
 /* ---- ext4_core.c ---- */
@@ -270,7 +341,9 @@ int  ext4_file_open(Ext4Vol *v, u32 ino, Ext4File **out);                       
 void ext4_file_close(Ext4File *f);
 ssize_t ext4_read(Ext4File *f, u64 off, void *buf, size_t n);                    /* regular files; -ENOKEY (encrypted), -EISDIR, -EIO; 0 at the end of the file */
 int  ext4_dir_lookup(Ext4File *dir, const char *name, u32 *ino);                 /* -ENOENT, -ENOKEY, -EIO; "." and ".." work too */
-int  ext4_dir_next(Ext4File *dir, u64 *cookie, Ext4DirEnt *out);                 /* 1 = an entry, 0 = end, <0 = error; cookie 0 starts; "." and ".." are not returned */
+int  ext4_dir_next(Ext4File *dir, u64 *cookie, Ext4DirEnt *out);                 /* 1 = an entry, 0 = end, <0 = error; cookie 0 starts; "." and ".." are not returned;
+                                                                                    a hashed directory in hash order (the cookie is a hash then), others in block order */
+void e4_dir_listing_reset(Ext4File *d);                                           /* (the writer, when a directory changes: the hash-order listing's caches go) */
 int  ext4_readlink(Ext4File *f, char *out, size_t cap);                          /* the target's length; writes at most cap bytes, no NUL; -EINVAL, -ENOKEY, -EIO */
 int  ext4_statfs(Ext4Vol *v, Ext4Stat *out);                                     /* sums the group descriptors */
 int  ext4_group_info(Ext4Vol *v, u32 group, u64 *inode_table, u32 *free_blocks, u32 *free_inodes);
@@ -283,5 +356,67 @@ int  ext4_dx_info(Ext4File *dir, u32 *version, u32 *levels);                    
 const char *ext4_flavour(const Ext4Vol *v);                                      /* "ext2", "ext3" or "ext4", by the features in use */
 size_t ext4_feature_text(const Ext4Vol *v, char *buf, size_t cap);               /* "has_journal extent 64bit ..." */
 int  ext4_probe_super(const void *sb, size_t len, char *fs, size_t fsn, char *label, size_t labeln);   /* is this 1024-byte superblock an ext2/3/4 one: its name and label (lsblk) */
+
+/* ---- ext4_core.c, for ext4_write.c (not for the glue) ---- */
+typedef struct { const u8 *p; u32 len; u64 base; } DirArea;
+int  e4_devread(Ext4Vol *v, u64 off, void *buf, size_t len);
+int  e4_vread(Ext4Vol *v, u64 blk, u32 within, u8 *out, size_t len);
+int  e4_bget(Ext4Vol *v, u64 blk, const u8 **out);
+bool e4_has_super(const Ext4Vol *v, u32 g);
+int  e4_inode_ptr(Ext4Vol *v, u32 ino, const u8 **raw);
+u32  e4_dt_of_mode(u32 mode);
+int  e4_decode_inode(Ext4Vol *v, u32 ino, const u8 *raw, Ext4File *f);
+bool e4_blk_ok(const Ext4Vol *v, u64 b);
+int  e4_dir_area_at(Ext4File *d, u64 pos, DirArea *a);
+int  e4_dirent_at(const Ext4Vol *v, bool wide_rec, const u8 *a, u32 len, u32 o, u32 *ino, u32 *nlen, u32 *ftype);
+u32  e4_ftype_to_dt(u32 ft);
+int  e4_dx_node(Ext4File *d, u64 lblk, bool root, u32 *version, u32 *levels, const u8 **slots, u32 *count);
+u32  e4_dx_find(const u8 *s, u32 count, u32 h);
+u32  e4_crc32c(u32 crc, const u8 *p, size_t n);
+
+/* ---- ext4_write.c: writing a volume (docs/EXT4.md, "Writing" and "The journal") ----
+ * Every call below returns 0 (or a count) or -errno, and leaves the volume consistent when it fails: what was allocated is given back. The caller sets v->now_sec and
+ * v->now_ns before each call (the times it stamps). Metadata is changed in the block cache and marked dirty; file data goes to the device at once. Without a journal
+ * dirty blocks are written back when their slot is reused and at ext4_sync(), and a crash between two syncs costs an e2fsck run; with one they belong to the running
+ * transaction, which ext4_sync() commits (ext4_journal.c), and a crash costs nothing but the changes after the last commit. */
+int  ext4_rw_check(Ext4Vol *v, char *why, size_t whyn);         /* can this volume be written by this driver: 0, or -EROFS with the reason (a feature, the state, no write callback) */
+int  ext4_rw_begin(Ext4Vol *v);                                  /* the read-write mount: the mount count and time on the disk (the state says "not clean" from the first change on) */
+int  ext4_sync(Ext4Vol *v);                                      /* every changed inode and metadata block, the device's flush, then the superblock: counts, and "clean" when it may */
+int  ext4_rw_end(Ext4Vol *v);                                    /* the unmount: ext4_sync; the volume is not written after it */
+bool ext4_pending(Ext4Vol *v);                                   /* changes that are not on the disk yet (the glue's flusher asks) */
+int  ext4_inode_flush(Ext4File *f);                              /* the inode's fields (mode, owner, times, size, links ...) into its slot of the inode table */
+int  ext4_create(Ext4File *dir, const char *name, u32 mode, u32 uid, u32 gid, Ext4File **out);       /* a regular file, fifo or socket (mode says which); -EEXIST */
+int  ext4_mkdir(Ext4File *dir, const char *name, u32 mode, u32 uid, u32 gid, Ext4File **out);
+int  ext4_symlink(Ext4File *dir, const char *name, const char *target, u32 uid, u32 gid, Ext4File **out);
+int  ext4_link(Ext4File *dir, const char *name, Ext4File *f);    /* a new name for f (not a directory) */
+int  ext4_unlink(Ext4File *dir, const char *name);               /* not a directory; the inode is freed at the last ext4_file_close() once no name is left */
+int  ext4_rmdir(Ext4File *dir, const char *name);
+int  ext4_rename(Ext4File *odir, const char *oname, Ext4File *ndir, const char *nname);   /* rename(2), over an existing name too */
+ssize_t ext4_write(Ext4File *f, u64 off, const void *buf, size_t n);                     /* regular files; holes are left where nothing was written */
+int  ext4_truncate(Ext4File *f, u64 size);                       /* regular files: frees the blocks past the end, keeps the tree as small as it can be */
+int  ext4_setattr(Ext4File *f, u32 mode, u32 uid, u32 gid);     /* mode: the permission bits (the type stays); ctime is now */
+int  ext4_settimes(Ext4File *f, s64 atime, u32 atime_ns, s64 mtime, u32 mtime_ns);       /* ctime is now */
+void e4_slot_writeback(Ext4Vol *v, Ext4Slot *s);                /* (ext4_core.c's cache: a dirty slot before it is reused) */
+int  e4_inode_release(Ext4File *f);                              /* (ext4_file_close: the last reference to an inode without names: its blocks and the inode go back) */
+int  e4_dev_write(Ext4Vol *v, u64 off, const void *buf, size_t len);    /* (for ext4_journal.c: the device, counted; an error is kept in v->wr_err) */
+int  e4_dev_flush(Ext4Vol *v);
+void e4_sb_update(Ext4Vol *v);                                   /* the superblock copy: write time, free counts, state, orphan list, features, checksum */
+void e4_error(Ext4Vol *v, int rc, const char *what);            /* damage noticed, or a change that cannot be completed nor undone: the volume is marked with errors,
+                                                                    with a journal its running transaction is abandoned, and nothing more is written */
+
+/* ---- ext4_journal.c: the journal of a journaled volume being written (docs/EXT4.md, "The journal") ---- */
+int  e4j_check(Ext4Vol *v, char *why, size_t whyn);             /* can this driver write the volume's journal: 0, or -EROFS with the reason */
+int  e4j_open(Ext4Vol *v, char *why, size_t whyn);              /* the read-write mount: the journal loaded, a pending replay written to the disk, the journal empty */
+void e4j_close(Ext4Vol *v);
+int  e4j_replay_on_disk(Ext4Vol *v);                             /* (e4j_open) the in-memory replay's blocks to their places */
+int  e4j_commit(Ext4Vol *v);                                     /* the running transaction: journal, commit block, checkpoint, journal empty */
+void e4j_abort(Ext4Vol *v);                                      /* (e4_error) the running transaction is abandoned; the last commit's superblock gets the error bit */
+int  e4j_op_begin(Ext4Vol *v);                                   /* before an operation: commit a transaction that grew too big */
+void e4j_put(Ext4Vol *v, u64 blk, u8 *buf);                     /* a dirty block leaves its cache slot into the running transaction (buf is the transaction's now) */
+u8  *e4j_take(Ext4Vol *v, u64 blk);                              /* ... and comes back to a slot (NULL: not in the transaction) */
+void e4j_drop(Ext4Vol *v, u64 blk);                              /* a freed block leaves the transaction */
+u32  e4j_pending(const Ext4Vol *v);                              /* blocks of the transaction outside the cache */
+int  e4j_busy_add(Ext4Vol *v, u64 start, u64 len);               /* freed in the running transaction: not handed out before its commit (-ENOMEM) */
+u64  e4j_busy_end(const Ext4Vol *v, u64 blk);                    /* blk when it is not busy, else the first block after its busy range */
 
 #endif

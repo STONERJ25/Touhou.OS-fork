@@ -1,12 +1,12 @@
 """Kernel hardening (docs/HARDENING.md): execve limits, the system call fuzzer, resource exhaustion, SMEP/SMAP, the lockup
-detector, panic screens. The guest programs live in user/test/ and are installed in /usr/lib/kernel-tests (not in anybody's PATH)."""
+detector, panic screens. The guest programs live in user/test/ and are installed in /ScarletDevilMansion/lib/kernel-tests (not in anybody's PATH)."""
 import re
 
 import test_shell
 from harness import test, Qemu
 
 PROMPT = test_shell.PROMPT
-TESTS_DIR = "/usr/lib/kernel-tests"
+TESTS_DIR = "/ScarletDevilMansion/lib/kernel-tests"
 
 
 def guest_program(vm, cmd, timeout=240):
@@ -22,13 +22,13 @@ def guest_program(vm, cmd, timeout=240):
 EXEC_SHELL = [
     ("mkdir -p /tmp/exd && cd /tmp/exd && seq 1 3000 | xargs touch && ls | wc -l", "3000", 0),
     ("cd /tmp/exd && ls * | wc -l", "3000", 0),
-    ("cd /tmp/exd && /bin/ls -l * | wc -l", "3000", 0),
+    ("cd /tmp/exd && /ScarletDevilMansion/bin/ls -l * | wc -l", "3000", 0),
     ("cd /tmp/exd && rm * && ls | wc -l", "0", 0),
     ("seq 1 100000 | xargs echo | wc -w", "100000", 0),                         # batched into command lines that fit
     ("seq 1 100000 | xargs -n 30000 echo | wc -l", "4", 0),
     ("gapsh -c 'echo $#' x $(seq 1 5000)", "5000", 0),
     ("gapsh -c 'echo $#' x $(seq 1 40000) 2>&1", "Argument list too long", None),   # over the 32768 entries: a clean error
-    ("/bin/true $(seq 1 40000); echo rc=$?", "Argument list too long", None),
+    ("/ScarletDevilMansion/bin/true $(seq 1 40000); echo rc=$?", "Argument list too long", None),
     ("cd /; rmdir /tmp/exd", "", 0),
 ]
 

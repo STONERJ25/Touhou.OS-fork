@@ -476,12 +476,27 @@ def run_local(groups, args):
 
 # ---------------------------------------------------------------------------------------------- main
 
+def stay_awake():
+    """Asks Windows not to idle-sleep while this process runs (SetThreadExecutionState with ES_CONTINUOUS | ES_SYSTEM_REQUIRED, the request a media player
+    makes; it ends with the process and changes no setting). On 2026-11-30 the PC slept from about 18:00 to 11:13 in the middle of a run, the guests' clocks
+    and the parts' timeouts went wrong and the run was lost. A closed lid or a Sleep chosen by hand still sleeps."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        if ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001):
+            print("suite: Windows is asked not to idle-sleep while the suite runs", flush=True)
+    except (AttributeError, OSError):
+        pass
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
         except AttributeError:
             pass
+    stay_awake()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     how = ap.add_mutually_exclusive_group()
     how.add_argument("--groups", help="comma-separated names of the named groups to run (default: all of them)")

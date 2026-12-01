@@ -1,0 +1,41 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Events</title>
+<script>var order = ["head inline"];</script>
+<script src="js-ext-defer.js" defer></script>
+<script src="js-ext-blocking.js"></script>
+<script src="js-ext-async.js" async></script>
+<style>
+body { margin: 0; font: 16px sans-serif; }
+#nav { position: absolute; left: 20px; top: 20px; width: 150px; height: 30px; display: block; background: #ffe0e0; }
+#plain { position: absolute; left: 20px; top: 70px; width: 150px; height: 30px; display: block; background: #e0ffe0; }
+#jslink { position: absolute; left: 20px; top: 120px; width: 150px; height: 30px; display: block; background: #e0e0ff; }
+#keys { position: absolute; left: 300px; top: 20px; margin: 0; }
+#outer { position: absolute; left: 300px; top: 80px; width: 200px; height: 100px; background: #ccc; }
+#inner { position: absolute; left: 50px; top: 25px; width: 100px; height: 50px; background: #888; }
+</style></head>
+<body>
+<a id="nav" href="js-form-done.html">stays here</a>
+<a id="plain" href="js-form-done.html">goes there</a>
+<a id="jslink" href="javascript:document.getElementById(%22keys%22).textContent=%22from%20a%20javascript%20link%22">javascript link</a>
+<p id="keys">no keys yet</p>
+<div id="outer"><div id="inner"></div></div>
+<script>
+order.push("body inline");
+document.getElementById("nav").addEventListener("click", function (e) { e.preventDefault(); order.push("link prevented"); });
+var keys = [];
+document.addEventListener("keydown", function (e) {
+  keys.push(e.key + ":" + e.code + ":" + e.keyCode);
+  document.getElementById("keys").textContent = keys.join(" ");
+  if (e.key === "ArrowDown") e.preventDefault();
+});
+document.addEventListener("keyup", function (e) { keys.push("up:" + e.key); });
+var clicks = [];
+document.getElementById("outer").addEventListener("click", function (e) { clicks.push("outer<" + e.target.id + ">"); });
+document.getElementById("inner").addEventListener("click", function (e) { clicks.push("inner@" + e.clientX + "," + e.clientY + ":" + e.isTrusted); });
+document.getElementById("inner").addEventListener("mousedown", function (e) { clicks.push("down:" + e.button + ":" + e.detail); });
+document.getElementById("inner").addEventListener("mouseup", function () { clicks.push("up"); });
+document.getElementById("inner").addEventListener("dblclick", function () { clicks.push("dbl"); });
+document.addEventListener("DOMContentLoaded", function () { order.push("DOMContentLoaded"); });
+window.onload = function () { order.push("load"); };
+</script>
+</body></html>

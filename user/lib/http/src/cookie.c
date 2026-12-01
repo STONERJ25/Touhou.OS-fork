@@ -1,35 +1,44 @@
 /*
- * A cookie jar in memory for libhttp (RFC 6265 sections 5.1 to 5.4): Set-Cookie with Expires, Max-Age, Domain, Path and Secure;
- * the Cookie header for a request. HttpOnly and SameSite are read past (there is no script here to hide cookies from).
+ * A cookie jar in memory for libhttp: RFC 6265 sections 5.1 to 5.4 (Set-Cookie with Expires, Max-Age, Domain, Path, Secure and
+ * HttpOnly; the Cookie header for a request) and the parts of its successor draft (RFC 6265bis) that browsers apply: SameSite
+ * (Strict, Lax, None; a cookie without it is Lax), SameSite=None only with Secure, Secure cookies only from secure origins and
+ * left alone by insecure ones, the __Secure- and __Host- name prefixes, and the "non-HTTP API" (a page's document.cookie), which
+ * neither reads nor writes HttpOnly cookies.
+ *
+ * Callers that are not browsers use http_jar_set and http_jar_header: the HTTP API, same-site. The browser describes each use with
+ * an HttpCookieContext. The jar has no lock: a program that uses it from several threads serialises the calls (the browser does).
  *
  * Not done: the public suffix list (a Domain attribute without a dot is refused, which stops "com" but not "co.uk"), persistence
- * across runs, more than 300 cookies (the oldest is dropped).
+ * across runs. Limits: 600 cookies (the oldest goes), 50 per domain, a name and value of 4096 bytes together.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <http.h>
 
-#define MAX_COOKIES 300
+#define MAX_COOKIES 600
+#define MAX_PER_DOMAIN 50
+
+enum { SS_DEFAULT = 0, SS_NONE, SS_LAX, SS_STRICT };
 
 typedef struct {
-    char name[128];
-    char value[1024];
+    char name[256];
+    char value[4096];
     char domain[HTTP_MAX_HOST];
-    char path[256];
-    int host_only, secure;
+    char path[1024];
+    int host_only, secure, http_only, same_site;
     int64_t expires;                                             /* 0: until the program ends */
     uint64_t order;                                              /* creation order, for ties */
 } cookie;
 
 struct HttpCookieJar {
-    cookie c[MAX_COOKIES];
-    int n;
+    cookie *c;                                                   /* grows as cookies come: a full jar is 3.4 MB, most stay small */
+    int n, cap;
     uint64_t next;
 };
 
 HttpCookieJar *http_jar_new(void) { return calloc(1, sizeof(HttpCookieJar)); }
-void http_jar_free(HttpCookieJar *j) { free(j); }
+void http_jar_free(HttpCookieJar *j) { if (j) free(j->c); free(j); }
 int http_jar_count(const HttpCookieJar *j) { return j ? j->n : 0; }
 
 static int lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
@@ -77,6 +86,12 @@ static void default_path(const HttpUrl *u, char *out, size_t cap) {
     else snprintf(out, cap, "%.*s", (int)last, u->path);
 }
 
+/* https, and the hosts browsers treat as potentially trustworthy although plain (the machine itself) */
+static int secure_origin(const HttpUrl *u) {
+    return strcmp(u->scheme, "https") == 0 || strcmp(u->host, "localhost") == 0 || strcmp(u->host, "127.0.0.1") == 0 || strcmp(u->host, "::1") == 0 ||
+           strcmp(u->host, "[::1]") == 0;
+}
+
 /* RFC 6265 5.1.1, the parts that matter: a time hh:mm:ss, a day 1-31, a month name, a year (two digits: 70-99 are 19xx) */
 static int64_t cookie_date(const char *s, size_t n) {
     static const char *months = "janfebmaraprmayjunjulaugsepoctnovdec";
@@ -113,8 +128,13 @@ static int64_t cookie_date(const char *s, size_t n) {
     return (era * 146097 + doe - 719468) * 86400 + hh * 3600 + mi * 60 + ss;
 }
 
-void http_jar_set(HttpCookieJar *j, const HttpUrl *from, const char *sc, int64_t now) {
+static const HttpCookieContext http_same_site = { 0, 0, 0 };
+
+static void drop(HttpCookieJar *j, int i) { j->c[i] = j->c[--j->n]; }
+
+void http_jar_set_ctx(HttpCookieJar *j, const HttpUrl *from, const char *sc, int64_t now, const HttpCookieContext *cx) {
     if (!j || !from || !sc) return;
+    if (!cx) cx = &http_same_site;
     size_t total = strlen(sc), first = strcspn(sc, ";");
     const char *nv = sc;
     size_t nvl = first;
@@ -124,13 +144,18 @@ void http_jar_set(HttpCookieJar *j, const HttpUrl *from, const char *sc, int64_t
     size_t nl = (size_t)(eq - nv), vl = nvl - nl - 1;
     trim(&name, &nl);
     trim(&value, &vl);
-    if (nl == 0 || nl >= sizeof ((cookie *)0)->name || vl >= sizeof ((cookie *)0)->value) return;
+    if (nl == 0 || nl >= sizeof ((cookie *)0)->name || vl >= sizeof ((cookie *)0)->value || nl + vl > 4096) return;
+    for (size_t q = 0; q < nl + vl; q++) {                           /* control characters end the cookie (6265bis 5.6 step 1) */
+        unsigned char ch = (unsigned char)(q < nl ? name[q] : value[q - nl]);
+        if (ch < 0x20 && ch != '\t') return;
+        if (ch == 0x7F) return;
+    }
     cookie k;
     memset(&k, 0, sizeof k);
     memcpy(k.name, name, nl);
     memcpy(k.value, value, vl);
     int64_t max_age = 0, expires = 0;
-    int have_max_age = 0, have_expires = 0;
+    int have_max_age = 0, have_expires = 0, have_domain = 0, have_path = 0;
     char domain[HTTP_MAX_HOST] = "";
     default_path(from, k.path, sizeof k.path);
     for (size_t i = first; i < total;) {
@@ -141,6 +166,7 @@ void http_jar_set(HttpCookieJar *j, const HttpUrl *from, const char *sc, int64_t
         const char *aeq = memchr(a, '=', al);
         if (aeq) { av = aeq + 1; avl = al - (size_t)(aeq - a) - 1; al = (size_t)(aeq - a); trim(&av, &avl); }
         trim(&a, &al);
+        if (avl > 1024) { i = e; continue; }                         /* an attribute value longer than 1024 bytes is ignored (6265bis) */
         if (al == 7 && ieqn(a, "expires", 7) && av) {
             int64_t t = cookie_date(av, avl);
             if (t >= 0) { expires = t; have_expires = 1; }
@@ -157,15 +183,29 @@ void http_jar_set(HttpCookieJar *j, const HttpUrl *from, const char *sc, int64_t
             if (avl && avl < sizeof domain) {
                 for (size_t q = 0; q < avl; q++) domain[q] = (char)lower((unsigned char)av[q]);
                 domain[avl] = 0;
+                have_domain = 1;
             }
-        } else if (al == 4 && ieqn(a, "path", 4) && av && avl && av[0] == '/' && avl < sizeof k.path) {
-            memcpy(k.path, av, avl);
-            k.path[avl] = 0;
+        } else if (al == 4 && ieqn(a, "path", 4)) {
+            if (av && avl && av[0] == '/' && avl < sizeof k.path) { memcpy(k.path, av, avl); k.path[avl] = 0; have_path = 1; }
+            else default_path(from, k.path, sizeof k.path);
         } else if (al == 6 && ieqn(a, "secure", 6)) {
             k.secure = 1;
+        } else if (al == 8 && ieqn(a, "httponly", 8)) {
+            k.http_only = 1;
+        } else if (al == 8 && ieqn(a, "samesite", 8)) {
+            if (av && avl == 4 && ieqn(av, "none", 4)) k.same_site = SS_NONE;
+            else if (av && avl == 3 && ieqn(av, "lax", 3)) k.same_site = SS_LAX;
+            else if (av && avl == 6 && ieqn(av, "strict", 6)) k.same_site = SS_STRICT;
+            else k.same_site = SS_DEFAULT;                           /* an unknown value: as if there were none */
         }
         i = e;
     }
+    if (k.secure && !secure_origin(from)) return;                    /* Secure cookies only from secure origins (6265bis 5.7 step 8) */
+    if (cx->script && k.http_only) return;                           /* a script cannot make an HttpOnly cookie */
+    if (k.same_site == SS_NONE && !k.secure) return;                 /* SameSite=None needs Secure */
+    if (k.same_site != SS_NONE && cx->cross_site && !cx->top_level_get) return;   /* a cross-site subresource cannot set a SameSite cookie */
+    if (!strncmp(k.name, "__Secure-", 9) && !(k.secure && secure_origin(from))) return;
+    if (!strncmp(k.name, "__Host-", 7) && !(k.secure && secure_origin(from) && !have_domain && have_path && !strcmp(k.path, "/"))) return;
     if (domain[0]) {
         if (!domain_match(from->host, domain) || (!strchr(domain, '.') && strcmp(domain, from->host) != 0)) return;   /* 5.3 step 6 */
         snprintf(k.domain, sizeof k.domain, "%s", domain);
@@ -175,11 +215,17 @@ void http_jar_set(HttpCookieJar *j, const HttpUrl *from, const char *sc, int64_t
     }
     if (have_max_age) k.expires = max_age <= 0 ? 1 : now + max_age;
     else if (have_expires) k.expires = expires > 0 ? expires : 1;
+    /* an insecure origin leaves alone the Secure cookies of the same name whose domain and path cover this one (6265bis 5.7 step 15) */
+    if (!k.secure && !secure_origin(from))
+        for (int i = 0; i < j->n; i++)
+            if (j->c[i].secure && !strcmp(j->c[i].name, k.name) && (domain_match(k.domain, j->c[i].domain) || domain_match(j->c[i].domain, k.domain)) &&
+                path_match(k.path, strlen(k.path), j->c[i].path)) return;
     int idx = -1;
     for (int i = 0; i < j->n; i++)
         if (!strcmp(j->c[i].name, k.name) && !strcmp(j->c[i].domain, k.domain) && !strcmp(j->c[i].path, k.path) && j->c[i].host_only == k.host_only) idx = i;
+    if (idx >= 0 && cx->script && j->c[idx].http_only) return;      /* a script cannot replace or delete an HttpOnly cookie */
     if (k.expires && k.expires <= now) {                             /* an expiry in the past deletes */
-        if (idx >= 0) j->c[idx] = j->c[--j->n];
+        if (idx >= 0) drop(j, idx);
         return;
     }
     if (idx >= 0) {
@@ -187,21 +233,38 @@ void http_jar_set(HttpCookieJar *j, const HttpUrl *from, const char *sc, int64_t
         j->c[idx] = k;
         return;
     }
-    if (j->n == MAX_COOKIES) {                                       /* full: the oldest goes */
-        int old = 0;
+    for (int i = 0; i < j->n; i++)                                   /* the ones that have expired make room first */
+        if (j->c[i].expires && j->c[i].expires <= now) drop(j, i--);
+    int same = 0, old = -1;
+    for (int i = 0; i < j->n; i++)
+        if (!strcmp(j->c[i].domain, k.domain)) { same++; if (old < 0 || j->c[i].order < j->c[old].order) old = i; }
+    if (same >= MAX_PER_DOMAIN && old >= 0) drop(j, old);           /* too many for this domain: its oldest goes */
+    else if (j->n == MAX_COOKIES) {                                  /* full: the oldest goes */
+        old = 0;
         for (int i = 1; i < j->n; i++)
             if (j->c[i].order < j->c[old].order) old = i;
-        j->c[old] = j->c[--j->n];
+        drop(j, old);
+    }
+    if (j->n == j->cap) {
+        int cap = j->cap ? j->cap * 2 : 16;
+        if (cap > MAX_COOKIES) cap = MAX_COOKIES;
+        cookie *grown = realloc(j->c, (size_t)cap * sizeof *grown);
+        if (!grown) return;                                          /* out of memory: this cookie is not kept */
+        j->c = grown;
+        j->cap = cap;
     }
     k.order = j->next++;
     j->c[j->n++] = k;
 }
 
-int http_jar_header(HttpCookieJar *j, const HttpUrl *to, int64_t now, char *buf, size_t cap) {
+void http_jar_set(HttpCookieJar *j, const HttpUrl *from, const char *sc, int64_t now) { http_jar_set_ctx(j, from, sc, now, NULL); }
+
+int http_jar_header_ctx(HttpCookieJar *j, const HttpUrl *to, int64_t now, const HttpCookieContext *cx, char *buf, size_t cap) {
     if (cap) buf[0] = 0;
     if (!j || !to || cap == 0) return 0;
+    if (!cx) cx = &http_same_site;
     size_t rlen = strcspn(to->path, "?");
-    int secure = strcmp(to->scheme, "https") == 0;
+    int secure = secure_origin(to);
     const cookie *pick[MAX_COOKIES];
     int n = 0;
     for (int i = 0; i < j->n; i++) {
@@ -209,6 +272,8 @@ int http_jar_header(HttpCookieJar *j, const HttpUrl *to, int64_t now, char *buf,
         if (k->expires && k->expires <= now) continue;
         if (k->host_only ? strcmp(to->host, k->domain) != 0 : !domain_match(to->host, k->domain)) continue;
         if (!path_match(to->path, rlen, k->path) || (k->secure && !secure)) continue;
+        if (k->http_only && cx->script) continue;                    /* document.cookie does not see HttpOnly cookies */
+        if (cx->cross_site && k->same_site != SS_NONE && (k->same_site == SS_STRICT || !cx->top_level_get)) continue;
         pick[n++] = k;
     }
     for (int a = 1; a < n; a++)                                      /* longer paths first, then older (5.4 step 2) */
@@ -230,3 +295,5 @@ int http_jar_header(HttpCookieJar *j, const HttpUrl *to, int64_t now, char *buf,
     }
     return used;
 }
+
+int http_jar_header(HttpCookieJar *j, const HttpUrl *to, int64_t now, char *buf, size_t cap) { return http_jar_header_ctx(j, to, now, NULL, buf, cap); }

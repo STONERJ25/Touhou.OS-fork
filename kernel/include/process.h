@@ -122,7 +122,10 @@ typedef struct Process {
     u64 arg_start, arg_end, env_start, env_end, start_stack;   /* where execve put the arguments, the environment and the initial stack pointer (the strings are read back through the page tables: /proc/<pid>/cmdline, environ) */
     u8 abi;                         /* system call personality: ABI_NATIVE or ABI_LINUX (docs/COMPAT.md); fork copies it, execve picks it from the file's markers (a file with none, or SYS_setabi's request: see exec.c) */
     u8 exec_abi;                    /* SYS_setabi: the personality of the next successful execve, plus one (0 = no request) */
-    /* The Linux root (docs/COMPAT.md, kernel/linux/root.c): a Linux program started from a native one runs inside the tmpfs mounted on /linux, which is "/" for it */
+    bool nocase;                    /* SYS_namecase: lookups also find a name that differs only in case (a Windows program's; kernel/fs/vfs.c dir_lookup); fork copies it, execve clears it */
+    /* A Linux root of its own (kernel/linux/root.c): since phase 1B of docs/UNIFIED_ROOT.md (2026-11-30) `linuxroot` installs a distribution into the real root and nothing
+     * is mounted on /linux, so Linux programs run in the real root. Only a volume mounted on /linux by hand (a Linux ext4 disk, docs/EXT4.md) is "/" for a Linux program
+     * that a native one starts. */
     VNode *root;                    /* what "/" means to this process: NULL = the real root; else the root of the Linux tree (a reference; fork copies it, a native exec drops it) */
     bool exec_noroot;               /* SYS_setabi(ABI_LINUX | ABI_NOROOT): the next Linux program runs in the real root (a Linux binary kept at a native path) */
     u64 alarm_at;                   /* alarm(): the uptime in ms at which SIGALRM is sent (0 = no alarm); kept across execve, not inherited by fork */

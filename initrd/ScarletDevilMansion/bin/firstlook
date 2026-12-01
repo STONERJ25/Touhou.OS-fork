@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/ScarletDevilMansion/bin/gapsh
 # firstlook -- everything worth sending after a first boot on a new PC, in one file.
 #
 # It only reads (disks, /proc, the kernel log), but the disks are root's, so: su marisa -c "sudo firstlook"

@@ -1,0 +1,10 @@
+Package: hello-gensokyo
+Version: 1.0
+Architecture: all
+Maintainer: TouhouOS tests <tests@touhouos.invalid>
+Installed-Size: 1
+Section: misc
+Priority: optional
+Description: a test package for dpkg on TouhouOS
+ It installs a script and a configuration file, and its maintainer scripts
+ say when they run.

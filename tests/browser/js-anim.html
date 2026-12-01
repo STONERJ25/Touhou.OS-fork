@@ -1,0 +1,30 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Moving</title>
+<style>
+body { margin: 0; background: #fff; }
+#box { position: absolute; left: 0; top: 40px; width: 50px; height: 50px; background: #0000cc; }
+#ticks { position: absolute; left: 0; top: 0; margin: 0; }
+</style></head>
+<body>
+<p id="ticks">0</p>
+<div id="box"></div>
+<script>
+/* the box walks 300 pixels to the right in steps of 10, one every 20 ms (a timer), then the frames count up to 10 */
+var x = 0, ticks = 0, frames = 0, started = performance.now();
+function step() {
+  x += 10;
+  document.getElementById("box").style.left = x + "px";
+  ticks++;
+  document.getElementById("ticks").textContent = String(ticks);
+  if (x < 300) setTimeout(step, 20);
+  else requestAnimationFrame(frame);
+}
+function frame(t) {
+  frames++;
+  if (frames < 10) requestAnimationFrame(frame);
+  else { document.title = "Moved in " + Math.round(t - started) + " ms"; console.log("animation done", ticks, frames); }
+}
+setTimeout(step, 20);
+var interval = setInterval(function () { if (x >= 300) { clearInterval(interval); console.log("interval stopped"); } }, 30);
+</script>
+</body></html>

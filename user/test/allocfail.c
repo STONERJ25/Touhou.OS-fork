@@ -112,12 +112,12 @@ static void do_exec(void) {
     if (!check("fork for exec", pid, "A")) return;
     if (pid == 0) {
         char *argv[] = { "true", "a", "b", NULL }, *envp[] = { "X=1", NULL };
-        execve("/bin/true", argv, envp);
+        execve("/ScarletDevilMansion/bin/true", argv, envp);
         _exit(errno == ENOMEM ? 100 : 101);
     }
     int st = 0;
     if (waitpid(pid, &st, 0) != pid) { wrong("waitpid after exec"); return; }
-    if (WIFEXITED(st) && WEXITSTATUS(st) == 0) { w_ok++; return; }                   /* /bin/true ran */
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 0) { w_ok++; return; }                   /* true ran */
     if (WIFEXITED(st) && WEXITSTATUS(st) == 100) { w_nomem++; return; }              /* execve said ENOMEM and the old image went on */
     if (WIFSIGNALED(st) && (WTERMSIG(st) == SIGKILL || WTERMSIG(st) == SIGSEGV)) { w_nomem++; return; }     /* past the point of no return: the process cannot go on */
     w_bad++;
@@ -214,7 +214,7 @@ static void do_bigtable(void) {
 }
 
 static void do_dir(void) {
-    DIR *d = opendir("/usr/lib/kernel-tests");
+    DIR *d = opendir("/ScarletDevilMansion/lib/kernel-tests");
     if (!check("opendir", d ? 0 : -1, NULL)) return;
     int n = 0;
     while (readdir(d)) n++;

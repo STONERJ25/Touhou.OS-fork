@@ -1,7 +1,7 @@
 .page group 5 the group database
 
 # DESCRIPTION
-`/Hakurei/etc/group` lists the groups, one per line, in four fields separated by colons:
+`/etc/group` lists the groups, one per line, in four fields separated by colons:
 
     name:password:gid:member,member,...
 

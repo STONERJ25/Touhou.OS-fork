@@ -1,0 +1,26 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Counter 0</title>
+<style>
+body { margin: 0; font: 16px sans-serif; background: #fff; }
+#inc { position: absolute; left: 20px; top: 20px; width: 160px; height: 40px; font-size: 18px; }
+#box { position: absolute; left: 300px; top: 20px; width: 100px; height: 100px; background: #c8102e; }
+#count { position: absolute; left: 20px; top: 80px; margin: 0; font-size: 24px; }
+</style></head>
+<body>
+<button id="inc" onclick="bump(1)">Add one</button>
+<button id="say" style="position:absolute;left:20px;top:140px;width:160px;height:40px"
+  onclick="alert('Counter is ' + count); document.getElementById('box').style.background = '#0000cc'">Say it</button>
+<div id="box"></div>
+<p id="count">0</p>
+<noscript><p id="noscript">scripts are off</p></noscript>
+<script>
+var count = 0;
+function bump(n) {
+  count += n;
+  document.getElementById("count").textContent = String(count);
+  document.getElementById("box").style.background = count % 2 ? "#00aa00" : "#c8102e";
+  document.title = "Counter " + count;
+}
+document.getElementById("inc").addEventListener("click", function (e) { console.log("clicked", count, e.type, e.target.id); });
+</script>
+</body></html>

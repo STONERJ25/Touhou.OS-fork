@@ -14,6 +14,7 @@
 #include "linux.h"
 #include "pollq.h"
 #include "pagecache.h"
+#include "filelock.h"
 
 extern void syscall_entry(void);
 void machine_poweroff(void);
@@ -158,6 +159,29 @@ static long sys_setabi(TrapFrame *tf) {
     if (abi != ABI_NATIVE && abi != ABI_LINUX) return -EINVAL;
     me()->exec_abi = (u8)(abi + 1);
     me()->exec_noroot = noroot;
+    return 0;
+}
+
+/* namecase(flags): NAMECASE_FOLD makes every lookup of this process also find a name that differs from the asked one only in case, as a Windows program expects
+ * (winrun asks at its start; docs/UNIFIED_ROOT.md, phase 2, and kernel/fs/vfs.c dir_lookup); 0 turns it off; -1 only asks. The result is the setting before. */
+static long sys_namecase(TrapFrame *tf) {
+    long flags = (long)A0(tf);
+    Process *p = me();
+    long was = p->nocase ? NAMECASE_FOLD : 0;
+    if (flags == -1) return was;
+    if (flags & ~(long)NAMECASE_FOLD) return -EINVAL;
+    p->nocase = (flags & NAMECASE_FOLD) != 0;
+    return was;
+}
+
+/* sigaltstack(sp, size): the calling thread's alternate signal stack, where a handler with SA_NATIVE_ONSTACK gets its frame (kernel/sys/signal.c); size 0
+ * removes it. winrun gives every Windows thread one, so that STATUS_STACK_OVERFLOW can be raised on a stack that has run out (2026-12-01, docs/WINDOWS.md).
+ * The Linux personality has its own call (kernel/linux/signal.c); both set the same two fields, which exec clears. */
+static long sys_sigaltstack(TrapFrame *tf) {
+    u64 sp = A0(tf), size = A1(tf);
+    if (size && (size < 4096 || sp >= USER_TOP || size > USER_TOP - sp)) return -EINVAL;
+    current->alt_sp = size ? sp : 0;
+    current->alt_size = size;
     return 0;
 }
 
@@ -599,6 +623,7 @@ static long sys_fcntl(TrapFrame *tf) {
     case F_SETFD: rc = fd_setflags(p, fd, (u8)A2(tf), 0xff); break;
     case F_GETFL: rc = f->flags; break;
     case F_SETFL: f->flags = (f->flags & O_ACCMODE) | ((int)A2(tf) & (O_APPEND | O_NONBLOCK)); rc = 0; break;
+    case F_GETLK: case F_SETLK: case F_SETLKW: rc = filelock_fcntl(p, fd, (int)A1(tf), false, A2(tf)); break;     /* the record locks Linux programs share (kernel/fs/filelock.c) */
     default: rc = -EINVAL;
     }
     file_put(f);
@@ -804,6 +829,7 @@ static long sys_reboot(TrapFrame *tf) {
     if (how == REBOOT_POWEROFF) machine_prepare_poweroff();                 /* Wake on LAN: armed first, so that what it logs reaches the disk below */
     bootlog_shutdown();                                                     /* the kernel log on the stick gets its last lines first */
     vfs_sync_all();                                                         /* never leave the shrine with unwritten records */
+    storage_shutdown();                                                     /* the OUTSIDEWORLD volume's binds, then the volume, unmounted: clean (kernel/fs/mountpolicy.c) */
     if ((how & 0xFF00) == 0x100) qemu_exit((int)(how & 0xFF));            /* test harness: leave QEMU with a status */
     klog("Gensokyo", "%s requested by '%s'", how == REBOOT_POWEROFF ? "poweroff" : "restart", me()->name);
     if (how == REBOOT_POWEROFF) machine_poweroff();
@@ -916,7 +942,8 @@ static SyscallFn g_table[SYS_nsyscalls] = {
     [SYS_sigreturn] = sys_sigreturn, [SYS_sigprocmask] = sys_sigprocmask, [SYS_truncate] = sys_truncate,
     [SYS_access] = sys_access, [SYS_setsid] = sys_setsid, [SYS_mprotect] = sys_mprotect, [SYS_pause] = sys_pause,
     [SYS_setname] = sys_setname, [SYS_debuglog] = sys_debuglog, [SYS_gettime_ms] = sys_gettime_ms,
-    [SYS_tcsetpgrp] = sys_tcsetpgrp, [SYS_statfs] = sys_statfs, [SYS_setabi] = sys_setabi, [SYS_alarm] = sys_alarm,
+    [SYS_tcsetpgrp] = sys_tcsetpgrp, [SYS_statfs] = sys_statfs, [SYS_setabi] = sys_setabi, [SYS_alarm] = sys_alarm, [SYS_namecase] = sys_namecase,
+    [SYS_sigaltstack] = sys_sigaltstack,
 };
 
 void syscall_register(int nr, SyscallFn fn) {

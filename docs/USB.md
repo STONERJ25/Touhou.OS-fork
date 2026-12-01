@@ -55,7 +55,10 @@ hot-plug path when it is ready, after the session has started. A normal boot wit
 (a second of it is a pause between configuring a stick and the first command: many cheap sticks lock up when spoken to at once; Linux waits 1 s too).
 
 Every wait has a timeout: commands 5 s (Linux's value), control transfers 2.5-3 s, port resets 1.5 s (warm 4 s), BIOS hand-off 1 s,
-HCRST 2 s. If the controller itself stops answering (all-ones register reads, `HSE`/`HCE`, unexpected halt, command ring that cannot be
+HCRST 2 s. Each is measured against the uptime (`end = uptime_ms() + N`); none counts sleeps of a millisecond, since how long one `task_sleep_ms(1)`
+lasts depends on the scheduler and on whether usbd gets the CPU at the tick (from 2026-11-30 to 2026-12-01 it took two ticks, `usb_msleep` counted
+them and took twice its time, and the sticks' simulated hangs pushed their bring-up past the 8 s rendezvous: POWER_AND_TIME.md, "The kernel's own
+waits count in ticks"). If the controller itself stops answering (all-ones register reads, `HSE`/`HCE`, unexpected halt, command ring that cannot be
 stopped) `x_die()` prints one line, clears `RUN`, marks the bus dead, releases all keys, and drops every device without freeing memory the
 controller might still write to.
 
@@ -446,6 +449,10 @@ OVMF twice. The soft fallbacks have their own tests, **all of them simulated ins
 quirk on a read-only stick: real DATA PROTECT), `usbstor_residue_lies` (`residue:1`, `badresidue:1`), `usbstor_ladder_steps_down` and `usbstor_ladder_bottom`
 (`maxlen:16384`, `maxlen:2048`), `usbstor_capacity_fallbacks` (`cap10max:1,rc16illegal:1`, `cap10max:1`, `bsz0:1`) and `usbstor_quirks_cmdline` (a quirk line with
 `chunk4k,fixcap,nosync,slowstart`, an entry for another stick, a malformed entry and an unknown flag).
+Three of them need the bring-up to end within the boot's 8 s rendezvous (`usbstor_silent_stick_bounded` and `usbstor_ladder_bottom` fail on `still busy
+after` in the log, `usbstor_get_max_lun_hang` reads `/proc/usbstorage` as soon as the session starts), so they depend on a simulated hang lasting its timeout
+and no more: with one hang of 3 s, two of 1.5 s and two of 2 s they settle the bus after 3.9 to 5.0 s (2026-12-01; `[Kappa] usb: the bus settled after N ms`
+in the log). When they fail with the LUN still `starting`, look at how long a sleep of the usbd thread lasts first.
 
 Harness notes: QMP `input-send-event` with a `device` argument names a *display*, and QEMU 11 aborts on any other id, so
 `Qemu._input` no longer forwards it. Default routing already works: a usb-kbd becomes the default keyboard when it is created or

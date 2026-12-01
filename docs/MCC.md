@@ -6,12 +6,12 @@ TouhouOS executables, `mld` is the linker it calls, `mar` the archiver. The sour
 
 | Command | Where | What |
 |---------|-------|------|
-| `mcc`, `cc` | `/bin/mcc`, `/bin/cc` | driver: preprocess, compile, link (`-c`, `-E`, `-o`, `-I`, `-D`, `-U`, `-l`, `-L`, `-s`, `-M`...) |
-| `mld` | `/bin/mld` | linker: objects and archives to an executable with the layout of `user/user.ld` |
-| `mar` | `/bin/mar` | archiver: `mar rcs libx.a a.o b.o`, `t`, `x`, `d` |
+| `mcc`, `cc` | `/ScarletDevilMansion/bin/mcc`, `/ScarletDevilMansion/bin/cc` | driver: preprocess, compile, link (`-c`, `-E`, `-o`, `-I`, `-D`, `-U`, `-l`, `-L`, `-s`, `-M`...) |
+| `mld` | `/ScarletDevilMansion/bin/mld` | linker: objects and archives to an executable with the layout of `user/user.ld` |
+| `mar` | `/ScarletDevilMansion/bin/mar` | archiver: `mar rcs libx.a a.o b.o`, `t`, `x`, `d` |
 | manuals | `mcc(1)` (also `cc`), `mld(1)`, `mar(1)` | `man mcc` |
 
-All three are one program (`mcc`) that looks at `argv[0]`; `/bin/cc`, `/bin/mld` and `/bin/mar` are links (`EXTRA_LINKS` in
+All three are one program (`mcc`) that looks at `argv[0]`; `/ScarletDevilMansion/bin/cc`, `/ScarletDevilMansion/bin/mld` and `/ScarletDevilMansion/bin/mar` are links (`EXTRA_LINKS` in
 `tools/build.py`). On a host without links: `mcc --mld ...` and `mcc --mar ...`.
 
 ## Using it
@@ -123,7 +123,7 @@ function definitions, x87/SSE inline assembly, `-S` (there is no assembly text; 
 | `mcc_object_files` | host | objects are valid ELF (`llvm-readobj`, `llvm-objdump`), `mar` archives are read by `llvm-ar` and `llvm-nm` |
 | `mcc_corpus` | QEMU | the 16 programs of `tests/mcc` (arithmetic, pointers, structs, floats, varargs, control flow, statics and TLS, calls, declarators, preprocessor, algorithms, data structures, SHA-256/CRC32, atomics, inline assembly, memcpy/memmove/memset and string literals) compiled on the host print the expected text |
 | `mcc_on_guest` | QEMU | `mcc` running on TouhouOS compiles and links `tests/mcc/guest/*.c` (stdio, libm, pthreads with TLS and atomics, loopback sockets, fork/pipe/exec/signals, inline assembly), error handling, `-c` followed by `mld` |
-| `mcc_selfhost` | QEMU | stage 2 (the compiler built on the host by the gcc-built stage 1), the guest's stage 2 (built by the clang-built `/bin/mcc`) and stage 3 (built by stage 2) are the same file; stage 3 compiles programs correctly and writes the same objects and executables as the clang-built compiler |
+| `mcc_selfhost` | QEMU | stage 2 (the compiler built on the host by the gcc-built stage 1), the guest's stage 2 (built by the clang-built `/ScarletDevilMansion/bin/mcc`) and stage 3 (built by stage 2) are the same file; stage 3 compiles programs correctly and writes the same objects and executables as the clang-built compiler |
 | `mcc_kappabox` | QEMU | all of kappabox (about 130 applets, 15,000 lines) compiled by mcc passes the 95-line shell test table |
 | `mld_relinks_clang` | QEMU | programs relinked by `mld` from clang's objects run like the originals |
 | `mld_got_relocations` | QEMU | an object made by `clang -fPIC` (so full of `GOTPCREL` relocations) is linked statically by `mld` and runs |

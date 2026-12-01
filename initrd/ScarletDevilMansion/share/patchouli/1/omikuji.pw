@@ -28,7 +28,7 @@ On a terminal the slip is drawn in a box with colours. When output goes to a pip
     Add the kanji for the rank and for the headings. Use it on a terminal whose font has them, for example a terminal emulator on the serial line.
 
 # FILES
-@ /Hakurei/etc/motd
+@ /etc/motd
     Invites new arrivals to try it.
 
 # NOTES

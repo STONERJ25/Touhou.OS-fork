@@ -4,7 +4,7 @@
 *umount* _TARGET_
 
 # DESCRIPTION
-`umount` detaches the filesystem mounted on the directory _TARGET_, after writing everything back to the device and marking a FAT volume clean. It fails if the filesystem is busy (a file is open, or a shell is standing inside it).
+`umount` detaches the filesystem mounted on the directory _TARGET_, after writing everything back to the device and marking a FAT volume clean. It fails if the filesystem is busy (a file is open, or a shell is standing inside it). A bind mount (see mount(8)) is taken away when no shell stands in its top directory; the files below it stay open where they are. A filesystem fails as busy while a bind mount shows one of its directories: those go first.
 
 If the device is gone, because the USB stick was pulled out, there is nothing left to write back: the mount is dropped without a write-back, and what was not written yet is lost. The volume stays flagged dirty, so the next boot (or the next time the stick is plugged in) goes through its contents before the Human Village is mounted: read-write when nothing is out of place, read-only until `fsck` has been through it when something is (see fsck(8)). Eject with `umount` (or `poweroff`) before pulling a stick.
 

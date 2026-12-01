@@ -6,19 +6,20 @@ TouhouOS is a small operating system for x86-64 PCs, written from scratch and dr
 This page is the map. Every command has its own page in this library (`patchouli -l` lists them all), and `patchouli ls`, `patchouli gapsh` and `patchouli pnote` are good first visits.
 
 # COMING AND GOING
-The firmware starts the loader, which loads the kernel and an archive called the initrd and hands over. The kernel unpacks the initrd into its in-memory root filesystem, mounts `/dev`, `/proc` and a second memory filesystem on `/BambooForest`, and starts `/sbin/init` (see init(8)), the shrine maiden. She starts a login shell, gapsh(1), as the user `reimu`, and starts another whenever it ends. `poweroff` and `reboot` (see poweroff(8) and reboot(8)) close the shrine. The root filesystem lives in memory, so what is written outside a mounted disk does not survive a restart.
+The firmware starts the loader, which loads the kernel and an archive called the initrd and hands over. The kernel unpacks the initrd into its in-memory root filesystem, mounts `/dev`, `/proc` and a second memory filesystem on `/BambooForest`, and starts `/ScarletDevilMansion/sbin/init` (see init(8)), the shrine maiden. She starts a login shell, gapsh(1), as the user `reimu`, and starts another whenever it ends. `poweroff` and `reboot` (see poweroff(8) and reboot(8)) close the shrine. The root filesystem lives in memory, so what is written outside a mounted disk does not survive a restart.
 
 # THE FILESYSTEM
-The directories are named for places in Gensokyo, and the usual Unix names are links to them, so that both old habits and local colour work.
+The directories are named for places in Gensokyo, and they hold everything that is TouhouOS's own. The usual Unix names are kept free for a Linux distribution, laid out as Ubuntu lays them out (`/bin`, `/sbin`, `/lib` and `/lib64` are links into `/usr`); without one, `/usr` holds only `/usr/bin/sh` and `/usr/bin/env`, so that scripts which name them still run. `/etc` holds the files every program shares: `passwd`, `group`, `shadow`, `hostname`, `hosts`, `resolv.conf`, `motd` and `os-release`.
 
-    /Hakurei               the shrine: configuration (/etc links here)
+    /Hakurei/etc           the shrine: TouhouOS's own settings
     /HumanVillage          home directories (/home)
-    /ScarletDevilMansion   programs, libraries, this library (/usr)
+    /ScarletDevilMansion   programs, libraries, this library
     /YoukaiMountain        devices and news: Kappa and Bunbunmaru
     /BambooForest          temporary files (/tmp); easy to get lost in
     /Netherworld           the trash: trash(1) sends files here
     /.boundary             hidden system metadata
-    /bin  /sbin            programs
+    /etc                   the files every program shares
+    /usr  /bin  /sbin      a Linux distribution's (see above)
     /dev  /proc  /sys      devices, kernel information, kernel settings
     /mnt                   where other volumes are mounted
     /root                  home of the superuser

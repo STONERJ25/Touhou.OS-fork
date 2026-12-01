@@ -991,9 +991,13 @@ int web_doc_layout(WebDoc *d, int vw, int vh) {
     d->vh = vh;
     style_update(d);
     if (!d->layout_dirty && !size_changed) return web_doc_status(d);
-    wa_reset(&d->larena);
+    wa_reset(&d->larena);                                     /* the old boxes and the old state go with it */
+    d->lay = NULL;
     LayoutState *st = wa_alloc(&d->larena, sizeof *st);
-    if (!st) return WEB_E_NOMEM;
+    if (!st) {                                                /* out of memory before boxes_build cleared the nodes' boxes: do it here */
+        for (WebNode *n = d->root->first; n; n = dom_next(n, d->root)) n->box = NULL;
+        return WEB_E_NOMEM;
+    }
     d->lay = st;
     L l;
     memset(&l, 0, sizeof l);

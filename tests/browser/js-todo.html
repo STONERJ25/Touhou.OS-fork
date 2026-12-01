@@ -1,0 +1,49 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>To do</title>
+<style>
+body { margin: 0; font: 16px sans-serif; }
+#what { position: absolute; left: 20px; top: 20px; width: 200px; height: 24px; font-size: 16px; }
+#add { position: absolute; left: 240px; top: 20px; width: 80px; height: 30px; }
+#list { position: absolute; left: 20px; top: 70px; margin: 0; padding: 0; list-style: none; width: 400px; }
+#list li { height: 30px; margin: 0 0 4px 0; background: #e0e8ff; }
+#list li.done { background: #00aa00; }
+#list .del { float: right; width: 60px; height: 26px; }
+#left { position: absolute; left: 450px; top: 20px; margin: 0; }
+</style></head>
+<body>
+<input id="what" placeholder="What to do">
+<button id="add">Add</button>
+<ul id="list"></ul>
+<p id="left">0 left</p>
+<script>
+const list = document.querySelector("#list");
+function update() {
+  document.getElementById("left").textContent = list.children.length + " left";
+  console.log("items", list.children.length, Array.from(list.querySelectorAll("span"), (s) => s.textContent).join("/"));
+}
+function add(text) {
+  const li = document.createElement("li");
+  li.className = "item";
+  const label = document.createElement("span");
+  label.textContent = text;
+  li.appendChild(label);
+  const del = document.createElement("button");
+  del.textContent = "done";
+  del.className = "del";
+  del.addEventListener("click", () => { li.remove(); update(); });
+  li.appendChild(del);
+  label.addEventListener("click", () => console.log("done", text, li.classList.toggle("done")));
+  list.appendChild(li);
+  update();
+}
+document.getElementById("add").addEventListener("click", () => {
+  const input = document.getElementById("what");
+  const text = input.value.trim();
+  if (text) { add(text); input.value = ""; }
+});
+document.getElementById("what").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") document.getElementById("add").click();
+});
+["Buy tea", "Feed the cat"].forEach(add);
+</script>
+</body></html>

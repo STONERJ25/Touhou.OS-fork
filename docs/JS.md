@@ -41,7 +41,7 @@ Everything listed as done is committed and tested; the item list below is the br
    plus twelve inputs that take step D6 of the division), `tests/js/bigint.js` (142 checks), `BigIntLimits`,
    `bench_bigint.js`. Not done: Karatsuba (a product of two numbers of 100000 digits takes seconds), `Atomics.waitAsync`.
 6. **The `js` applet: done** (`user/bin/kappabox/js.c`, described under "The js applet" below; manual page
-   `initrd/ScarletDevilMansion/share/patchouli/1/js.pw`; `/bin/js` is made by the existing applet table, so no edit
+   `initrd/ScarletDevilMansion/share/patchouli/1/js.pw`; `/ScarletDevilMansion/bin/js` is made by the existing applet table, so no edit
    of `tools/build.py` was needed). Tests: `tests/host/test_js_applet.py` (the real applet built for the host under
    AddressSanitizer: 38 tests with pipes and a pseudo terminal, 14 of them for modules), `tests/js/console/inspect.js` (the inspector against
    Node's format), `tests/case_js.py` in QEMU (2 tests, 61 commands in the table plus the interactive session: all pass at the
@@ -178,8 +178,32 @@ Target: ECMAScript 2024 (ES15), with Annex B (web compatibility) for sloppy scri
 (Set methods, `Promise.withResolvers` is ES2024). Unicode data: UCD 15.1 (`user/lib/js/gen_unicode.py` generates
 `src/unicode_tables.h` from `/usr/share/unicode`; the tables take about 143 KiB).
 
-Not supported, by design: the DOM, a browser `window`, networking, WebAssembly, a JIT. `SharedArrayBuffer`
-semantics are single-threaded (`Atomics.wait` throws a TypeError: this agent cannot block).
+Not part of the engine, by design: the DOM, a browser `window`, networking, WebAssembly, a JIT. `SharedArrayBuffer`
+semantics are single-threaded (`Atomics.wait` throws a TypeError: this agent cannot block). The DOM and `window` are the browser's: see
+"In the browser" below.
+
+## In the browser
+
+Since 2026-12-01 (branch `agent/browser-js`) Kyouko's browser runs the pages' classic scripts with Kosuzu; docs/BROWSER.md "Scripts" lists what a
+page can use. How the engine is embedded there (`user/bin/browser/script.c`, `domapi.c`, `dom_prelude.h`):
+
+* **One runtime per page.** `js_runtime_new` with a 64 MiB `memory_limit`, one context whose global object is `window`, freed with the page's
+  document (the engine's `document_freed` callback). Nothing of one page can reach another.
+* **The time budget is the interrupt handler.** Each entry into JavaScript (a script, an event, a timer) arms a deadline; the handler returns 1
+  after it, the script ends with the uncatchable "interrupted" error, and the browser turns the page's scripts off. `js_runtime_set_stack_base`
+  is called at every outermost entry, because the browser enters the engine from different depths (inside the HTML parser, from the window's
+  tick, from an event).
+* **The microtask checkpoint** is `js_run_jobs(rt, 500)` in a loop against the same deadline after every outermost entry, and at least once:
+  an empty queue is when unhandled rejections are reported (`JSHostHooks.report_error`, which the browser logs as `Uncaught (in promise) ...`).
+* **Nodes are host objects** of one `JSClassDef` without property hooks (so they stay ordinary objects for the VM's inline caches and can carry
+  expandos), with the `WebNode` as the opaque pointer and the prototype chosen by the node (`HTMLInputElement.prototype`, `Text.prototype`, ...;
+  the prelude hands them over with `setProtos` before it touches a node). A wrapper is pinned and kept in the node's user pointer.
+* **The DOM interfaces are JavaScript** (the prelude, stringified into the program as `js_prelude.h` is for the `js` applet): classes for
+  `EventTarget`, `Node`, `Element`, the form controls and the events, accessors defined with `Object.defineProperty`, `Proxy` objects for
+  `element.style`, `dataset` and `getComputedStyle`, `WeakMap`s for listeners; about 70 natives (`N.*`, made with `js_new_function`) do the
+  work on Hatate's tree. Inline handlers (`onclick="..."`) are compiled with `new Function` and `with` scopes, as the HTML standard's handler
+  scope (element, form, document) asks.
+* `Date` gets the wall clock and the local zone through `JSHostHooks.now_ms` and `tz_offset_min` (`localtime_r`'s `tm_gmtoff`).
 
 ## Embedding
 

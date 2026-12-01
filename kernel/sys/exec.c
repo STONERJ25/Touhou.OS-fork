@@ -7,6 +7,7 @@
 #include "cmdline.h"
 #include "initcall.h"
 #include "pagecache.h"
+#include "syspaths.h"
 
 #define AT_NULL   0
 #define AT_PAGESZ 6
@@ -206,12 +207,14 @@ static const char *base_name(const char *path) {
 /* The canonical form of an absolute path: every symbolic link along it replaced by what it says, "." and ".." folded, read in the tree that root is the top of (NULL: the calling
  * process's own, whose credentials the lookups use). A part that cannot be looked up is kept as it is, and so is a link that cannot be read; at most 20 links are followed. A link
  * is followed only when the path it leads to can be found from the top of the tree: the real /tmp is a link to /BambooForest, which a Linux program in the Linux root cannot see, so
- * for it /tmp stays /tmp, the one name that works there. */
+ * for it /tmp stays /tmp, the one name that works there. In the real tree /tmp and /home stay as they are written too: a Linux program sees them as directories (kernel/fs/vfs.c,
+ * is_shared_place), so the name in maps and /proc/<pid>/exe is the same whichever personality started the program. */
 void path_canonical(VNode *root, const char *in, char *out, size_t n) {
     char *work = kmalloc(4 * PATH_MAX);
     if (!work) { strlcpy(out, in, n); return; }
     char *cur = work, *rest = work + PATH_MAX, *tmp = work + 2 * PATH_MAX, *trial = work + 3 * PATH_MAX;
     const Cred *cred = current->proc ? &current->proc->cred : NULL;
+    bool real_tree = root ? root == vfs_root() : !(current->proc && current->proc->root);
     cur[0] = 0;
     strlcpy(rest, in, PATH_MAX);
     size_t ro = 0;
@@ -231,6 +234,7 @@ void path_canonical(VNode *root, const char *in, char *out, size_t n) {
         size_t before = strlen(cur);
         strlcat(cur, "/", PATH_MAX);
         strlcat(cur, comp, PATH_MAX);
+        if (real_tree && before == 0 && (!strcmp(comp, "tmp") || !strcmp(comp, "home"))) continue;      /* the shared places of the one tree are directories to a Linux program (vfs.c, is_shared_place): their names stay */
         VNode *v;
         if (vfs_lookup_root(root, cur, NULL, cred, LOOKUP_NOFOLLOW, &v)) {
             strlcat(cur, rest + ro, PATH_MAX);                          /* not there (or not reachable): the rest stays as it was written */
@@ -288,6 +292,52 @@ typedef struct ExecWorld {
 
 static bool g_exec_inherit;                     /* "exec.abi=inherit" on the kernel command line: the file's markers are ignored, a process always keeps its personality */
 
+/* Is the PATH entry E (N bytes) one of TouhouOS's own program directories (GAP_BIN, GAP_SBIN; a trailing '/' allowed)? */
+static bool own_path_dir(const char *e, size_t n) {
+    static const char *const own[] = { GAP_BIN, GAP_SBIN };
+    if (n > 1 && e[n - 1] == '/') n--;
+    for (int i = 0; i < 2; i++) if (n == strlen(own[i]) && !memcmp(e, own[i], n)) return true;
+    return false;
+}
+
+/* The owner's rule of 2026-12-01 (docs/UNIFIED_ROOT.md, the one exception to rule 5; docs/COMPAT.md, "PATH across a change of personality"): when execve changes
+ * the personality, the first PATH= of the new program's environment is reordered so that the program finds its own world's tools first. Native to Linux, TouhouOS's
+ * own directories (GAP_BIN, GAP_SBIN) move to the end and every other entry keeps its order in front of them; Linux to native, they move to the front, the rest after
+ * them in their order. The same entries in another order: the length does not change, nor does anything else in the environment. Returns a copy of ENVP (one
+ * kmalloc'd block: the pointers, then the new PATH= string) with that one entry replaced, or NULL when nothing changes (no PATH, none of those directories in it, or
+ * nothing to move past them). */
+static char **path_for_personality(char *const envp[], bool to_linux) {
+    int n = 0, at = -1;
+    for (; envp && envp[n]; n++) if (at < 0 && !strncmp(envp[n], "PATH=", 5)) at = n;
+    if (at < 0) return NULL;
+    const char *val = envp[at] + 5;
+    size_t len = strlen(val);
+    char **out = kmalloc((size_t)(n + 1) * sizeof(char *) + 5 + len + 1);
+    if (!out) return NULL;                                              /* (out of memory: the environment goes as it was) */
+    char *s = (char *)(out + n + 1), *o = s + 5;
+    memcpy(s, "PATH=", 5);
+    int emitted = 0;
+    for (int pass = 0; pass < 2; pass++) {                              /* the entries that go first, then the others, each group in its own order */
+        bool want_own = to_linux ? pass == 1 : pass == 0;
+        for (const char *e = val;;) {
+            const char *c = strchr(e, ':');
+            size_t el = c ? (size_t)(c - e) : strlen(e);
+            if (own_path_dir(e, el) == want_own) {
+                if (emitted++) *o++ = ':';
+                memcpy(o, e, el);
+                o += el;
+            }
+            if (!c) break;
+            e = c + 1;
+        }
+    }
+    *o = 0;
+    if (!strcmp(s + 5, val)) { kfree(out); return NULL; }
+    for (int i = 0; i < n; i++) out[i] = i == at ? s : envp[i];
+    out[n] = NULL;
+    return out;
+}
+
 static void exec_init(void) {
     char v[16];
     g_exec_inherit = cmdline_value("exec.abi", v, sizeof v) && !strcmp(v, "inherit");
@@ -309,13 +359,13 @@ static int exec_file(Process *p, const char *path, char *const argv[], char *con
     char head[160];
     memset(head, 0, sizeof head);
     ssize_t n = (f->off = 0, vfs_read(f, head, sizeof head - 1));
-    bool windows = n >= 64 && head[0] == 'M' && head[1] == 'Z';       /* a Windows program: run as if it began with "#!/bin/winrun" (docs/WINDOWS.md, W3) */
+    bool windows = n >= 64 && head[0] == 'M' && head[1] == 'Z';       /* a Windows program: run as if it began with "#!/ScarletDevilMansion/bin/winrun" (docs/WINDOWS.md, W3) */
     if ((n >= 4 && head[0] == '#' && head[1] == '!') || windows) {
         /* Script: re-run with the interpreter. */
         vfs_allow_write_access(f->vn);
         if (depth >= EXEC_SCRIPT_DEPTH) { file_put(f); return -ELOOP; }
         file_put(f);
-        static char winrun[] = "/bin/winrun";
+        static char winrun[] = GAP_WINRUN;
         char *line = windows ? winrun : head + 2, *arg = NULL;
         if (!windows) {
             char *nl = strchr(line, '\n');
@@ -363,30 +413,36 @@ static int exec_file(Process *p, const char *path, char *const argv[], char *con
     int argc;
     u32 fmode = f->vn->mode, fuid = f->vn->uid, fgid = f->vn->gid;      /* for setuid/setgid programs */
     u8 abi = w->abi;
+    if (abi == ABI_LINUX) fmode &= ~(u32)(S_ISUID | S_ISGID);         /* until phase 4 of docs/UNIFIED_ROOT.md a program under the Linux personality runs with the
+                                                                       * caller's ids, however its file got the bits (dpkg, cp): only TouhouOS's own set-id programs
+                                                                       * (eiki, su, passwd, pwcheck: native) change them (the lead's decision of 2026-12-01) */
     LinuxImage img = { .secure = (fmode & (S_ISUID | S_ISGID)) != 0,
                        .euid = (fmode & S_ISUID) ? fuid : p->cred.uid, .egid = (fmode & S_ISGID) ? fgid : p->cred.gid };
+    char **reordered = abi != p->abi ? path_for_personality(envp, abi == ABI_LINUX) : NULL;    /* a change of personality: PATH puts the new world's tools first */
+    char *const *env = reordered ? reordered : envp;
     if (abi == ABI_LINUX) {                                             /* position-independent programs and interpreters too (kernel/linux/loader.c) */
         rc = linux_load_elf(f, &nas, &img, &entry, w->root ? w->root : vfs_root(), p->cwd, &p->cred);       /* the interpreter is looked up in the root the program will run in */
-        if (!rc) rc = linux_build_stack(&nas, &img, argv, envp, path, &sp);
+        if (!rc) rc = linux_build_stack(&nas, &img, argv, env, path, &sp);
     } else {
         rc = load_elf(f, &nas, &entry, &img);
-        if (!rc) rc = build_stack(&nas, argv, envp, &sp, &argc, &argv_u, &envp_u);
+        if (!rc) rc = build_stack(&nas, argv, env, &sp, &argc, &argv_u, &envp_u);
     }
     file_put(f);
-    if (rc) { uvm_destroy(&nas); return rc; }
+    if (rc) { kfree(reordered); uvm_destroy(&nas); return rc; }
 
     /* Where the argument strings and the environment strings are on the new stack (both loaders put them there, the arguments below the environment): /proc/<pid>/cmdline
      * and environ read them back from the process's memory, as Linux's do. They are found through the pointer tables the loader has just written. */
     u64 a_start = 0, a_end = 0, e_start = 0, e_end = 0, word;
     int ac = 0, ec = 0;
     while (argv && argv[ac]) ac++;
-    while (envp && envp[ec]) ec++;
+    while (env && env[ec]) ec++;
     u64 argv_at = sp + 8, envp_at = argv_at + (u64)(ac + 1) * 8;
     if (ac && stack_word(&nas, argv_at, &word)) a_start = word;
     if (ac && stack_word(&nas, argv_at + (u64)(ac - 1) * 8, &word)) a_end = word + strlen(argv[ac - 1]) + 1;
     if (ec && stack_word(&nas, envp_at, &word)) e_start = word;
-    if (ec && stack_word(&nas, envp_at + (u64)(ec - 1) * 8, &word)) e_end = word + strlen(envp[ec - 1]) + 1;
+    if (ec && stack_word(&nas, envp_at + (u64)(ec - 1) * 8, &word)) e_end = word + strlen(env[ec - 1]) + 1;
     if (!ec) e_start = e_end = a_end;
+    kfree(reordered);                                                   /* the loaders copied the strings onto the new stack */
 
     /* The other threads of the process die first, and we wait until each has left the kernel: a thread asleep in read() holds
      * references and buffers that its syscall frees on the way out, and none may still touch the old address space. */
@@ -399,6 +455,7 @@ static int exec_file(Process *p, const char *path, char *const argv[], char *con
     p->as = nas;
     if (p->abi != abi) current->sig_blocked &= ~sigbit(SIGCANCEL);    /* signal 31 means "cancellation is off" to a native program and SIGSYS to a Linux one: a mask carries neither over */
     p->abi = abi;
+    p->nocase = false;                                                /* a new program looks names up exactly until it asks otherwise (winrun does, SYS_namecase) */
     current->pml4 = nas.pml4;
     vmm_switch(nas.pml4);
     if (process_vfork_release(p, &old)) task_yield();                /* a vfork child ran on its parent's address space until here: it goes back and the parent wakes (docs/COW.md); the parent gets the (only) CPU first,

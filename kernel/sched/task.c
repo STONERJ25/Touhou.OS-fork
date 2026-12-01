@@ -375,10 +375,18 @@ void task_yield(void) {
     schedule();
 }
 
+/* The kernel's relative waits (task_sleep_ms, wq_block_timeout, sem_wait_timeout) count from the rounded-DOWN uptime, the number sched_tick
+ * compares wake_ms with: `ms` is `ms` tick boundaries, so a thread that sleeps 1 ms right after a tick is woken by the next one. Drivers count on
+ * that: pollers wake once per tick (usbd, the network thread, BLK_POLL, the xHCI waits), and some waits are N sleeps of 1 ms for N milliseconds
+ * (the audio codecs', the OOM killer's patience). A deadline a program asked for is never early all the same: its caller takes it from
+ * uptime_ms_ceil() (nanosleep, poll/select/epoll, futex, timerfd, socket timeouts, kernel/drivers/timer.c) and passes what is left of it,
+ * deadline - uptime_ms(), which comes out here as exactly that deadline. From the rounded-up uptime (2026-11-30 to 2026-12-01) a 1 ms step took
+ * mostly two ticks, sem_wait_timeout(1) three (it rounded twice), usb_msleep (which counted its steps then) and with it the USB sticks' simulated
+ * hangs twice their time, and three tests of the stick driver failed (docs/POWER_AND_TIME.md; kernel/selftest.c checks it). */
 void task_sleep_ms(u64 ms) {
     if (!ms) { task_yield(); return; }
     u64 f = irq_save();
-    g_current->wake_ms = uptime_ms_ceil() + ms;
+    g_current->wake_ms = uptime_ms() + ms;
     g_current->state = TASK_SLEEPING;
     schedule();
     irq_restore(f);
@@ -432,7 +440,7 @@ bool wq_block_timeout(WaitQueue *wq, u64 ms) {
     Task *t = g_current;
     t->timed = true;
     t->timed_out = false;
-    t->wake_ms = uptime_ms_ceil() + ms;
+    t->wake_ms = uptime_ms() + ms;                  /* (rounded down: a relative wait, see task_sleep_ms; callers with a deadline pass deadline - uptime_ms()) */
     wq_enqueue(wq, t);
     t->state = TASK_BLOCKED;
     schedule();
@@ -505,7 +513,7 @@ void sem_wait(Semaphore *s) {
 
 bool sem_wait_timeout(Semaphore *s, u64 ms) {
     u64 f = irq_save();
-    u64 deadline = uptime_ms_ceil() + ms;
+    u64 deadline = uptime_ms() + ms;                /* (a relative wait, see task_sleep_ms: wq_block_timeout below gets exactly what is left) */
     while (s->count <= 0) {
         u64 now = uptime_ms();
         if (now >= deadline || !wq_block_timeout(&s->wq, deadline - now)) {

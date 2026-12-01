@@ -460,7 +460,7 @@ def main(argv=None):
 
 
 def image_pubkey(initrd):
-    """The public key (130 hex digits) the image carries as /etc/update/pubkey, or None."""
+    """The public key (130 hex digits) the image carries as /Hakurei/etc/update/pubkey (Hakurei/etc/update/pubkey in the initrd, before and after the move of 2026-11-30), or None."""
     import io
     import tarfile
     push_update = load_tool("push-update.py")
@@ -492,7 +492,7 @@ def cmd_publish(cfg, extra, src="build/esp"):
         return 2
     have = image_pubkey((src / "initrd.img").read_bytes())
     if have != want:
-        print("remote-update: publish: the image does not carry the public half of this PC's signing key as /etc/update/pubkey"
+        print("remote-update: publish: the image does not carry the public half of this PC's signing key as /Hakurei/etc/update/pubkey"
               + (" (it carries another key)" if have else " (it carries none)") + ": a machine that pulled it could not verify the next update nor confirm itself. "
               "Build in the main checkout with assets/local/update/pubkey.hex in place (python tools/serve-update.py pubkey --format hex --out assets/local/update/pubkey.hex)",
               file=sys.stderr)

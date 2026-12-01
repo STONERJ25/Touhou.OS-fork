@@ -85,7 +85,7 @@ A file whose first 512 bytes contain a NUL byte is binary: instead of printing m
 0 when a line was selected, 1 when none was, 2 when there was an error (unless `-q` found a match).
 
 # EXAMPLES
-    grep reimu /Hakurei/etc/passwd
+    grep reimu /etc/passwd
     grep -rn "TODO" /HumanVillage/reimu
     ps | grep -v grep | grep gapsh
     grep -c . notes.txt

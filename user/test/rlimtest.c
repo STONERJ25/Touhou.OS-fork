@@ -1,6 +1,6 @@
 /* rlimtest: getrlimit, setrlimit and prlimit as a program sees them (docs/HARDENING.md, "Resource limits"; kernel/sys/rlimit.c).
  *
- * Installed as /usr/lib/kernel-tests/rlimtest and run by tests/case_hardening2.py at the shell as an ordinary user (started as root it gives its privileges up first: root
+ * Installed as /ScarletDevilMansion/lib/kernel-tests/rlimtest and run by tests/case_hardening2.py at the shell as an ordinary user (started as root it gives its privileges up first: root
  * is exempt from the process limit and may raise hard limits, which is not what is tested here). Every check that changes a limit runs in a child of its own, so the
  * limits of this process stay as they were; a child exits 0 when all its checks held and prints what did not.
  *
@@ -25,7 +25,7 @@
 
 #define MIB (1024UL * 1024)
 
-static const char *g_self = "/usr/lib/kernel-tests/rlimtest";
+static const char *g_self = "/ScarletDevilMansion/lib/kernel-tests/rlimtest";
 static int g_fail;
 
 #define CHECK(cond) do { if (!(cond)) { printf("  FAIL %s:%d: %s (errno %d)\n", __FILE__, __LINE__, #cond, errno); g_fail++; } } while (0)

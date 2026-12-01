@@ -22,6 +22,7 @@
 #include "initcall.h"
 #include "net.h"
 #include "stagemark.h"
+#include "syspaths.h"
 
 void virtio_blk_init(void);
 void ahci_init(void);
@@ -29,6 +30,7 @@ void nvme_init(void);
 void usb_init(void);
 bool usb_wait_settled(u32 max_ms);
 void storage_mount_boot_volumes(void);
+void storage_mount_outside_world(void);
 void hwinfo_early(void);
 bool hardening_crash(const char *kind);
 
@@ -197,6 +199,7 @@ NORETURN void kmain(BootInfo *bi) {
     klog("Marisa", "storage probing took %lu ms", (unsigned long)(uptime_ms() - t_storage));      /* a spun-down disk can make this long: it is the usual reason for a slow boot */
     usb_init();
     run_initcalls();                    /* device nodes, sockets, ptys: everything registered with INITCALL() */
+    storage_mount_outside_world();      /* the distribution's volume (ext4, registered by an initcall), before the initrd's files arrive */
 
     if (g_boot.initrd_phys && g_boot.initrd_size) {
         initrd_unpack(phys_to_virt(g_boot.initrd_phys), g_boot.initrd_size);
@@ -209,7 +212,7 @@ NORETURN void kmain(BootInfo *bi) {
     klog("Gensokyo", "boot complete after %lu ms", (unsigned long)uptime_ms());
     printk("\n\x1b[1;35m Welcome to Gensokyo. \x1b[0m\n");
 
-    char initpath[64] = "/sbin/init";
+    char initpath[64] = GAP_INIT;                       /* /ScarletDevilMansion/sbin/init; init=PATH on the command line wins (init=kshell: the kernel shell) */
     cmdline_value("init", initpath, sizeof initpath);
     struct gstat st;
     if (strcmp(initpath, "kshell") && vfs_stat(initpath, NULL, NULL, 0, &st) == 0) {

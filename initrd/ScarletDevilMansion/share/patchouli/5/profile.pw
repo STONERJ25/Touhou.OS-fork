@@ -3,7 +3,8 @@
 # DESCRIPTION
 `/Hakurei/etc/profile` is read by gapsh(1) when it starts as a login shell, which is how init(8) starts it. It is an ordinary gapsh script. The shipped file:
 
-    export PATH=/bin:/sbin:/usr/bin
+    export PATH=/ScarletDevilMansion/bin:/ScarletDevilMansion/sbin
+    export PATH=$PATH:/usr/bin:/usr/sbin
     export TERM=xterm
     export EDITOR=pnote
     export PAGER=patchouli-pager
@@ -19,7 +20,7 @@
     alias spellcards='ps'
     alias netherworld='ls /Netherworld'
 
-`EDITOR` and `PAGER` are what programs that need to show or edit text look at: the manual viewer uses `PAGER`. A user's own `~/.gaprc` is read afterwards by interactive shells and can override all of it.
+TouhouOS's programs come first in `PATH`; `/usr/bin` and `/usr/sbin` are a Linux distribution's, when one is installed. `EDITOR` and `PAGER` are what programs that need to show or edit text look at: the manual viewer uses `PAGER`. A user's own `~/.gaprc` is read afterwards by interactive shells and can override all of it.
 
 # FILES
 @ /Hakurei/etc/profile

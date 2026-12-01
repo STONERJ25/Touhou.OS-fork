@@ -1,6 +1,6 @@
 /* oomtest: the programs behind the out-of-memory and resource-limit tests (docs/HARDENING.md, "The OOM killer"; tests/case_hardening2.py).
  *
- * Installed as /usr/lib/kernel-tests/oomtest, run by the tests at the shell as an ordinary user (or as root through kerneltest=oomtest ktargs=mode:hog: a hog
+ * Installed as /ScarletDevilMansion/lib/kernel-tests/oomtest, run by the tests at the shell as an ordinary user (or as root through kerneltest=oomtest ktargs=mode:hog: a hog
  * started as root gives up its privileges first, so that it is an ordinary victim, and a fork bomb that is root would never meet the process limit).
  *
  *   oomtest hog [CHUNK_KiB] [DELAY_ms]   map CHUNK_KiB (default 1024) at a time and touch every page until the kernel ends the program; DELAY_ms between chunks (default 0)

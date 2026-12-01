@@ -2,12 +2,12 @@
 
   fsck_c_*      the C checker (shared/fatck.c, built into a host DLL by tools/fatck_host.py) against tools/mkdisk.py's independent
                 Python checker, over deliberately damaged images: they must agree on what counts as damage        (no VM)
-  fsck_c_repair_*  the repair engine (shared/fatfix.c, what /bin/fsck runs) in the same DLL: every damage of the menu repaired with -y and
+  fsck_c_repair_*  the repair engine (shared/fatfix.c, what /ScarletDevilMansion/bin/fsck runs) in the same DLL: every damage of the menu repaired with -y and
                 -a on FAT12/16/32 (and 4096-byte sectors), the ways two chains can meet, no room for FOUND.000, a power cut in the
                 middle of the repair, random damage                                                                                (no VM)
   fsck_kernel_* the kernel's read-only check of a volume that was not shut down cleanly: read-write when nothing is out of place,
                 read-only with the precise reason when something is; hvforce / hvcheck=off
-  fsck_cmd_*    /bin/fsck itself in the guest: the options and exit codes on ten volumes of one disk, the refusals, the questions, the
+  fsck_cmd_*    /ScarletDevilMansion/bin/fsck itself in the guest: the options and exit codes on ten volumes of one disk, the refusals, the questions, the
                 flow the kernel's message promises (umount, fsck -a, restart)
   (the power cuts at random moments of a write-heavy workload are tests/case_storagecrash.py: storage_crash_*)
 
@@ -373,7 +373,7 @@ def random_damage(src, dst, rng, kinds=DAMAGE_KINDS):
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# the repair engine (shared/fatfix.c, what /bin/fsck runs) on the host: every damage of the menu on FAT12/16/32, -y and -a (no VM)
+# the repair engine (shared/fatfix.c, what /ScarletDevilMansion/bin/fsck runs) on the host: every damage of the menu on FAT12/16/32, -y and -a (no VM)
 
 FIX_ALL, FIX_SAFE = fatck_host.FIX_ALL, fatck_host.FIX_SAFE
 
@@ -1166,7 +1166,7 @@ def fsck_kernel_limits():
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# /bin/fsck in the guest: one disk of small volumes, each damaged in its own way, gone through with every option from a root shell
+# /ScarletDevilMansion/bin/fsck in the guest: one disk of small volumes, each damaged in its own way, gone through with every option from a root shell
 
 def menu_steps(*names):
     """A damage function: applies the named entries of damage_menu() one after the other."""
@@ -1228,7 +1228,7 @@ def gx(g, cmd, want_rc, *rxs, timeout=120):
 
 @test
 def fsck_cmd_options_and_exit_codes():
-    """/bin/fsck in the guest on ten volumes of one disk (FAT12/16/32; in order, dirty, with leftovers, with damage that needs a decision): -n changes
+    """/ScarletDevilMansion/bin/fsck in the guest on ten volumes of one disk (FAT12/16/32; in order, dirty, with leftovers, with damage that needs a decision): -n changes
     nothing and exits 4 when something is wrong, -a/-p mend what loses nothing (exit 1) and say what they leave (exit 4), -y mends the rest, -F frees
     lost chains, and the refusals (a mounted volume, a disk with a mounted partition, not FAT, no such device, usage) exit 8 and 16. Afterwards the
     host looks at the disk: every volume is what the host's own run of the same repairs makes of it, and both checkers agree it is clean."""

@@ -420,8 +420,9 @@ def check_native_note(path):
 
 
 def build_user(nproc):
-    """Builds every program under user/bin (-> /bin), user/sbin (-> /sbin) and user/test (-> /usr/lib/kernel-tests, which is not
-    in anybody's PATH: the kernel's fuzzers and stress programs live there). Returns [(install_dir, path)]."""
+    """Builds every program under user/bin (-> /ScarletDevilMansion/bin), user/sbin (-> /ScarletDevilMansion/sbin) and user/test
+    (-> /ScarletDevilMansion/lib/kernel-tests, which is not in anybody's PATH: the kernel's fuzzers and stress programs live there).
+    Returns [(install_dir, path)]."""
     crt0, lib = build_libc(nproc)
     userlibs = build_userlibs(nproc)
     lib_inc = []
@@ -474,13 +475,20 @@ def build_user(nproc):
 
 # ------------------------------------------------------------------ initrd / esp
 
+# Where TouhouOS's own programs live (docs/UNIFIED_ROOT.md, phase 1A): the thematic directory, never the conventional /bin and /sbin, which belong
+# to a Linux distribution (links into /usr, made by kernel/fs/layout.c together with the two fallbacks /usr/bin/sh and /usr/bin/env).
+BIN, SBIN = "ScarletDevilMansion/bin", "ScarletDevilMansion/sbin"
+# The image never puts a file under a distribution's names (an initrd/bin/X would land in /usr/bin through the link), and /etc gets only the files every
+# program shares (rule 4 of docs/UNIFIED_ROOT.md: in the formats of Linux, read by our C library and glibc alike); TouhouOS's own settings go to Hakurei/etc.
+CONVENTIONAL = ("bin/", "sbin/", "usr/", "lib/", "lib64/")
+SHARED_ETC = {"passwd", "group", "shadow", "hostname", "hosts", "motd", "os-release"}
 # Programs that run with their owner's authority (setuid root) and files that only root may read.
-SPECIAL_MODES = {"bin/eiki": 0o4755, "bin/su": 0o4755, "bin/passwd": 0o4755, "sbin/pwcheck": 0o4755, "Hakurei/etc/shadow": 0o600}
-EXTRA_LINKS = [("bin/sudo", "eiki"), ("bin/sh", "gapsh"),       # #!/bin/sh scripts (and system()/popen() callers) find a shell
-               ("bin/cc", "mcc"), ("bin/mld", "mcc"), ("bin/mar", "mcc"),   # one program, three names (docs/MCC.md)
-               ("bin/make", "mmake"),                                        # mmake under its usual name (docs/SELFHOST.md)
-               ("bin/pc98", "pc98app"),                                      # the PC-98 emulator: `pc98 IMAGE` (docs/PC98_APP.md)
-               ("bin/fsck.fat", "fsck"), ("bin/fsck.vfat", "fsck")]          # the FAT file system checker under its usual names (docs/STORAGE.md)
+SPECIAL_MODES = {f"{BIN}/eiki": 0o4755, f"{BIN}/su": 0o4755, f"{BIN}/passwd": 0o4755, f"{SBIN}/pwcheck": 0o4755, "etc/shadow": 0o600}
+EXTRA_LINKS = [(f"{BIN}/sudo", "eiki"), (f"{BIN}/sh", "gapsh"),             # `sh` typed in TouhouOS is its own shell (PATH has /usr/bin, a distribution's, after it)
+               (f"{BIN}/cc", "mcc"), (f"{BIN}/mld", "mcc"), (f"{BIN}/mar", "mcc"),   # one program, three names (docs/MCC.md)
+               (f"{BIN}/make", "mmake"),                                     # mmake under its usual name (docs/SELFHOST.md)
+               (f"{BIN}/pc98", "pc98app"),                                   # the PC-98 emulator: `pc98 IMAGE` (docs/PC98_APP.md)
+               (f"{BIN}/fsck.fat", "fsck"), (f"{BIN}/fsck.vfat", "fsck")]   # the FAT file system checker under its usual names (docs/STORAGE.md)
 
 
 def build_initrd(user_bins):
@@ -494,25 +502,26 @@ def build_initrd(user_bins):
             sdst.parent.mkdir(parents=True, exist_ok=True)
             run([OBJCOPY, "--strip-all", str(b), str(sdst)], f"strip {b.name}")
         arc = (f"ScarletDevilMansion/share/linux-tests/{b.name}" if kind == "linuxtest" else
-               f"ScarletDevilMansion/lib/kernel-tests/{b.name}" if kind == "test" else f"{kind}/{b.name}")
+               f"ScarletDevilMansion/lib/kernel-tests/{b.name}" if kind == "test" else f"ScarletDevilMansion/{kind}/{b.name}")
         items.append((arc, sdst))
     root = ROOT / "initrd"
     if root.exists():
         for p in sorted(root.rglob("*")):
             if p.is_file():
                 items.append((p.relative_to(root).as_posix(), p))
-    # Keys that may log in over ssh (docs/SSH.md): assets/local/ssh/NAME.pub becomes /etc/ssh/authorized_keys/NAME (root's, 0644). Local, never committed.
+    # The shared files of /etc (passwd, group, shadow, hostname, hosts, motd, os-release) come from initrd/etc, TouhouOS's own settings from initrd/Hakurei/etc.
+    # Keys that may log in over ssh (docs/SSH.md): assets/local/ssh/NAME.pub becomes /Hakurei/etc/ssh/authorized_keys/NAME (root's, 0644). Local, never committed.
     keys = ROOT / "assets" / "local" / "ssh"
     if keys.exists():
         for p in sorted(keys.glob("*.pub")):
             items.append((f"Hakurei/etc/ssh/authorized_keys/{p.stem}", p))
     # The trust store of https_get and libtls (docs/TLS.md): assets/local/ssl/cacert.pem, a Mozilla bundle the owner chose (Git for Windows ships one in
-    # mingw64/etc/ssl/certs/ca-bundle.crt), becomes /etc/ssl/cacert.pem. Local, never committed; without it the machine has no trust store until one is copied in.
+    # mingw64/etc/ssl/certs/ca-bundle.crt), becomes /Hakurei/etc/ssl/cacert.pem. Local, never committed; without it the machine has no trust store until one is copied in.
     cacert = ROOT / "assets" / "local" / "ssl" / "cacert.pem"
     if cacert.exists():
         items.append(("Hakurei/etc/ssl/cacert.pem", cacert))
     # The public key that `update pull` checks signed updates with (docs/UPDATE.md, "Pulling"): $TOUHOU_UPDATE_PUBKEY_FILE, else assets/local/update/pubkey.hex
-    # (130 hex digits, `serve-update.py pubkey --format hex`), becomes /etc/update/pubkey. No file, no key: the image pulls nothing (never a built-in key).
+    # (130 hex digits, `serve-update.py pubkey --format hex`), becomes /Hakurei/etc/update/pubkey. No file, no key: the image pulls nothing (never a built-in key).
     pubkey = Path(os.environ["TOUHOU_UPDATE_PUBKEY_FILE"]) if os.environ.get("TOUHOU_UPDATE_PUBKEY_FILE") else ROOT / "assets" / "local" / "update" / "pubkey.hex"
     if pubkey.is_file():
         items.append(("Hakurei/etc/update/pubkey", pubkey))
@@ -530,8 +539,15 @@ def build_initrd(user_bins):
     have = {a for a, _ in items}
     items += [(a, p) for a, p in mccroot.initrd_items() if a not in have]
     have = {a for a, _ in items}
-    links = [(f"bin/{n}", "kappabox") for n in KAPPABOX_APPLETS if f"bin/{n}" not in have]
+    links = [(f"{BIN}/{n}", "kappabox") for n in KAPPABOX_APPLETS if f"{BIN}/{n}" not in have]
     links += [(a, t) for a, t in EXTRA_LINKS if a not in have]
+    for arc in [a for a, _ in items] + [a for a, _ in links]:
+        if arc.startswith(CONVENTIONAL):
+            sys.exit(f"build: the initrd would put {arc} under a name that belongs to a Linux distribution: TouhouOS's programs go to {BIN} and {SBIN}, "
+                     "its other files under the thematic directories (docs/UNIFIED_ROOT.md, phase 1A)")
+        if arc.startswith("etc/") and arc[4:] not in SHARED_ETC:
+            sys.exit(f"build: initrd/{arc} is not one of the files every program shares ({', '.join(sorted(SHARED_ETC))}): TouhouOS's own settings go to "
+                     "initrd/Hakurei/etc (docs/UNIFIED_ROOT.md, rule 4)")
     stamp = out.with_name(out.name + ".cmd")
     sig = "\n".join(f"{a}:{p.stat().st_mtime_ns}:{p.stat().st_size}" for a, p in items) + "\n" + "\n".join(f"{a}>{t}" for a, t in links)
     if out.exists() and stamp.exists() and stamp.read_text() == sig:
@@ -543,7 +559,7 @@ def build_initrd(user_bins):
             ti.uid = ti.gid = 0
             ti.uname = ti.gname = ""
             ti.mtime = int(p.stat().st_mtime)
-            ti.mode = SPECIAL_MODES.get(arc, 0o755 if arc.startswith(("bin/", "sbin/", "ScarletDevilMansion/share/linux-tests/",
+            ti.mode = SPECIAL_MODES.get(arc, 0o755 if arc.startswith((f"{BIN}/", f"{SBIN}/", "ScarletDevilMansion/share/linux-tests/",
                                                                       "ScarletDevilMansion/lib/kernel-tests/")) else 0o644)
             with open(p, "rb") as f:
                 tf.addfile(ti, f)

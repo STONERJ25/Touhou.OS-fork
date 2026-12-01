@@ -1,4 +1,4 @@
-"""Copy-on-write fork (docs/COW.md). The guest programs are user/test/cow_test.c and user/test/forkbench.c (/usr/lib/kernel-tests).
+"""Copy-on-write fork (docs/COW.md). The guest programs are user/test/cow_test.c and user/test/forkbench.c (/ScarletDevilMansion/lib/kernel-tests).
 Run with `python tools/qemu-slot.py -- python tests/run_all.py cow_`.
 
 cow_test's checks of what each side sees pass with the eager copy too (cow_off_gives_the_same_results runs them that way): they fail on a copy-on-write that shares too
@@ -10,7 +10,7 @@ import test_shell
 from harness import test, Qemu
 
 PROMPT = test_shell.PROMPT
-TESTS_DIR = "/usr/lib/kernel-tests"
+TESTS_DIR = "/ScarletDevilMansion/lib/kernel-tests"
 
 
 def guest_program(vm, cmd, timeout=240):

@@ -6,7 +6,7 @@
  *
  * Blocking use (the socket is an ordinary connected TCP socket):
  *
- *     TlsConfig cfg = { 0 };                                // verify against /etc/ssl/cacert.pem, 30 s timeout, no ALPN
+ *     TlsConfig cfg = { 0 };                                // verify against /Hakurei/etc/ssl/cacert.pem, 30 s timeout, no ALPN
  *     TlsConn *c = tls_connect(fd, "example.org", &cfg);    // runs the handshake
  *     if (tls_status(c) < 0) { fprintf(stderr, "%s\n", tls_error_string(c)); tls_close(c); ... }
  *     tls_write(c, request, len);
@@ -86,7 +86,7 @@ enum {
 #define TLS_SUITE_AES256_GCM  0x02
 #define TLS_SUITE_CHACHA20    0x04
 
-#define TLS_DEFAULT_CA_FILE "/etc/ssl/cacert.pem"   /* $SSL_CERT_FILE, when set, is tried instead */
+#define TLS_DEFAULT_CA_FILE "/Hakurei/etc/ssl/cacert.pem"   /* $SSL_CERT_FILE, when set, is tried instead */
 #define TLS_DEFAULT_TIMEOUT_MS 30000
 #define TLS_DEFAULT_HANDSHAKE_MS 60000  /* the whole handshake, when TlsConfig.handshake_timeout_ms is 0 (or timeout_ms, if longer) */
 

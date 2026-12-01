@@ -474,11 +474,25 @@ static void notify_child(WebDoc *d, WebNode *parent, WebNode *added, WebNode *re
     dom_notify(d, &m);
 }
 
+/* A subtree that leaves the document keeps no pointer into the layout and style arenas: the next layouts and restyles free those
+ * and only ever walk the nodes in the document (boxes_build and the restyle start at the root), so a script asking a removed
+ * element for its box or computed style would read freed memory. Inserted again, it is styled and laid out like a new node. */
+void dom_forget_rendering(WebNode *n) {
+    for (WebNode *k = n; k; k = dom_next(k, n)) {
+        k->box = NULL;
+        if (k->type == WEB_NODE_ELEMENT) {
+            k->u.el.style = NULL;
+            memset(k->u.el.pstyle, 0, sizeof k->u.el.pstyle);
+        }
+    }
+}
+
 int web_node_remove_child(WebNode *parent, WebNode *child) {
     if (!child || child->parent != parent) return WEB_E_ARG;
     WebDoc *d = parent->doc;
     WebNode *prev = child->prev, *next = child->next;
     dom_remove(child);
+    dom_forget_rendering(child);
     if (d->focus && web_node_contains(child, d->focus)) d->focus = NULL;
     if (d->hover && web_node_contains(child, d->hover)) d->hover = NULL;
     notify_child(d, parent, NULL, child, prev, next);

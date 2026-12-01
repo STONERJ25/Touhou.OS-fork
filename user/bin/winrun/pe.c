@@ -273,7 +273,11 @@ int pe_relocate(const PeImage *pe, uint8_t *img, uint64_t delta, unsigned *count
     uint32_t rva = pe->ndirs > PE_DIR_BASERELOC ? pe->dir_rva[PE_DIR_BASERELOC] : 0;
     uint32_t size = pe->ndirs > PE_DIR_BASERELOC ? pe->dir_size[PE_DIR_BASERELOC] : 0;
     if (!size) {
-        if (delta) FAIL("the image has no base relocations and cannot be moved from 0x%llx", (unsigned long long)pe->image_base);
+        /* windows-console: without a relocation directory and without IMAGE_FILE_RELOCS_STRIPPED nothing in the image needs a fix-up, and the PE/COFF
+         * specification lets it be loaded elsewhere: the API-set DLLs a C runtime ships (api-ms-win-crt-*.dll, every export a forwarder) all ask for
+         * 0x180000000 and have no .reloc */
+        if (delta && (pe->characteristics & PE_FILE_RELOCS_STRIPPED))
+            FAIL("the image has no base relocations and cannot be moved from 0x%llx", (unsigned long long)pe->image_base);
         return 0;
     }
     /* Two passes: the first validates every block and entry, the second writes; a bad table leaves the image untouched. */

@@ -23,7 +23,7 @@
 Counts take the same suffixes as in head(1).
 
 # EXAMPLES
-    tail -n 5 /Hakurei/etc/passwd
+    tail -n 5 /etc/passwd
     tail -n +2 table.txt
     dmesg | tail -20
     tail -f build.log

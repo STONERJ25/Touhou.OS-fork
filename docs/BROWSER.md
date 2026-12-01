@@ -1,7 +1,8 @@
 # Kyouko's browser (`browser`)
 
 The first TouhouOS web browser: a Kappa window around the Hatate engine (`user/lib/web`), libhttp and libtls for the network, libttf for
-text (Gensokyo Sans) and libimg for pictures. **Phase 1: pages without JavaScript.** Written on the branch `agent/browser`.
+text (Gensokyo Sans) and libimg for pictures. Phase 1 (pages without JavaScript) was written on the branch `agent/browser`; **phase 2 runs
+the pages' scripts with Kosuzu** (`user/lib/js`), branch `agent/browser-js` (2026-12-01): see "Scripts" below.
 
 **Why Kyouko.** Kyouko Kasodani is the yamabiko, the mountain echo: she shouts into the valley and an answer comes back, which is what a
 browser does with a URL. The pieces around her keep their names: Hatate (the engine) looks at the page through her camera, Kosuzu (the
@@ -25,7 +26,7 @@ file, `/ScarletDevilMansion/share/fonts/GensokyoSans-Regular.ttf`.
 | Area | Done |
 |------|------|
 | Addresses | `http://`, `https://`, `file://` and plain paths (`/x`, `./x`, `~/x`; a folder is shown as an index), `data:`, `about:home`, `about:browser`, `about:blank`; text typed without a scheme becomes `https://` (names with a dot) or `http://` (localhost, addresses, plain names) |
-| Network | libhttp on worker threads (4 at once, main page first): redirects (10), chunked and gzip/deflate bodies, the response's charset; the page is parsed while it arrives; `https` through libtls with the certificate checked against `$SSL_CERT_FILE` or `/etc/ssl/cacert.pem`: a refusal is an error page with the library's sentence and **no "continue anyway"** |
+| Network | libhttp on worker threads (4 at once, main page first): redirects (10), chunked and gzip/deflate bodies, the response's charset; the page is parsed while it arrives; `https` through libtls with the certificate checked against `$SSL_CERT_FILE` or `/Hakurei/etc/ssl/cacert.pem`: a refusal is an error page with the library's sentence and **no "continue anyway"** |
 | Painting | the whole display list: rectangles and rounded corners, borders (solid, dotted, dashed, double, groove, ridge, inset, outset, joined along the diagonal, rounded), text in Gensokyo Sans with kerning and sub-pixel positions, pictures (copied, enlarged bilinearly, shrunk with an area average), clips, opacity, scroll boxes with scroll bars, shadows, ellipses, and the form controls drawn from their item data; at hi-dpi the page is drawn at the screen's resolution (no enlarging) |
 | Interaction | hover and cursor shapes, links, text selection by drag, double click (word) and triple click (paragraph), copy to the Fairies clipboard (1000 bytes: the protocol's limit), find in page, scrolling by wheel, arrows, PageUp/Down, Home/End, Space, scroll bar; scroll boxes scroll under the wheel |
 | Forms | text fields and text areas (typing, caret, selection with the keyboard, Ctrl+A/C/X/V, maxlength, password bullets), check boxes, radio buttons, selects (a list drawn over the page), buttons, Tab and Shift+Tab, Enter submits; `method=get` forms navigate to the query URL |
@@ -43,7 +44,10 @@ file, `/ScarletDevilMansion/share/fonts/GensokyoSans-Regular.ttf`.
    │                              │
  loader.c  worker threads         paint.c  display list -> pixels      fonts.c  WebFontProvider on libttf (+ bitmap fallback)
    │  libhttp / libtls / libz            │  libimg
- urls.c  what a person types, file: URLs
+ urls.c  what a person types, file: URLs, origins and sites
+   │
+ script.c, domapi.c, dom_prelude.h  a page's Kosuzu runtime and the DOM binding
+ net.c     fetch and XMLHttpRequest over the loader, the CORS rules      storage.c  localStorage and sessionStorage
 ```
 
 Nothing in the core includes the toolkit: `tests/host/browsertool.c` runs whole sessions (open, click, type, find, copy, screenshot) on the
@@ -55,13 +59,18 @@ host, and the QEMU tests only have to prove the window code and the real machine
 | `user/bin/browser/core.{h,c}` | `BrCore`: the current page and the incoming one, history, loading by content type, subresources for the engine, rendering, the status line |
 | `user/bin/browser/input.c` | pointer, wheel, keys, selection (drag, word, paragraph), copy, find |
 | `user/bin/browser/forms.c` | field editing (caret, selection, scroll), the select list, Tab order, what a click on a link or button does |
-| `user/bin/browser/loader.{h,c}` | `BrLoader`: fetches on threads (http, https, file, data), limits, events, the folder index, the shared root store and resolver lock |
+| `user/bin/browser/loader.{h,c}` | `BrLoader`: fetches on threads (http, https, file, data; any method, a body, headers), limits, events, the folder index, the shared root store and resolver lock, the cookie jar and its lock |
 | `user/bin/browser/fonts.{h,c}` | `WebFontProvider` on libttf and the text drawing (kerning, made-up bold and italic, bitmap fallback, hi-dpi) |
 | `user/bin/browser/paint.{h,c}` | the rasteriser, and the geometry of form controls |
-| `user/bin/browser/urls.{h,c}` | typed addresses, `file:` URLs, display forms |
+| `user/bin/browser/urls.{h,c}` | typed addresses, `file:` URLs, display forms, a URL's origin, whether two URLs are the same site |
 | `user/bin/browser/errpage.c` | the pages the browser makes itself |
+| `user/bin/browser/script.{h,c}`, `scriptint.h` | `BrScript`: a page's Kosuzu runtime, the `WebScriptHost`, the budget, timers, the events the browser hands the page, scripts that scripts insert |
+| `user/bin/browser/domapi.c` | the natives of the DOM binding (wrappers, the tree, attributes, selectors, styles, layout, form state, the window's services) |
+| `user/bin/browser/dom_prelude.h` | the JavaScript half of the binding: the interfaces, events and their dispatch, `window`, `fetch`, `XMLHttpRequest`, `Storage` |
+| `user/bin/browser/net.c` | the requests of a page's scripts: the request modes, the same-origin rule, CORS (preflights, the check of the answer, the exposed headers), handing answers back |
+| `user/bin/browser/storage.c` | the localStorage and sessionStorage areas: items, the quota, the files in `~/.config/kyouko/storage` |
 | `initrd/.../patchouli/1/browser.pw` | the manual page |
-| `tests/host/browsertool.c`, `tests/host/test_browser.py`, `tests/browser/` | host tests and their fixtures |
+| `tests/host/browsertool.c`, `tests/host/test_browser.py`, `tests/host/test_browser_js.py`, `tests/host/test_browser_net.py`, `tests/browser/` | host tests and their fixtures (`js-*.html`: the script test pages) |
 | `tests/case_browser.py` | QEMU tests |
 
 ### The three engine interfaces (docs/WEB.md)
@@ -82,16 +91,119 @@ host, and the QEMU tests only have to prove the window code and the real machine
 - **WebImageDecoder**: `web_image_libimg()`. A picture opened as a page is wrapped in a tiny document and answered from the bytes already in
   hand (no second fetch). The painter keeps area-averaged copies of shrunk pictures in a small cache (24 MiB).
 
-### Where scripts would run
+## Scripts
 
-`start_document()` in `core.c` is the one place that builds the `WebConfig`: its `scripts` member is NULL (so `<noscript>` content is shown and
-no script is even requested). Kosuzu binds there: a `WebScriptHost` whose `run_script` calls the engine, events from `input.c` dispatched
-through wrappers before `web_doc_activate`, timers from the window's tick. Nothing else in the program needs to change.
+Every HTML page the browser loads from the network or a file (not its own pages, not text or pictures) gets a **Kosuzu runtime and realm of
+its own** whose global object is the page's `window`; it lives exactly as long as the page's document. `browser --no-js` (or
+`$BROWSER_NOSCRIPT`) opens pages without scripts, and then `<noscript>` content shows as before. Written from the WHATWG HTML and DOM standards
+(no other engine's code); the binding is about 2800 lines: `script.c` (the host), `domapi.c` (the natives), `dom_prelude.h` (the JavaScript half).
+
+| Area | What runs |
+|------|-----------|
+| Scripts | classic scripts, inline and external, in document order; parser-blocking `src`, `defer` (after the parse, in order, before `DOMContentLoaded`), `async` (when they arrive); `document.write` while parsing; `document.currentScript`; `javascript:` links and addresses; scripts that scripts make with `createElement("script")` and insert (inline text at once; `src` fetched and run when it arrives, then `load` or `error` on the element: what script loaders do); `type=module` is skipped with a line in the log; scripts inside `innerHTML` do not run (as the standard says) |
+| Document | `getElementById`, `querySelector(All)`, `getElementsBy{TagName,ClassName,Name}`, `createElement(NS)`, `createTextNode`, `createComment`, `createDocumentFragment`, `createEvent`, `body`, `head`, `documentElement`, `title` (read and write), `URL`, `readyState`, `activeElement`, `forms`, `images`, `links`, `elementFromPoint`, `cookie` (the cookie jar without the HttpOnly cookies, see "Network and storage") |
+| Nodes | `textContent`, `nodeValue`, `parentNode`, `childNodes`, `children`, first/last/next/previous (element) siblings, `appendChild`, `insertBefore`, `removeChild`, `replaceChild`, `cloneNode`, `contains`, `append`/`prepend`/`before`/`after`/`remove`/`replaceWith`/`replaceChildren`, `normalize`, `compareDocumentPosition`; `new Text()`, `new DocumentFragment()` |
+| Elements | `innerHTML`/`outerHTML` (parsed by Hatate's fragment parser), `insertAdjacentHTML/Element/Text`, attributes (`get/set/remove/has/toggleAttribute`, `attributes`, `dataset`), `id`, `className`, `classList` (a DOMTokenList), `style` (a CSSStyleDeclaration over the style attribute: `el.style.backgroundColor = ...`, `cssText`, `setProperty`), `getComputedStyle`, `getBoundingClientRect`, `offset*`, `client*`, `scroll*`, `scrollIntoView`, `matches`, `closest`, `click()`, `focus()`, `blur()`, `hidden`, `title`, `tabIndex`, `innerText` (as `textContent`), template `content` |
+| Forms | `value` of inputs, text areas and selects (read and written; the field on screen follows), `checked`, `selectedIndex`, `options`, `new Option()`, `select.add/remove`, `defaultValue`, `defaultChecked`, `form.elements` (also by name), `form.submit()`, `requestSubmit()`, `reset()`, constraint validation (`required`, `pattern`, min/max length, e-mail and URL types, number ranges, `setCustomValidity`, `checkValidity`) |
+| Events | `addEventListener`/`removeEventListener` (capture, `once`, `passive`), `dispatchEvent`, capture, target and bubble phases through the document to the window, `stopPropagation`, `stopImmediatePropagation`, `preventDefault`, `on...` properties and `on...="..."` attributes (compiled with the element, its form and the document in scope; `return false` cancels), `Event`, `CustomEvent`, `MouseEvent`, `KeyboardEvent`, `InputEvent`, `FocusEvent`, `SubmitEvent` |
+| Events the browser fires | `mousedown`, `mouseup`, `click` (a link, a submission or a check box only acts when no handler prevented it; a check box changes before its click event and back when it is cancelled), `dblclick`, `keydown` (the default action, typing or scrolling, only when not prevented), `keyup`, `input` (typing, check boxes, selects), `change` (a field that changed when it loses the focus, check boxes, selects), `focus`, `blur`, `submit` (cancelled: no navigation), `DOMContentLoaded` (document), `load` (window; `<body onload>`), `readystatechange` |
+| Window | `setTimeout`/`setInterval` (with arguments, strings as code), `clearTimeout`/`clearInterval`, `requestAnimationFrame` (callbacks every 16 ms with a timestamp), `cancelAnimationFrame`, `requestIdleCallback`, `queueMicrotask`, `alert` and `confirm` (dialogs; their last button stops the page's dialogs), `console` (log, info, warn, error, assert, count, time, group: `%s %d %o` formats), `location` (read: `href`, `protocol`, `host`, `pathname`, `search`, `hash`, `origin`), `navigator`, `performance.now()`, `innerWidth`/`innerHeight`, `scrollX`/`scrollY`, `scrollTo`/`scrollBy`, `matchMedia` (widths and heights), `getComputedStyle`, `atob`/`btoa`, `URL` and `URLSearchParams`, `MutationObserver` (child lists, attributes with their old values and filters, character data, subtrees; changes made while the page is still being parsed are not reported, because the engine reports mutations only once the parse is over), `history` (does nothing) |
+| Network and storage | `fetch`, `XMLHttpRequest`, `Headers`, `Request`, `Response`, `AbortController`, `FormData`, `TextEncoder`/`TextDecoder`, cookies, `localStorage`, `sessionStorage`: see "Network and storage" below |
+| Not in this round | `WebSocket`, `EventSource`, `Blob` and `File`, IndexedDB, workers, modules (`type=module`, `import`), canvas, `prompt` (it logs and answers null), navigation from scripts (`location.href = ...` only logs), `history.pushState`, shadow DOM and custom elements, live collections (`children`, `getElementsBy...` return snapshots) |
+
+**The browser's log** is standard output (`browser: console log: ...`, `... warn: ...`, `... error: ...`): what pages print with `console`, every
+uncaught exception (`Uncaught TypeError: x is not a function (at f (http://host/app.js:3:5))`), rejected promises nobody handled, alerts, and
+what the browser stopped; **View > Page Log** shows its last lines in a window. The core keeps the last 256 lines (`brc_console_line`), which is what the host tests read.
+
+**What a page's scripts cannot do to the browser.** Every entry into JavaScript (a script, an event handler, a timer callback, an animation frame)
+has a **time budget**, 5 s (`BR_SCRIPT_BUDGET_MS`, `$BROWSER_SCRIPT_MS` for tests); past it Kosuzu's interrupt stops the script with an error no
+`try`/`catch` can catch, the log says "A script ran for more than 5000 ms and was stopped", the status line says that scripts are off for this
+page, and from then on its timers, handlers and later scripts do not run (the page itself stays, and the next page runs its scripts normally).
+The microtasks after each entry run in slices against the same deadline, so a promise loop is stopped too. The runtime has a **memory limit**,
+64 MiB (`BR_SCRIPT_MEMORY`, `$BROWSER_SCRIPT_MEMORY`): past it the script gets a `RangeError` it can catch, and the page goes on. At most 10 000
+timers wait at once; an interval is at least 4 ms. A **navigation a script causes** (a link it clicks, a form it submits) is carried out after the
+script has returned (`brc_navigate` defers it to `brc_pump`), so a page is never freed while its own script runs; the time an `alert` dialog is
+open does not count against the budget.
+
+**How it fits.** `start_document()` in `core.c` gives the engine a `WebScriptHost` (`brs_host`) when it makes an HTML page's document, and
+`brs_attach` runs the prelude. The engine calls `run_script` for every parser-inserted script (`js_eval` as a classic script, then the microtask
+checkpoint) and `lifecycle` for `DOMContentLoaded` and `load`. `input.c` and `forms.c` hand the page its events (`brs_mouse`, `brs_key`,
+`brs_event`) before they do the default action, and do it only when they return true. `brc_pump` runs the timers that are due
+(`brs_run_timers`); `main.c` sets the window's tick from `brc_timer_wait` so that a timer is not late by more than the window's 10 ms. After
+every entry into JavaScript the page is marked for layout and a frame is asked for: **re-layout after a change** is that and nothing more,
+because Hatate knows what is dirty and recomputes styles and layout only then.
+
+Nodes and wrappers: a node gets one wrapper (a Kosuzu host object whose opaque pointer is the `WebNode`) the first time a script sees it, kept
+in the node's user pointer and pinned, so expandos and listeners stay with the node and `getElementById("x") === getElementById("x")`. Hatate
+never frees a node while its document lives and the runtime dies with the document, so neither side can point at something gone. Listeners,
+`on...` handlers, `classList`, `style` and `dataset` live in the prelude (weak maps keyed by the wrappers); the C natives (`N.*`) take the nodes
+as explicit arguments and do one thing each with `web.h`.
+
+## Network and storage
+
+Branch `agent/browser-net` (2026-12-01). Written from the WHATWG Fetch, XHR and Storage standards and RFC 6265 (with the parts of its successor
+draft, RFC 6265bis, that browsers apply); no other engine's code.
+
+**Requests from scripts** (`net.c` and the prelude). `fetch()` with `Request`, `Response` (`text`, `json`, `arrayBuffer`, `bytes`,
+`formData` (of a urlencoded body), `clone`, `ok`, `status`, `statusText`, `url`, `redirected`, `type`), `Headers` (guards: a page cannot set the forbidden request
+headers, never sees `Set-Cookie`), bodies from strings, `URLSearchParams`, `FormData` (sent as multipart/form-data), `ArrayBuffer` and typed
+arrays, `AbortController`/`AbortSignal` (also `AbortSignal.timeout`), data: URLs; `XMLHttpRequest` (asynchronous only: `open(..., false)` is an
+InvalidAccessError, because a synchronous request would stop the page), `setRequestHeader`, `responseType` "" / "text" / "json" /
+"arraybuffer", `getResponseHeader`, `getAllResponseHeaders`, `timeout`, `withCredentials`, `abort`, the readystatechange and progress events
+(loadstart, progress, load, error, abort, timeout, loadend). Every request runs on the loader's threads and comes back through `brc_pump`, so
+a page never waits for the network; at most 64 per page are in flight. The same-origin rule and CORS: mode `same-origin` refuses other
+origins before anything is sent; mode `no-cors` allows GET, HEAD and POST with safelisted headers and gives the page an opaque response; mode
+`cors` (the default) needs `Access-Control-Allow-Origin` naming the page's origin (or `*` when no credentials go; with credentials also
+`Access-Control-Allow-Credentials: true`), sends a **preflight** (OPTIONS with `Access-Control-Request-Method` and `-Headers`) before a request
+that is not simple, and exposes only the safelisted response headers and those of `Access-Control-Expose-Headers`. A refusal is a
+`TypeError` for the page ("Failed to fetch") and a line in the log that says exactly what the answer lacked. Credentials: `omit`,
+`same-origin` (the default; XHR: `withCredentials` false) and `include`. Redirects are followed by libhttp, and a request that a redirect
+led from the page's origin to another is judged by where it ended: mode `same-origin` fails, `no-cors` becomes opaque, `cors` needs that
+origin's permission (and from that hop on carries `Origin`); with `same-origin` credentials the hops to another origin go without cookies,
+and SameSite is judged again at every hop, for subresources too. So an open redirect on a site does not let its pages read another.
+
+**Cookies** (libhttp's `cookie.c`, one jar for every request of the browser, behind its own lock). `Set-Cookie` with `Expires`, `Max-Age`,
+`Domain`, `Path`, `Secure`, `HttpOnly` and `SameSite` (Strict, Lax, None; a cookie without it counts as Lax), from every answer: pages,
+subresources, `fetch`. Sent with every request whose URL they match, except: `Secure` ones only over https (and to localhost); a cross-site
+request leaves Strict cookies home, and Lax ones too unless it is a top-level navigation with GET; `SameSite=None` needs `Secure`; a
+cross-site subresource cannot set a SameSite cookie; an insecure origin cannot set or overwrite a `Secure` cookie; the `__Secure-` and
+`__Host-` prefixes are enforced. `document.cookie` reads and writes the same jar without the HttpOnly cookies (a script can neither see,
+set nor replace one). "Site" is the host's last two labels, an address itself: there is no public suffix list. The jar lives in memory: 600
+cookies, 50 per domain (the oldest goes), 4096 bytes of name and value per cookie (a longer one is refused).
+
+**localStorage and sessionStorage** (`storage.c`). Per origin (every file: page shares the origin "file://"; data: and about: pages get a
+SecurityError), with the `Storage` interface and named properties (`localStorage.counter = 1`, `delete`, `Object.keys`). sessionStorage lives
+while the browser runs. localStorage is kept in `~/.config/kyouko/storage/`, one file per origin named by the origin with every byte outside
+`[a-z0-9.-]` as `%XX` (`http%3A%2F%2F10.0.2.2%3A8080.json`), each holding **one JSON object of strings** with everything outside printable
+ASCII as `\uXXXX`. Why that format: a person can read and repair it with any editor; it needs no format of our own and the parser is
+small; one file per origin means one site's store cannot damage another's and forgetting a site is deleting a file; it is written whole to
+a new file that is renamed over the old one, so a crash leaves the old store or the new one, never half; and it is written after every entry
+into JavaScript that changed it, so a browser that is killed loses nothing a finished script stored. The quota is **5 MiB per origin**
+(keys and values counted as UTF-16, two bytes a code unit, `$BROWSER_STORAGE_QUOTA` for tests); past it `setItem` throws a
+`QuotaExceededError` (code 22) and stores nothing. A lone surrogate in a key or value becomes U+FFFD (the engine's API hands strings out as
+UTF-8).
+
+**Forms that post** now navigate with their entries as an application/x-www-form-urlencoded body (also `form.submit()`); a cross-site POST
+takes no Lax cookies. libhttp gained methods other than GET, request bodies, the Fetch standard's method changes on 301/302/303 redirects,
+and a hook before every request (where the loader adds cookies and `Origin`).
+
+Not done: `WebSocket`, `EventSource`, `Blob`/`File` and file uploads, multipart forms without scripts, streaming bodies (`response.body`),
+the CORS preflight cache, the CORS check at every hop of a request that starts cross-origin (the final answer is checked) and the
+`Origin: null` of a redirect chain that leaves and comes back, a refused redirect is still requested once (libhttp follows it before the
+check), cookie persistence across restarts, `storage` events (there is one window), IndexedDB. A navigation counts as same-site for
+SameSite (a link from another site takes Strict cookies along); a form that posts is judged against its page.
+
+**Measured** (2026-12-01; not on the Dell). A script that makes 1000 elements (`createElement`, `className`, `classList.add`, `textContent`,
+`dataset`, `appendChild` each, `js-build.html`): 44 to 64 ms on the host (WSL, the AddressSanitizer build of `browsertool`), **245 to 505 ms in QEMU**
+(TCG on the development PC, which other agents were loading); reading them back with `querySelectorAll` and changing every hundredth: 12 to 17 ms
+on the host, 21 to 36 ms in QEMU; 1000 more appended in 10 ms and the 2000 laid out and painted in 104 ms (host). Starting a page's
+runtime (realm and prelude) is part of every HTML page's load. The stripped `browser` is 2.22 MB (1.17 MB before: Kosuzu is linked in), the
+gzip'd `initrd.img` about 0.3 MiB larger; with the network round (fetch, XHR, cookies, storage) 2,270,168 bytes.
 
 ## Tests
 
 Host (no QEMU; WSL on this PC): `python tools/hosttest.py discover -s tests/host -p "test_browser*.py" -v` (about six minutes with the
-sanitized builds; the first run compiles the libraries). 60 tests, in classes:
+sanitized builds; the first run compiles the libraries; 89 tests with the script and network files below). `test_browser.py` has 63, in classes:
 
 | Class | What |
 |-------|------|
@@ -104,10 +216,45 @@ sanitized builds; the first run compiles the libraries). 60 tests, in classes:
 | `Loader` | local HTTP servers: a page with a stylesheet and a picture, redirects and a loop, chunked and gzip bodies, a page shown while a slow body arrives, text/picture/other types, 404 with and without a body, garbage, a body cut short, a silent server (timeout), a refused port, the page size limit, ISO-8859-1, Stop |
 | `Https` | a TLS server with test certificates (made with `cryptography`): verified page with its subresources; unknown authority and wrong name refused with the library's sentence; no root store |
 
-QEMU: `python tools/qemu-slot.py -- python tests/run_all.py browser_` (about two minutes): `browser_http_pages` (a page with a picture, a link
+Scripts (host): `python tools/hosttest.py discover -s tests/host -p "test_browser_js.py" -v` (about five minutes; 15 tests in `Pages` and `Speed`):
+the counter button, the to-do list (typed into, Enter, marked, removed), the form checked by its submit handler (refused, then sent with the
+changed select and check box), the `setTimeout`/`requestAnimationFrame` animation (positions and pixels), scripts that throw (each error in the
+log with its place), a script that loops for ever and a timer that does, a microtask flood, the memory limit, `--no-js`, the DOM checks page
+(`js-dom.html`: about 190 self-checking assertions over the document, nodes, attributes, `classList`, `style`, `getComputedStyle`, forms,
+URL, events, timers, `DOMContentLoaded` and `load`), events, keys, links and the order of inline, blocking, `defer` and `async` scripts,
+scripts that scripts insert, `javascript:` addresses, hostile scripts (recursion, cycles, recursion through `click()` and `dispatchEvent`, a
+node removed during its own event, a 3000-level tree (refused past 2048 levels), an element asked for its box and style after its removal, 12 000 timers, garbage styles and handlers, two submissions) under AddressSanitizer, and
+the speed of building 1000 elements. The session commands for scripts are `js CODE`, `console`, `run MS`, `keyup`, `noscript`, `elapsed`
+(and `pause MS`: time passes with nothing pumped, so the loader's threads run ahead of the window).
+
+Network and storage (host): `python tools/hosttest.py discover -s tests/host -p "test_browser_net.py" -v` (11 tests, about 50 s). Two local servers
+stand for two sites (A at 127.0.0.1, the page's origin; B at localhost, another site) and record every request, so the tests check what went
+over the wire as well as what the page saw. `Fetch`: JSON, the status and headers, a 404; a form posted with `fetch` as multipart and as
+urlencoded; JSON with a forged `Cookie` header (dropped); the CORS refusals and permissions (no `Access-Control-Allow-Origin`: a
+`TypeError` and the log line; allowed, with only the exposed headers visible; `*`; a PUT whose preflight goes first; a preflight that says
+no, and the request never sent; mode `same-origin` refused before any request; `no-cors` opaque; `*` with credentials refused); abort, a
+`file:` URL refused, a POST that a 303 turns into a GET, a data: URL, TRACE refused, `TextEncoder`/`TextDecoder`; an open redirect on
+the page's own origin that leads to B (read refused without B's permission, `same-origin` mode refused, `no-cors` opaque, XHR's error
+event; allowed by `*`, with `Origin` sent and no cookies; with credentials B's SameSite=None cookie goes and its Lax one does not).
+`Forms`: a form that
+posts, by its button and by `form.submit()`. `Xhr`: the ready states, a JSON response, headers, a POST, the abort events, a cross-origin
+error, a timeout, a synchronous request refused. `Cookies`: HttpOnly cookies hidden from `document.cookie`, neither set nor replaced by
+scripts, sent with requests; SameSite in a cross-site fetch with credentials (None with Secure kept, Lax refused, the page's own cookies
+not sent); `same-origin` credentials send no cookies to another origin. `Storage`: a localStorage counter across two runs of the browser
+(the file's name and JSON checked), sessionStorage and its named properties, the quota (QuotaExceededError, code 22, nothing stored), a
+data: page's SecurityError. `Hostile` (under the sanitizers): 100 fetches at once (64 go, 36 are refused at once), 1000 cookies from a
+script (50 kept), an oversized cookie, a 100 000-unit item that starts with a lone surrogate, an abort while a preflight runs. The host
+tests keep localStorage in `build/host-browser-wsl/storage` unless a test names its own folder.
+
+QEMU: `python tools/qemu-slot.py -- python tests/run_all.py browser_` (about five minutes): `browser_net_fetch_cookies_and_storage` (a page
+served by the host fetches JSON and posts its form with `fetch`, each turning a box a colour the test looks for; the HttpOnly cookie goes
+with the post but is not in `document.cookie`; a localStorage counter survives Ctrl+Q and a new start of the browser),
+`browser_js_counter_todo_and_form` and
+`browser_js_timers_errors_and_runaways` (the same pages served over HTTP, clicked and typed into through the real window, checked by the
+pixels and the log), and `browser_http_pages` (a page with a picture, a link
 clicked, back, Page Down to the bottom, an address typed, find in page, a form submitted), `browser_files_text_and_pictures`, `browser_start_page_and_menus` (the start page; the Help menu opens over the toolbar and leaves nothing behind),
 `browser_window_resize_and_paint_speed` (maximise; paint statistics from the trace), `browser_hidpi_paints_natively` (2560x1440: the text has
-edges at every screen pixel), `browser_https_and_the_certificate_check` (a CA fetched into the guest; refused without one), `browser_internet` (optional, see "Measured").
+edges at every screen pixel), `browser_https_and_the_certificate_check` (a CA fetched into the guest; refused with roots that lack it and with none; every start names its roots with `SSL_CERT_FILE`, so a store the image ships changes nothing), `browser_internet` (optional, see "Measured").
 `python tools/hosttest.py tests.host.test_browser.Scratch` runs the session script in `build/browser-scratch.txt` (commands: the header of
 `tests/host/browsertool.c`), the quickest way to look at a page.
 
@@ -125,13 +272,13 @@ edges at every screen pixel), `browser_https_and_the_certificate_check` (a CA fe
 
 ## Limits and known gaps
 
-- **No JavaScript** (see above), so most modern sites are empty shells. No `<iframe>`, `<video>`, `<canvas>`, SVG, `@font-face`, CSS transforms,
+- **No modules** (see "Scripts"): sites built with `type=module` still come out as shells. No `<iframe>`, `<video>`, `<canvas>`, SVG, `@font-face`, CSS transforms,
   animations or transitions (the engine's list, docs/WEB.md); GIFs show their first frame; WebP and SVG pictures show a broken-picture box.
-- **POST** is not supported (libhttp makes GET requests only): such a form leaves a note in the status line. No cookies (the jar is not
-  thread-safe and nothing needed it yet), no HTTP authentication, no proxy, no downloads to disk (a file the browser cannot show is refused
+- Forms that post send application/x-www-form-urlencoded only (multipart/form-data and files are not done); back and reload ask for the result again with GET.
+  Cookies live in memory (a restart of the browser forgets them); no HTTP authentication, no proxy, no downloads to disk (a file the browser cannot show is refused
   before it is read: "Kyouko can only echo pages").
 - One window, one page, no tabs; no bookmarks; no zoom (the engine has a device scale, not a CSS zoom); no print; no "view source".
-- The root store is `/etc/ssl/cacert.pem`. Since `b0bb254` on `main` the image build puts the owner's bundle there from `assets/local/ssl/cacert.pem`
+- The root store is `/Hakurei/etc/ssl/cacert.pem`. Since `b0bb254` on `main` the image build puts the owner's bundle there from `assets/local/ssl/cacert.pem`
   (git-ignored), so https works after every start of an image built where that file exists; otherwise every https page is the "no list of trusted voices"
   error page (and `SSL_CERT_FILE` can name a bundle elsewhere).
 - Opacity is approximated (every item inside a group is drawn with the group's alpha, so overlapping children show through each other);
@@ -143,6 +290,25 @@ edges at every screen pixel), `browser_https_and_the_certificate_check` (a CA fe
 - `https` to `http` redirects are followed (libhttp warns in the log only); mixed content (http images on https pages) is allowed.
 
 ## Changes outside the browser's own files
+
+Network round (2026-12-01, `agent/browser-net`): libhttp (`user/lib/http`) gained `HttpOptions.method`, `body`, `body_len` and
+`on_request` (header lines added before each request, redirects included), the Fetch standard's method changes on 301/302/303 redirects,
+and `http_request_build` leaves out its `Accept: */*` when the caller sends one. Its cookie jar was rewritten for HttpOnly, SameSite, the
+name prefixes and the Secure rules (`HttpCookieContext`, `http_jar_set_ctx`, `http_jar_header_ctx`), 600 cookies in an array that grows.
+For other programs (`https_get`) the plain calls work as before, except that cookies now follow those rules (a `Secure` cookie from plain
+http is refused, `SameSite=None` needs `Secure`). libhttp's tests pass (`HttpParsing`, `HttpUrls`, `Cookies`, `HttpClient` in
+`tests/host/test_tls_vectors.py`, where `Cookies.test_rules_browsers_added` is new: the Secure, SameSite=None, prefix, control-character
+and per-domain rules); docs/TLS.md describes the new parts. A race older than this round was found by the suite and fixed in
+`core.c`: when the window took a page's headers only after its body had broken off, the result already said "failed" and the page became
+an error page instead of what had arrived (`Loader.test_a_server_that_misbehaves` now forces that order with the session command `pause`).
+
+Phase 2 (2026-12-01): `user/lib/web` gained `web_doc_resolve_url`, `web_url_resolve` and `web_form_submit` (web.h, url.c, forms.c), and
+removed nodes no longer keep pointers into freed layout and style memory (dom.c, layout.c, boxes.c, parser.c, webint.h; docs/WEB.md
+"Memory model"); the engine's suite passes. `tests/host/test_browser.py` builds Kosuzu and libc's `netconn.c` (libhttp needs it since
+`896c0de`, which had broken this build), checks its sources once per process, counts the font files `fonts.c` really loads, and expects
+a `javascript:` address to run in the page. The manual page says what scripts can do.
+
+Phase 1:
 
 - `user/bin/hakurei-shell/launch.c`: one line (the start menu entry "Kyouko's Browser", icon KI_TORII). `desktop.c`: one entry in the desktop icon list ("Browser").
 - `user/lib/web/src/layout.h`: `to_unit()` clamps lengths to +-2^28 layout units (4.2 million CSS pixels). The hostile page test found a signed overflow
@@ -158,16 +324,33 @@ edges at every screen pixel), `browser_https_and_the_certificate_check` (a CA fe
 
 ## State when paused / how to resume
 
+**Network round, 2026-12-01, branch `agent/browser-net`:** "Network and storage" above is what exists; the host tests (`test_browser*.py`)
+and the QEMU groups `browser_` and `manual` pass; nothing has run on the Dell. What blocks the next real sites now, most first: (1)
+**navigation from scripts** (`location.href = ...`, `location.assign`/`replace`/`reload`: today they only log; `brc_navigate` already
+waits for the script to return, so it is mostly a native), which many logins need after their `fetch`; (2) **modules** (`type=module`,
+see below); (3) **cookies that last** (the jar is in memory: a login ends with the browser; a file per user in `~/.config/kyouko`, written
+as storage is, with the session cookies left out) and `Blob`/`File`, file uploads and multipart forms without scripts; (4) smaller: a
+navigation from a link on another site judged cross-site (Strict cookies stay home; `brc_go` and links would need telling apart), the CORS
+check at every hop (libhttp would ask the loader before it follows a redirect), a preflight cache.
+
+**Phase 2 (scripts), 2026-12-01, branch `agent/browser-js`:** "Scripts" above is what exists; the host tests (`test_browser*.py`) and the QEMU
+groups `browser_` and `manual` pass. What blocks the next real sites, most first (1 and 2 were done in the network round): (1) **network requests from scripts**: `fetch` and
+`XMLHttpRequest` on the loader's threads (a promise settled from `brc_pump`, as `brs_fetch_done` does for inserted scripts), and with them
+POST and a cookie jar (below); (2) **storage** (`localStorage` kept per origin under `~/.config`), whose absence makes many scripts stop at
+their first line; (3) **modules** (`type=module`, Kosuzu has them: `JSHostHooks.load_module` over the loader is the missing piece, asynchronous
+because the loader is). Smaller: `location.href = ...` and `history.pushState`
+(navigation from scripts; `brc_navigate` already defers it), live `HTMLCollection`s, a `prompt` dialog, `mouseover`/`mouseout`,
+CSS transitions, `IntersectionObserver`/`ResizeObserver`, `TextEncoder`, `crypto.getRandomValues`.
+
 State on 2026-11-03: everything above is committed on `agent/browser` (not pushed, as the rules say) and passes: the host tests (60), the engine's suite, and
 the QEMU groups `browser_` (6 tests) and `manual`. Nothing has run on the Dell. The merge into `main` needs only a `git merge`: the shell edits are
 two lines, everything else is new files.
 
 **Next steps, most valuable first:**
-1. **Try it on the Dell** after the merge: `browser https://example.org/` needs `/etc/ssl/cacert.pem` and a clock that `sntp` has set (docs/TLS.md); look at
+1. **Try it on the Dell** after the merge: `browser https://example.org/` needs `/Hakurei/etc/ssl/cacert.pem` and a clock that `sntp` has set (docs/TLS.md); look at
    `browser --trace` output for the paint times, and at the hi-dpi scale on the owner's monitor (checked only in QEMU).
-2. **JavaScript**: bind Kosuzu (docs/JS.md) through a `WebScriptHost` in `start_document()`; the engine already pauses the parser for scripts and reports mutations.
-   The missing RegExp and Date in Kosuzu limit what real pages can do.
-3. **POST and cookies**: libhttp needs a request body and a thread-safe cookie jar (or a lock around it); forms that post and every login would follow.
+2. **JavaScript**: done in phase 2 (see "Scripts"); what comes next for it is there and in the report of `agent/browser-js`.
+3. **POST and cookies**: done in the network round (see "Network and storage"); what comes next is in that round's paragraph above.
 4. Smaller: tabs, a bookmarks page, zoom (a CSS zoom in the engine), the `cacert.pem` persistence, a CJK fallback face, rounded clips, mouse selection in text areas,
    saving what the browser cannot show to `~/Downloads`, animated GIFs through `img_anim_next`, `<meta http-equiv=refresh>`.
 

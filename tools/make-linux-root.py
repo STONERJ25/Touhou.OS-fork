@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Builds the Linux root archive for TouhouOS (docs/COMPAT.md, "The Linux root") from the Ubuntu in WSL (or any Linux with the same programs):
+"""Builds the archive of a Linux distribution for TouhouOS (docs/COMPAT.md, "The Linux root"; docs/UNIFIED_ROOT.md, phase 1B) from the Ubuntu in WSL (or any Linux with
+the same programs):
 
     python tools/make-linux-root.py                     -> build/linux-inputs/linux-root.tar        (runs itself inside WSL on Windows)
     python tools/make-linux-root.py --gzip              -> build/linux-inputs/linux-root.tar.gz     (`linuxroot` reads both; the gzip one is about a third of the size)
@@ -7,10 +8,15 @@
     python tools/make-linux-root.py --programs ls,cat   -> only these programs (and the libraries they need)
     python tools/make-linux-root.py --python            -> build/linux-inputs/linux-root-python.tar (the default root plus Python, see below; --gzip works as above)
     python tools/make-linux-root.py --gcc               -> build/linux-inputs/linux-root-gcc.tar    (the default root plus the C compiler; --python --gcc: linux-root-python-gcc.tar)
+    python tools/make-linux-root.py --apt               -> build/linux-inputs/linux-root-apt.tar    (the default root plus dpkg and apt, see below; combines with the others)
 
 The archive holds a small distribution tree: the dynamic linker, the C library and the libraries the chosen programs need (found with ldd), bash, dash as /bin/sh and a set of
 coreutils and friends, the usr-merge symlinks (/bin -> usr/bin ...), a few files under /etc, and empty mount points. On the Dell the archive lives on the Human Village volume
-(/HumanVillage/linux-root.tar) and `linuxroot` unpacks it into a tmpfs mounted on /linux the first time a Linux program is wanted.
+(/HumanVillage/linux-root.tar) and `sudo linuxroot /HumanVillage/linux-root.tar` unpacks it into the system's own root, next to TouhouOS's files, the first time a Linux
+program is wanted after a start (by hand: nothing does it by itself). Of /etc only the distribution's own files are unpacked: passwd, group, shadow, hostname, hosts,
+resolv.conf, motd and os-release are TouhouOS's (rule 4 of UNIFIED_ROOT.md), and the system accounts in this archive's passwd and group (root and the ids below 1000 of the
+machine it is made on, never its people) are merged into TouhouOS's where their names and ids are free. The archive's copies of the shared files are for a root of its own:
+the same tree as a read-only ext4 volume mounted on /linux (docs/EXT4.md), where it is all a Linux program sees.
 
 --python (L3, docs/COMPAT.md "State: L3") adds the interpreter of this machine (/usr/bin/python3.12 and the python3 link), its standard library (/usr/lib/python3.12 without the
 test suite, idlelib, tkinter, turtledemo, ensurepip, the pydoc topics and every __pycache__: Python compiles what it imports and, as root, writes the result back into the
@@ -22,6 +28,16 @@ link step passes to ld, the start-up files and libraries a dynamically linked pr
 headers a C file includes (/usr/include without the C++ and driver trees, and the compiler's own). `gcc -c hello.c` gives the same object file as the same gcc on the machine the
 archive was made on. --python and --gcc can be combined (linux-root-python-gcc.tar). Not included: g++ and the C++ library, the static C library (libc.a: no `gcc -static`), the
 sanitizers, the Fortran, OpenMP and LTO compilers.
+
+--apt (docs/UNIFIED_ROOT.md, phase 4) adds the package tools of this machine: dpkg and its helpers (dpkg-deb, dpkg-query, dpkg-divert, dpkg-trigger, dpkg-split,
+dpkg-statoverride, dpkg-maintscript-helper, update-alternatives), apt (apt, apt-get, apt-cache, apt-config, apt-mark) with the methods a local repository needs (file, copy,
+store, gpgv, rred), gpgv, invoke-rc.d, the account tools a maintainer script runs (useradd, groupadd, userdel, groupdel, with /etc/login.defs and /etc/default/useradd),
+and the directories and configuration they expect (/var/lib/dpkg, /etc/dpkg, /etc/apt, /var/lib/apt, /var/cache/apt, /var/log/apt).
+The dpkg database is made to tell the truth about the archive: /var/lib/dpkg/status holds the stanzas of exactly the packages that the archive's files come from
+(dpkg-query -S), with the dependency fields left out (the archive holds parts of those packages and nothing of what they depend on: with the fields apt would call the
+system broken and refuse to install anything), /var/lib/dpkg/info/PACKAGE.list lists each one's files that are in the archive (PACKAGE:ARCH.list for a Multi-Arch:
+same package, the layout /var/lib/dpkg/info/format declares) and PACKAGE.md5sums their checksums (this machine's lines for those files). Also there: ldconfig, start-stop-daemon, tar, gzip, find, xargs, diff, cmp and which (dpkg runs them by
+name) and /usr/share/dpkg (apt reads its cputable). No repository is configured: a test writes its own sources line.
 
 The files are third-party data (GNU, glibc, Ubuntu): they are never committed and never go into an image; everything this script makes is under build/, which git ignores. Every
 file is stored as a plain regular file or symlink owned by root (there are no hard links, so any tar reader can unpack it); the times are fixed so that the same programs give
@@ -60,18 +76,17 @@ USR_MERGED = ("bin", "sbin", "lib", "lib64")
 DIRECTORIES = [("proc", 0o755), ("dev", 0o755), ("sys", 0o755), ("run", 0o755), ("tmp", 0o1777), ("root", 0o700), ("home", 0o755), ("mnt", 0o755), ("opt", 0o755),
                ("srv", 0o755), ("var", 0o755), ("var/tmp", 0o1777), ("var/log", 0o755), ("etc", 0o755), ("usr/bin", 0o755), ("usr/sbin", 0o755), ("usr/lib", 0o755),
                ("usr/lib64", 0o755), ("usr/local", 0o755), ("usr/local/bin", 0o755), ("usr/share", 0o755), ("usr/lib/x86_64-linux-gnu", 0o755)]
-# files that are made up, not copied: path -> content. The users are the ones of TouhouOS's own /etc/passwd (uid 0 and the four homes).
+# files that are made up, not copied: path -> content. passwd and group are the system accounts of this machine (system_accounts below).
 ETC = {
-    "etc/passwd": "root:x:0:0:root:/root:/bin/bash\nreimu:x:1000:1000:Reimu Hakurei:/home/reimu:/bin/bash\nmarisa:x:1001:1001:Marisa Kirisame:/home/marisa:/bin/bash\n"
-                  "sakuya:x:1002:1002:Sakuya Izayoi:/home/sakuya:/bin/bash\nsumireko:x:1003:1003:Sumireko Usami:/home/sumireko:/bin/bash\n",
-    "etc/group": "root:x:0:\nshrine:x:100:reimu,marisa,sakuya\nreimu:x:1000:\nmarisa:x:1001:\nsakuya:x:1002:\nsumireko:x:1003:\n",
     "etc/nsswitch.conf": "passwd: files\ngroup: files\nshadow: files\nhosts: files dns\nnetworks: files\nprotocols: files\nservices: files\n",
+    # hosts, hostname and resolv.conf are TouhouOS's once the archive is unpacked into / (linuxroot never writes them: /etc/resolv.conf is what the kernel's DHCP and router
+    # advertisements learned); these copies are for the tree as a root of its own (an ext4 volume on /linux), where an archive cannot know the network it will run on
     "etc/hosts": "127.0.0.1 localhost\n::1 localhost\n",
     "etc/hostname": "gensokyo\n",
     "etc/shells": "/bin/sh\n/bin/bash\n/bin/dash\n",
-    # linuxroot replaces this with the content of the real one (/Hakurei/etc/resolv.conf) when it unpacks: an archive cannot know the network it will run on
     "etc/resolv.conf": "nameserver 10.0.2.3\n",
 }
+SYSTEM_IDS = 1000                 # a system account has an id below this (Debian's policy), or is nobody / nogroup
 # files copied from the machine the archive is made on: path -> source (read through symlinks, stored as plain files)
 COPIES = {"etc/os-release": "/etc/os-release", "usr/lib/os-release": "/etc/os-release",
           # the terminal descriptions top (ncurses) looks for in /usr/share/terminfo
@@ -105,6 +120,32 @@ GCC_ARCH_FILES = ["crt1.o", "crti.o", "crtn.o", "Scrt1.o", "rcrt1.o", "libc.so",
                   "librt.a", "libutil.a", "libanl.a"]
 # the headers: whole directories of /usr/include (the top-level files are copied too); the C++ headers (12 MB), the driver, sound and rdma trees and Python's are not a C file's business
 GCC_INCLUDE_DIRS = ["x86_64-linux-gnu", "linux", "asm-generic", "arpa", "net", "netinet", "protocols", "rpcsvc"]
+
+# --apt: the package tools of this machine (Ubuntu 24.04: dpkg 1.22, apt 2.8). Programs by path; the libraries come from ldd as for every program.
+APT_PROGRAMS = ["/usr/bin/dpkg", "/usr/bin/dpkg-deb", "/usr/bin/dpkg-query", "/usr/bin/dpkg-divert", "/usr/bin/dpkg-trigger", "/usr/bin/dpkg-split",
+                "/usr/bin/dpkg-statoverride", "/usr/bin/dpkg-maintscript-helper", "/usr/bin/update-alternatives", "/usr/bin/apt", "/usr/bin/apt-get",
+                "/usr/bin/apt-cache", "/usr/bin/apt-config", "/usr/bin/apt-mark", "/usr/bin/gpgv", "/usr/sbin/invoke-rc.d",
+                # dpkg refuses to start without these two in PATH ("2 expected programs not found"); ldconfig is Ubuntu's wrapper script around ldconfig.real
+                "/usr/sbin/ldconfig", "/usr/sbin/ldconfig.real", "/usr/sbin/start-stop-daemon",
+                # what maintainer scripts and dpkg itself run besides the default root's tools
+                "/usr/bin/find", "/usr/bin/xargs", "/usr/bin/diff", "/usr/bin/cmp", "/usr/bin/which", "/usr/bin/gzip", "/usr/bin/tar",
+                # the accounts a package's maintainer script adds (shadow's useradd, as `adduser --system` runs it), with its settings below
+                "/usr/sbin/useradd", "/usr/sbin/groupadd", "/usr/sbin/userdel", "/usr/sbin/groupdel"]
+APT_SETTINGS = ["/etc/login.defs", "/etc/default/useradd"]             # files of the machine's packages, owned by them in the dpkg database
+APT_METHODS = ["file", "copy", "store", "gpgv", "rred"]                 # /usr/lib/apt/methods: what a file: repository needs
+# empty directories the tools expect: (path, mode)
+APT_DIRS = [("var/lib/dpkg/info", 0o755), ("var/lib/dpkg/updates", 0o755), ("var/lib/dpkg/triggers", 0o755), ("var/lib/dpkg/alternatives", 0o755),
+            ("var/lib/dpkg/parts", 0o700), ("etc/dpkg/dpkg.cfg.d", 0o755), ("etc/alternatives", 0o755), ("etc/apt/apt.conf.d", 0o755),
+            ("etc/apt/preferences.d", 0o755), ("etc/apt/sources.list.d", 0o755), ("etc/apt/trusted.gpg.d", 0o755), ("etc/apt/keyrings", 0o755),
+            ("etc/apt/auth.conf.d", 0o755), ("var/lib/apt/lists/partial", 0o700), ("var/cache/apt/archives/partial", 0o700), ("var/log/apt", 0o755),
+            ("etc/init.d", 0o755), ("usr/share/doc", 0o755)]
+# empty files the database consists of beside the status file
+APT_EMPTY = ["var/lib/dpkg/available", "var/lib/dpkg/diversions", "var/lib/dpkg/statoverride", "var/lib/dpkg/lock", "var/lib/dpkg/lock-frontend",
+             "var/lib/dpkg/triggers/Unincorp", "var/lib/dpkg/triggers/File", "var/log/dpkg.log", "etc/apt/sources.list"]
+APT_COPIES = {"etc/dpkg/dpkg.cfg": "/etc/dpkg/dpkg.cfg"}
+APT_DATA_DIRS = ["/usr/share/dpkg"]          # the architecture tables (cputable, ostable, tupletable): without them apt stops with "Error reading the CPU table"
+# dependency fields left out of the status stanzas (see the docstring: the archive holds parts of packages, nothing of their dependencies)
+DPKG_DROP_FIELDS = {"Depends", "Pre-Depends", "Recommends", "Suggests", "Enhances", "Breaks", "Conflicts", "Replaces"}
 
 # ---------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -143,6 +184,7 @@ class Tree:
 
     def __init__(self):
         self.entries = {}
+        self.host_paths = set()                                     # every path of this machine a file or link was taken from (for the dpkg database of --apt)
 
     def _parents(self, path):
         parts = path.split("/")
@@ -168,6 +210,7 @@ class Tree:
         """Copies a file of this machine to the same place in the tree (usr-merged), with the symlinks along its name as symlinks: libfoo.so.1 -> libfoo.so.1.2.3 stays one."""
         cur = host_path
         for _ in range(10):
+            self.host_paths.add(cur)
             at = merged(cur)
             if not os.path.islink(cur):
                 break
@@ -175,8 +218,27 @@ class Tree:
             self.link(at, target)
             cur = target if os.path.isabs(target) else os.path.normpath(os.path.join(os.path.dirname(cur), target))
         real = os.path.realpath(cur)
+        self.host_paths.add(real)
         mode = os.stat(real).st_mode & 0o7777 & ~0o022              # nobody writes to the system files but root
         self.file(merged(cur), Path(real).read_bytes(), mode)
+
+
+def system_accounts():
+    """etc/passwd and etc/group of the archive: root and the system accounts of this machine (Ubuntu's base accounts and the ones its packages made: daemon, bin, sys,
+    ..., _apt, messagebus, nobody), the accounts `linuxroot` merges into TouhouOS's. The people of this machine (ids from 1000 on) are left out, and so is every member of
+    a group that is not one of the accounts kept: the archive says nothing about whoever made it."""
+    users, groups = [], []
+    for line in Path("/etc/passwd").read_text(encoding="utf-8").splitlines():
+        f = line.split(":")
+        if len(f) == 7 and f[2].isdigit() and (f[0] in ("root", "nobody") or int(f[2]) < SYSTEM_IDS):
+            users.append(line)
+    names = {u.split(":")[0] for u in users}
+    for line in Path("/etc/group").read_text(encoding="utf-8").splitlines():
+        f = line.split(":")
+        if len(f) == 4 and f[2].isdigit() and (f[0] in ("root", "nogroup") or int(f[2]) < SYSTEM_IDS):
+            f[3] = ",".join(m for m in f[3].split(",") if m in names)
+            groups.append(":".join(f))
+    return "".join(u + "\n" for u in users), "".join(g + "\n" for g in groups)
 
 
 def ldd(path):
@@ -323,7 +385,83 @@ def add_gcc(t, libs, left_out):
         left_out.append("gcc files that were not found on this machine: " + ", ".join(missing))
 
 
-def build_tree(programs, python=False, gcc=False):
+def add_apt(t, libs, left_out):
+    """--apt: dpkg, apt and what they expect around them (APT_* above). The shared libraries ldd names for each program and method are added to `libs`."""
+    missing = []
+    for p in APT_PROGRAMS + [f"/usr/lib/apt/methods/{m}" for m in APT_METHODS]:
+        if not os.path.exists(p):
+            missing.append(p)
+            continue
+        t.add_host_file(p)
+        libs.update(ldd(os.path.realpath(p)))
+    for p in APT_SETTINGS:
+        if os.path.exists(p):
+            t.add_host_file(p)
+        else:
+            missing.append(p)
+    for path, mode in APT_DIRS:
+        t.dir(path, mode)
+    for path in APT_EMPTY:
+        t.file(path, b"", 0o644)
+    for at, src in APT_COPIES.items():
+        if os.path.exists(src):
+            t.file(at, Path(os.path.realpath(src)).read_bytes(), 0o644)
+    for d in APT_DATA_DIRS:
+        for dirpath, dirnames, filenames in os.walk(d):
+            dirnames.sort()
+            t.dir(merged(dirpath), 0o755)
+            for f in sorted(filenames):
+                t.add_host_file(os.path.join(dirpath, f))
+    if missing:
+        left_out.append("package tools not found on this machine: " + ", ".join(missing))
+
+
+def dpkg_database(t):
+    """--apt: /var/lib/dpkg/status and info/PACKAGE.list for exactly the packages the archive's files come from (dpkg-query -S of every path taken from this machine).
+    The stanzas are this machine's, without the dependency fields (DPKG_DROP_FIELDS). Returns the number of packages and a note for the file list."""
+    owners = {}
+    paths = sorted(p for p in t.host_paths if not any(c in p for c in "*?[]\\"))        # a path with a glob character would be read as a pattern
+    for i in range(0, len(paths), 200):
+        r = subprocess.run(["dpkg-query", "-S", *paths[i:i + 200]], capture_output=True, text=True)
+        for line in r.stdout.splitlines():
+            pkgs, sep, path = line.partition(": ")
+            if not sep or not path.startswith("/") or pkgs.startswith("diversion "):
+                continue
+            for pkg in pkgs.split(", "):                                   # a path two packages share: "pkg1, pkg2: /path"
+                owners.setdefault(pkg.strip(), set()).add(path.strip())
+    names = sorted(owners)
+    r = subprocess.run(["dpkg-query", "--status", *names], capture_output=True, text=True)
+    stanzas = []
+    for st in r.stdout.strip().split("\n\n"):
+        lines, skip = [], False
+        for line in st.splitlines():
+            if line[:1] in (" ", "\t"):                                  # a continuation line belongs to the field above
+                if not skip:
+                    lines.append(line)
+                continue
+            skip = line.split(":", 1)[0] in DPKG_DROP_FIELDS
+            if not skip:
+                lines.append(line)
+        if lines:
+            stanzas.append("\n".join(lines))
+    t.file("var/lib/dpkg/status", ("\n\n".join(stanzas) + "\n").encode(), 0o644)
+    t.file("var/lib/dpkg/info/format", b"1\n", 0o644)     # the multiarch layout: a Multi-Arch: same package's files are in PKG:ARCH.list (without this file dpkg looks for PKG.list)
+    for pkg in names:
+        t.file(f"var/lib/dpkg/info/{pkg}.list", "".join(p + "\n" for p in sorted(owners[pkg])).encode(), 0o644)
+        # PKG.md5sums: this machine's lines for the files the archive holds (dpkg --audit calls a package without one broken; dpkg --verify reads it)
+        sums = []
+        try:
+            for line in Path(f"/var/lib/dpkg/info/{pkg}.md5sums").read_text(encoding="utf-8", errors="replace").splitlines():
+                digest, sep, rel = line.partition("  ")
+                if sep and "/" + rel in owners[pkg]:
+                    sums.append(line + "\n")
+        except OSError:
+            pass
+        t.file(f"var/lib/dpkg/info/{pkg}.md5sums", "".join(sums).encode(), 0o644)
+    return len(names), f"dpkg database: {len(names)} packages whose files are in the archive ({', '.join(n.split(':')[0] for n in names)})"
+
+
+def build_tree(programs, python=False, gcc=False, apt=False):
     t = Tree()
     for path, mode in DIRECTORIES:
         t.dir(path, mode)
@@ -347,14 +485,21 @@ def build_tree(programs, python=False, gcc=False):
         add_python(t, libs, left_out)
     if gcc:
         add_gcc(t, libs, left_out)
+    if apt:
+        add_apt(t, libs, left_out)
     for path in sorted(set(libs.values())):
         t.add_host_file(path)
     if "dash" in programs and os.path.exists("/usr/bin/dash"):
         t.link("usr/bin/sh", "dash")                                # /bin/sh is dash, as on Ubuntu
     for path, content in ETC.items():
         t.file(path, content.encode(), 0o644)
+    passwd, group = system_accounts()
+    t.file("etc/passwd", passwd.encode(), 0o644)
+    t.file("etc/group", group.encode(), 0o644)
     for at, src in COPIES.items():
         t.file(at, Path(os.path.realpath(src)).read_bytes(), 0o644)
+    if apt:
+        left_out.append(dpkg_database(t)[1])
     return t, skipped, left_out
 
 
@@ -384,14 +529,15 @@ def main():
     ap.add_argument("--programs", help="comma-separated program names instead of the table at the top of this script")
     ap.add_argument("--python", action="store_true", help="add Python and its standard library (linux-root-python.tar)")
     ap.add_argument("--gcc", action="store_true", help="add the C compiler, the assembler, the linker and the headers (linux-root-gcc.tar)")
+    ap.add_argument("--apt", action="store_true", help="add dpkg, apt and a dpkg database of the archive's own packages (linux-root-apt.tar)")
     args = ap.parse_args()
     if os.name == "nt":
         return in_wsl()
     programs = args.programs.split(",") if args.programs else PROGRAMS
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    tree, skipped, left_out = build_tree(programs, python=args.python, gcc=args.gcc)
-    stem = "linux-root" + ("-python" if args.python else "") + ("-gcc" if args.gcc else "")        # each combination is an archive of its own: the default root stays what it was
+    tree, skipped, left_out = build_tree(programs, python=args.python, gcc=args.gcc, apt=args.apt)
+    stem = "linux-root" + ("-python" if args.python else "") + ("-gcc" if args.gcc else "") + ("-apt" if args.apt else "")      # each combination is an archive of its own: the default root stays what it was
     name = stem + (".tar.gz" if args.gzip else ".tar")
     write_tar(tree, out / name, args.gzip)
     total = sum(len(e[2]) for e in tree.entries.values() if e[0] == "f")

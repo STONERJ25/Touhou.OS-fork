@@ -85,11 +85,11 @@ mapped; Unicode keysyms count as far as ASCII reaches; anything else is dropped 
   the bits of each key byte are reversed. DES is written from FIPS 46-3 in `vncd/des.c` (checked against four published known-answer
   vectors and against OpenSSL); the comparison of the answer is constant time. It is weak (56 bits, at most 8 characters, and a recorded
   session can be attacked offline), which is why the default is loopback plus ssh.
-* **The password file**: `/etc/vnc.passwd`, one line of 1 to 8 printable ASCII characters (VNC needs the password itself, not a hash),
+* **The password file**: `/Hakurei/etc/vnc.passwd`, one line of 1 to 8 printable ASCII characters (VNC needs the password itself, not a hash),
   root's, 0600, read at every connection. A file that others may read, that is not a plain file of root's or that is damaged is not
   used and every viewer is turned away ("fail closed": a broken file never means "no password"). `vncd -passwd` writes it atomically and
   keeps a copy in `/HumanVillage/.system/etc/vnc.passwd` (root's on every FAT mount, like Keine's records); `vncd` puts the copy back
-  into `/etc` when it starts on a fresh `/etc` (`[vncd] the VNC password was restored from the Human Village's records`).
+  into `/Hakurei/etc` when it starts on a fresh `/Hakurei/etc` (`[vncd] the VNC password was restored from the Human Village's records`).
   `vncd -nopasswd` removes both. (It is not in `etc_kept_names`: init and `etckeep` do not know it; see "Open points".)
 * **Throttle**: a wrong password is answered after one second; three wrong ones from an address within a minute turn that address
   away for a minute, with a reason in the protocol and one log line (`vnc.throttle=N`, 0 off).
@@ -98,7 +98,7 @@ mapped; Unicode keysyms count as far as ASCII reaches; anything else is dropped 
 
 ## Using it
 
-1. Put `vnc` on the kernel command line (`cmdline.txt` on the ESP). `init` starts `/bin/vncd`, which restarts itself if it ends.
+1. Put `vnc` on the kernel command line (`cmdline.txt` on the ESP). `init` starts `/ScarletDevilMansion/bin/vncd`, which restarts itself if it ends.
 2. Optionally `sudo vncd -passwd` (needed for `vnc.listen=all`).
 3. From another computer: `ssh -L 5900:127.0.0.1:5900 marisa@ADDRESS`, then a viewer on `localhost:5900`. On the dev PC `python tools/vncshot.py --tunnel ADDRESS --keep` opens that tunnel with the dev key and the pinned host key and closes it on Ctrl+C (no viewer is installed there by default: TigerVNC from its own site works). The `direct-tcpip` forwarding
    in `sshd` is another agent's work; until it is merged the tunnel needs `vnc.listen=all` and a password on a trusted network instead.
@@ -174,7 +174,7 @@ window server going away and coming back; no frame requests while nobody watches
 | `vnc_resize` | `vnc.resize`: SetDesktopSize 800x600; the asker gets ExtendedDesktopSize reason 1, a DesktopSize viewer the new size; both pictures equal the screen's top left, the rest of the monitor is black, the panel moved; and back to 1024x768 |
 | `vnc_robustness` | 50 hostile streams before and after a login; the picture is still right; a viewer that never reads while the compositor keeps drawing and another viewer keeps getting updates, dropped after `vnc.stall=10`; 30 reconnects; the supervisor never had to restart vncd |
 | `vnc_throttle_and_defaults` | the default listens on 127.0.0.1 (the host cannot connect, `nc` in the guest sees `RFB 003.008`; the log says that without a password a local viewer needs none, which the host tests check through the protocol); `vnc.throttle=3`: three wrong passwords turn the right one away too |
-| `vnc_password_kept` | `vncd -passwd` writes `/etc/vnc.passwd` 0600 root and the volume's copy (read back on the host); after a restart vncd restores it and the same password works |
+| `vnc_password_kept` | `vncd -passwd` writes `/Hakurei/etc/vnc.passwd` 0600 root and the volume's copy (read back on the host); after a restart vncd restores it and the same password works |
 | `vnc_desktop_of_an_ordinary_user` | the window server and the shell run as `reimu` (the way init's session runs them) while `vncd` is root: the viewer's picture equals the screen. Found on the Dell on 2026-11-03: the other tests ran the desktop as root, so they never saw that a client's `getpeercred()` on a UNIX socket returned root for the server until the server had called `accept()`; `vncd` took that for the window server's user, found the frame file owned by someone else and turned it away (the viewer got an empty 1024x768 desktop). The kernel now records the listener's credentials at `listen()` and gives them to a client at `connect()`; `utest` checks it before `accept()` |
 | `vnc_idle_uses_no_cpu` | `vncd` sleeps when nobody is watching, with an idle viewer, and after it left (its CPU time over six seconds, read from `/proc/PID/stat`). Found on the Dell the same afternoon: `source_next_deadline()` returned "15 ms after the last frame" even when no frame was wanted, that time was in the past, `poll()` got a timeout of zero and `vncd` ran at 100% of a core for 40 minutes (9 W and 50 C at an idle desktop instead of 3.7 W and 32 C); fixed by returning a deadline only when a frame is wanted |
 

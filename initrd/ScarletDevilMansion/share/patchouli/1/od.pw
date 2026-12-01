@@ -26,8 +26,8 @@ Identical lines are replaced by a `*` unless `-v` is given. A last line gives th
 
 # EXAMPLES
     echo -n abc | od -An -tx1
-    od -c /Hakurei/etc/hostname
-    od -A x -t x1 -N 32 /bin/hello
+    od -c /etc/hostname
+    od -A x -t x1 -N 32 /ScarletDevilMansion/bin/hello
 
 # SEE ALSO
 xxd(1), hexdump(1), strings(1)

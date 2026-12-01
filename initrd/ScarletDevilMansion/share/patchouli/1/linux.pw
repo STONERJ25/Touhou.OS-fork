@@ -8,29 +8,31 @@
 # DESCRIPTION
 `linux` starts _PROGRAM_ under the Linux personality of the kernel: the program makes its system calls with the numbers and structures of x86-64 Linux instead of the ones native TouhouOS programs use, and it starts with the stack a Linux program expects (arguments, environment, auxiliary vector). _PROGRAM_ is a path (nothing is searched for through `PATH`). It can be a static executable, a position-independent one, a dynamically linked one (the kernel loads its dynamic linker too) or a `#!` script.
 
-When a Linux root is mounted on `/linux` (see linuxroot(8)), the program lives in that tree: _PROGRAM_, its dynamic linker, its libraries and every file it opens are looked up under `/linux`, so `linux /bin/ls /` lists the root of the distribution that was unpacked there. Only `/proc`, `/dev`, `/tmp`, `/sys` and `/run` are the machine's own. Without a Linux root every path is a real one.
+A Linux distribution is installed into the system's own root (see linuxroot(8)), so a Linux program lives in the same tree as every other program: `linux /bin/ls /` runs the distribution's `ls` (`/bin` is a link to `/usr/bin`) and lists the one root, with TouhouOS's own directories in it. Only while a read-only Linux volume is mounted on `/linux` by hand does a Linux program live in that tree instead: _PROGRAM_, its dynamic linker, its libraries and every file it opens are then looked up under `/linux`, and only `/proc`, `/dev`, `/tmp`, `/sys` and `/run` are the machine's own.
 
-The personality is inherited by `fork` and kept by `execve`: a Linux program that starts another program makes that one a Linux program too. Threads, signals (the real-time signals with their `siginfo` included), interval and POSIX timers, sockets (IPv4 and UNIX-domain, with descriptors in messages), `poll`, `epoll`, `eventfd` and `timerfd` are implemented. A system call the personality does not implement fails with `ENOSYS` and is named once in the kernel log (`dmesg`, tag `Outside World`).
+Since the kernel chooses the personality from the file itself (a dynamic linker named in the file, or the GNU marks a C library leaves), a Linux program usually needs no `linux` in front: `python3` or `/tmp/jq` typed in the shell runs as one. `linux` is for a program that carries no mark (the freestanding test programs) and forces the personality for that one start.
+
+The personality is inherited by `fork`; `execve` takes it from the new program's file, and a file without a mark keeps the personality the process has. Threads, signals (the real-time signals with their `siginfo` included), interval and POSIX timers, sockets (IPv4 and UNIX-domain, with descriptors in messages), `poll`, `epoll`, `eventfd` and `timerfd` are implemented. A system call the personality does not implement fails with `ENOSYS` and is named once in the kernel log (`dmesg`, tag `Outside World`).
 
 Add `linux.trace` to the kernel command line to log every Linux system call with its result.
 
-`native` starts _PROGRAM_ (searched for through `PATH`) under the native personality again. It is meant for a native tool started from inside a Linux program; that does not work yet, because a program started by a Linux process keeps the Linux personality.
+`native` starts _PROGRAM_ (searched for through `PATH`) under the native personality, whatever the file says: for a native program without the mark, started from inside a Linux program.
 
 # OPTIONS
 @ *-r*
-    Run _PROGRAM_ in the real root even when a Linux root is mounted. The static test programs in `/ScarletDevilMansion/share/linux-tests` live there.
+    Run _PROGRAM_ in the real root even while a Linux volume is mounted on `/linux`. Without one it changes nothing: every path is a real one.
 
 # EXIT STATUS
 The exit status of the program. 2 for a missing operand, 126 if the program could not be run, 127 if it was not found.
 
 # EXAMPLES
-    linux -r /ScarletDevilMansion/share/linux-tests/lnx_hello
-    linux -r ./hello-static a b c
+    linux /ScarletDevilMansion/share/linux-tests/lnx_hello
+    linux ./hello-static a b c
     linux /bin/ls /
     linux /bin/sh -c 'echo $((1+2))'
 
 # NOTES
-Not there yet: `signalfd`, IPv6 sockets and a vDSO. The files under `/proc` have this system's format and not Linux's, so `ps` and `top` of a Linux distribution do not work. A file mapping is copied when it is made (there is no page cache), so a program that maps many libraries starts a little slowly.
+Not there yet: a vDSO (the clock calls are real system calls). A Linux program sees `/proc` in Linux's formats and a native one in the native formats, so `ps` and `top` of a distribution work. When `execve` changes the personality, the kernel reorders `PATH`: a Linux program started from TouhouOS's shell finds the distribution's tools first, and a native program started from a Linux one finds TouhouOS's first (see linuxroot(8)).
 
 # SEE ALSO
 linuxroot(8), dmesg(1), gensokyo(7)

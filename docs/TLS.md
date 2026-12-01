@@ -52,7 +52,7 @@ Both libraries are static libraries under `user/lib`, linked into every program 
 ```c
 #include <tls.h>
 
-TlsConfig cfg = { 0 };                          /* verify against $SSL_CERT_FILE or /etc/ssl/cacert.pem, 30 s timeout, 60 s for the handshake */
+TlsConfig cfg = { 0 };                          /* verify against $SSL_CERT_FILE or /Hakurei/etc/ssl/cacert.pem, 30 s timeout, 60 s for the handshake */
 cfg.alpn = "http/1.1";
 TlsConn *c = tls_connect(fd, "example.org", &cfg);      /* fd: a connected TCP socket; the handshake runs here */
 if (tls_status(c) < 0) {
@@ -114,7 +114,7 @@ partial handshake messages between calls. Rules for the event loop:
 The library ships **no** root certificates. `TlsConfig.ca_file` names a PEM bundle (or a single DER certificate) for one
 connection; `TlsConfig.trust` takes a `TlsTrust` the program loaded itself with `tls_trust_load_file/_pem/add_der` (load it once
 and share it between connections: parsing Mozilla's 150 roots costs time); otherwise `tls_trust_default()` loads
-`$SSL_CERT_FILE` or **`/etc/ssl/cacert.pem`** once per process. Without any store the connection fails with `TLS_E_NO_TRUST`
+`$SSL_CERT_FILE` or **`/Hakurei/etc/ssl/cacert.pem`** once per process. Without any store the connection fails with `TLS_E_NO_TRUST`
 and a sentence that says where to put one, unless `TLS_INSECURE` is given. Duplicates are dropped, roots with keys the library
 cannot use (P-521, DSA) are skipped and counted (`tls_trust_skipped`). A server certificate that is itself in the store is
 trusted as it stands (`https_get --ca server.pem` for a self-signed test server).
@@ -122,7 +122,7 @@ trusted as it stands (`https_get --ca server.pem` for a self-signed test server)
 The owner puts a bundle there, for example Mozilla's (the `certifi` package's `cacert.pem`, or `curl.se/ca/cacert.pem`).
 **`/etc` is rebuilt from the initrd at every boot**: a file put into `/etc/ssl/` by hand lasts until the next restart. So `tools/build.py` puts
 `assets/local/ssl/cacert.pem` (git-ignored; on the owner's PC a copy of the Mozilla bundle that Git for Windows ships in `mingw64/etc/ssl/certs/ca-bundle.crt`, 150 roots, 229 KB)
-into the image as `/etc/ssl/cacert.pem` (2026-11-03); without that file the machine has no trust store until one is copied in.
+into the image as `/Hakurei/etc/ssl/cacert.pem` (2026-11-03); without that file the machine has no trust store until one is copied in.
 
 ### The clock
 
@@ -158,10 +158,14 @@ else fprintf(stderr, "%s\n", r.error_text);
 ```
 
 * `http_get` resolves the name (A records), connects with a timeout, makes TLS (ALPN `http/1.1`, verification as above),
-  sends `GET` (or `HEAD`) with `Accept-Encoding: gzip, deflate` and `Connection: close`, follows up to ten redirects (301, 302,
-  303, 307, 308; relative `Location`s resolved per RFC 3986; https to http is followed and reported as a WARNING event), keeps
+  sends `GET` (or `HEAD`, or `HttpOptions.method` with `body`/`body_len` and a `Content-Length`) with `Accept-Encoding: gzip,
+  deflate` and `Connection: close`, follows up to ten redirects (301, 302, 303, 307, 308; relative `Location`s resolved per RFC
+  3986; https to http is followed and reported as a WARNING event; as the Fetch standard says, 301 and 302 turn a POST into a GET
+  and 303 turns every method but GET and HEAD into one, without the body, while 307 and 308 keep both), keeps
   cookies when given a jar, inflates gzip/deflate bodies, and streams the final body to `on_body`. Callbacks for -v style
-  reporting: `on_status`, `on_header`, `on_event`, `on_tls` (each connection's `TlsInfo`, also for a refused certificate).
+  reporting: `on_status`, `on_header`, `on_event`, `on_tls` (each connection's `TlsInfo`, also for a refused certificate);
+  `on_request` may add header lines just before each request goes, redirects included (the browser puts its cookies and
+  `Origin` there).
 * **The parser is usable alone** (the browser's case): `http_parser_init(&p, &callbacks, HTTP_DECODE)`, then
   `http_parser_feed(&p, bytes, n, &used)` with whatever the socket gave (any split), `http_parser_eof(&p)` when the connection
   ends. It never touches a socket, so it sits on a non-blocking `TlsConn` as easily as on a plain one. Framing follows RFC 9112
@@ -171,7 +175,11 @@ else fprintf(stderr, "%s\n", r.error_text);
   256 fields of header; every number is checked for overflow.
 * `http_url_parse` / `http_url_resolve` / `http_url_format`, `http_request_build`: the pieces `http_get` is made of.
 * The cookie jar (`http_jar_*`) is RFC 6265 without the public suffix list (a Domain attribute without a dot is refused, so
-  `com` is stopped but `co.uk` is not), in memory, at most 300 cookies.
+  `com` is stopped but `co.uk` is not), in memory, at most 600 cookies (50 per domain, 4096 bytes of name and value), with
+  the rules browsers took from its successor draft (RFC 6265bis): `SameSite`, the `__Secure-` and `__Host-` prefixes, no
+  `Secure` cookie set or overwritten from an insecure origin. `http_jar_set_ctx` and `http_jar_header_ctx` take an
+  `HttpCookieContext` saying who asks (a page's script, which never sees or sets an HttpOnly cookie; a cross-site request; a
+  top-level GET); the plain calls are the HTTP API, same-site. Since 2026-12-01 the browser uses one jar behind a lock.
 
 ### Truncation
 
@@ -245,7 +253,7 @@ so the command is `https_get`. The brief's `https-get` needs two one-line change
 `fetch` and `wget` (`user/bin/kappabox/net_fetch.c`) speak `https://` since 2026-11-08. `http://` is still served by the code in that file, on its
 own sockets; an `https://` URL goes through libhttp and libtls exactly as `https_get` does, with the same verification (chain, dates, name, usage;
 no way to turn it off except `-k`/`--insecure`/`--no-check-certificate`, which warns on standard error even with `-q`, and says what verification
-would have found). The trust store is `--cacert FILE` (`--ca-certificate`, `--ca`), else `$SSL_CERT_FILE`, else `/etc/ssl/cacert.pem`.
+would have found). The trust store is `--cacert FILE` (`--ca-certificate`, `--ca`), else `$SSL_CERT_FILE`, else `/Hakurei/etc/ssl/cacert.pem`.
 
 * Redirects: the first request may be plain; a redirect to `https://` continues over TLS (the rest of the chain is libhttp's, with the budget that
   `-r` has left), a redirect from `https` to `http` continues in the clear after a `WARNING: redirected from https to plain http` line.
@@ -357,13 +365,17 @@ The host tests, by class:
   and TLS servers (5 MB, gzip, chunked, three redirects, a loop, cookies across a redirect, close_notify or not, cut bodies,
   certificate and store failures, an unknown name, a refused port).
 
-The QEMU tests (`tests/case_tls.py`; the guest reaches the host as 10.0.2.2, openssl s_server runs in WSL):
+The QEMU tests (`tests/case_tls.py`; the guest reaches the host as 10.0.2.2, openssl s_server runs in WSL). Their results do not
+depend on the checkout: every guest starts without a default store, also when the image ships one from `assets/local/ssl/cacert.pem`
+(since 2026-12-01; before, the checks of "no trust store" failed in a checkout that ships one), and the checks of a default store put a
+known one there that does not hold the test CA:
 
 * `tls_guest_handshakes`: TLS 1.3 with each suite (`--cipher`), TLS 1.2 with the six ECDHE suites, RSA (PSS) and Ed25519
   certificates, HelloRetryRequest to P-256, an IP-address URL, the `-v` report.
 * `tls_guest_refusals`: exit 3 with the right sentence for a wrong name, expired, not yet valid, unknown CA, self-signed, bad
   signature, plain HTTP, a cut handshake, a stalling server (`--timeout 3`), no trust store; `SSL_CERT_FILE`; `--insecure`;
-  a pinned clock past the end; `--require-clock`; no file left behind by a refused `-o` download.
+  a pinned clock past the end; `--require-clock`; no file left behind by a refused `-o` download; a default store without the test
+  CA refuses it ("none of the 1 roots"), and `--ca` and `SSL_CERT_FILE` replace that store (they are not added to it).
 * `tls_guest_downloads`: 20 MiB with the right SHA-256, page, chunked, gzip and redirect, https to http with the warning, HEAD,
   404 with exit status 4.
 * `tls_guest_internet` (optional, skipped without internet): example.com and www.wikipedia.org against Mozilla's roots from the
@@ -391,7 +403,7 @@ The QEMU tests (`tests/case_tls.py`; the guest reaches the host as 10.0.2.2, ope
 * **A manual page** `https_get(1)` (`initrd/ScarletDevilMansion/share/patchouli/1/`), not written here.
 * **The RFC 8448 replays** need the RFC's text at `build/rfc8448.txt`; then `python tools/hosttest.py tests.host.test_tls_vectors.Rfc8448 -v`.
 * **On the Dell**: AES-NI, PCLMULQDQ and RDRAND have run in QEMU's emulation and natively in WSL, never in the OS on real silicon;
-  `https_get -v https://example.com/` with a bundle in `/etc/ssl/cacert.pem` (and the clock set by `sntp -s`) is the first test.
+  `https_get -v https://example.com/` with a bundle in `/Hakurei/etc/ssl/cacert.pem` (and the clock set by `sntp -s`) is the first test.
 * **Next**: AIA fetching of missing intermediates; OCSP stapling (asking for it, checking it); a constant-time (bit-sliced) AES
   for CPUs without AES-NI; keep-alive in libhttp for the browser; a TLS server on the same record layer.
 
@@ -402,6 +414,6 @@ The QEMU tests (`tests/case_tls.py`; the guest reaches the host as 10.0.2.2, ope
 
 ## Seen on the Dell (2026-11-03, build `b0bb254`, the first start with the trust store in the image)
 
-`https_get -I https://example.com/` answered `HTTP 200 OK` on the first try after a restart (no file copied in by hand: `/etc/ssl/cacert.pem` is the 229 KB bundle of `assets/local/ssl/cacert.pem`, and the clock was set at boot by SNTP, `docs/NTP.md`).
+`https_get -I https://example.com/` answered `HTTP 200 OK` on the first try after a restart (no file copied in by hand: `/Hakurei/etc/ssl/cacert.pem` is the 229 KB bundle of `assets/local/ssl/cacert.pem`, and the clock was set at boot by SNTP, `docs/NTP.md`).
 `https_get -v -I https://www.wikipedia.org/`: TLS 1.3, `TLS_AES_128_GCM_SHA256`, x25519, an ECDSA P-256 server signature, the verified path leaf (Let's Encrypt, `*.wikipedia.org`) to root; the log line "clock: system clock (not confirmed)" is the library saying the clock was set by the network, not by `--time`.
 `https_get -I https://expired.badssl.com/` was refused with the date of the expiry and the clock it compared with. Not tried on the Dell: TLS 1.2-only servers, a self-signed server with `--ca`, large downloads, HTTP redirects across hosts.

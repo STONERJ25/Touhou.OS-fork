@@ -32,7 +32,8 @@ Everything is in `web.h`, which documents each call. The groups:
 | Styles | `web_element_style_get/set` (style attribute), `web_element_computed` (getComputedStyle), hover/active/focus/target states |
 | Layout | `web_doc_layout`, `web_doc_content_size`, `web_element_rect`, page and element scrolling, `web_doc_scroller_at`, `web_doc_fragment_position` |
 | Painting | `web_doc_paint` → `WebDisplayList` of `WebDisplayItem` (rect, border, text, image, clip push/pop, opacity push/pop, scroll push/pop, control, ellipse, shadow) |
-| Interaction | `web_doc_hit_test` (node, caret offset, element, link + resolved href, form control, cursor), selection, `web_doc_selection_text`, `web_doc_find`, `web_doc_activate` (links, submit, checkboxes, labels, details), control values |
+| Interaction | `web_doc_hit_test` (node, caret offset, element, link + resolved href, form control, cursor), selection, `web_doc_selection_text`, `web_doc_find`, `web_doc_activate` (links, submit, checkboxes, labels, details), `web_form_submit` (form.submit(): no submitter), control values |
+| URLs | `web_doc_resolve_url` (against the document's base: a.href, img.src), `web_url_resolve` (against any base: new URL(rel, base)) |
 | Debugging | `web_dump_dom` (html5lib format), `web_dump_layout` |
 
 Coordinates: layout works in `WebUnit` = 1/64 CSS px. Display lists are in device pixels (CSS px × `WebConfig.scale`)
@@ -126,6 +127,13 @@ chunks with free lists per size class (16 to 4096 bytes) so memory freed while t
 are allocated and freed one by one. `web_doc_free` releases a page at once. Strings and arrays the API returns are
 plain allocations freed with `web_free`. Parsing caps the tree depth (`WebConfig.max_depth`, 512 by default); layout
 caps its recursion and gives zero-size boxes beyond it.
+
+Nodes point into the layout arena (`box`) and the style arenas (`style`, `pstyle`), and only the nodes in the document
+get those pointers refreshed. So a subtree that leaves the document through the API (`web_node_remove_child`, and the
+parser starting a document again) forgets them (`dom_forget_rendering`): a script asking a removed element for its box or
+computed style gets none instead of freed memory, and the element is styled and laid out again when it comes back. A
+layout that runs out of memory before its first allocation leaves `d->lay` NULL and no node with a box (2026-12-01;
+found by AddressSanitizer through the browser's scripts).
 
 ## Files
 

@@ -15,7 +15,7 @@ shell starts it by hand. Ctrl+Alt+Backspace kills the window server and returns 
 
 ## Writing an application
 
-Any directory `user/bin/<name>/` with `.c` files becomes `/bin/<name>`; `user/lib/*/include` is on the include path and the
+Any directory `user/bin/<name>/` with `.c` files becomes `/ScarletDevilMansion/bin/<name>`; `user/lib/*/include` is on the include path and the
 libraries are linked automatically. Look at `user/bin/kdemo/main.c` (a tour of every widget) and `user/bin/gapterm/` (a big
 real application: pty, custom drawing, partial redraws).
 
@@ -205,7 +205,7 @@ Programs make sound through libaudio (`#include <audio.h>`, linked automatically
 has no sound device, and every program must cope with that (the Jukebox opens its window anyway and says so). The desktop's
 own sounds are one call each: `audio_event(AUDIO_EV_DIALOG)` (also `AUDIO_EV_LOGIN`, `AUDIO_EV_ERROR`, `AUDIO_EV_SHUTDOWN`)
 plays a short original sound and returns at once, `audio_event_wait()` returns when it has been heard (use it just before
-powering off); both do nothing when the user has switched the system sounds off (`/etc/hakurei/sounds`, `$HAKUREI_SOUNDS`,
+powering off); both do nothing when the user has switched the system sounds off (`/Hakurei/etc/hakurei/sounds`, `$HAKUREI_SOUNDS`,
 `nosounds` on the kernel command line). `hakurei-shell` plays the login bell when it opens, the Kappa dialogs ring (an error
 icon buzzes), the login screen and the lock screen buzz at a wrong password, and *Shut down* / *Restart* play the shutdown
 tune before the machine goes. The panel has a speaker in the tray (click: volume slider and Mute; wheel: volume; middle click:

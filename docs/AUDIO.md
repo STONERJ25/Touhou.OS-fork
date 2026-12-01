@@ -27,7 +27,7 @@ staged in the Prismriver Concert Hall.
 | Sound file formats (`afile`): FLAC (RFC 9639), WAV (PCM, float, A-law, mu-law, IMA and Microsoft ADPCM, extensible, RF64/BW64), AIFF and AIFF-C, Sun `.au` | done; FLAC checked against Microsoft's decoder and the reference libFLAC, see "Sound file formats" below; MP3, Ogg Vorbis, Opus, AAC: **not done** |
 | `beep`, `play` (sound files, raw, songs, modules; `-i`, `-w`, `-V`), `volume` | done |
 | Reimu's Jukebox (playlist, play/pause/stop/seek, volume, level display, `~/Music`, tags of sound files, gapless albums) | done, GUI-tested |
-| System sounds (login, dialog, error, shutdown) in the shell, greeter, lock screen, Kappa dialogs, switch `nosounds` / `HAKUREI_SOUNDS` / `/etc/hakurei/sounds` | done, tested |
+| System sounds (login, dialog, error, shutdown) in the shell, greeter, lock screen, Kappa dialogs, switch `nosounds` / `HAKUREI_SOUNDS` / `/Hakurei/etc/hakurei/sounds` | done, tested |
 | Volume control in the panel | done, tested |
 | Recording (capture) | not done (the task called it optional) |
 | Tests | `tests/case_audio.py` (19 tests), `tests/case_audio_formats.py` (`audio_fmt_*`, 7 tests), `tests/audiotools.py`, `tests/modtools.py`, `tests/host/hdatest.c`, `tests/guitext.py`; host tests `tests/host/test_flac.py` (52) and `tests/host/test_audio_formats.py` (48) (see Tests) |
@@ -172,7 +172,7 @@ Four short sounds, synthesized on the spot (`user/lib/audio/src/events.c`): `log
 end), from Kappa dialogs (`k_messagebox`, `k_confirm_dialog` with an error icon buzzes, `k_input_dialog`), from the login
 screen (wrong password: error, shutdown buttons: the tune) and the lock screen (wrong password: error, unlocked: the bell).
 
-The switch, first match wins: the environment variable `HAKUREI_SOUNDS` (`on` or `off`), the file `/etc/hakurei/sounds`
+The switch, first match wins: the environment variable `HAKUREI_SOUNDS` (`on` or `off`), the file `/Hakurei/etc/hakurei/sounds`
 (`on` or `off`), `nosounds` or `sounds=off` on the kernel command line; otherwise they are on. `beep -E NAME` plays one the
 way the desktop does, `beep -e NAME` plays it whatever the switch says. The test harness adds `nosounds` to every kernel
 command line unless a test passes `Qemu(sounds=True)`.

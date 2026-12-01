@@ -30,7 +30,7 @@ int main(int argc, char **argv) {
             setenv("USER", user, 1);
             setenv("LOGNAME", user, 1);
             setenv("SHELL", p->pw_shell, 1);
-            setenv("PATH", "/bin:/sbin:/usr/bin", 1);
+            setenv("PATH", "/ScarletDevilMansion/bin:/ScarletDevilMansion/sbin:/usr/bin:/usr/sbin", 1);
             setenv("HOSTNAME", "gensokyo", 1);
             setenv("TERM", "xterm", 1);
             execl(p->pw_shell, p->pw_shell, "-l", (char *)NULL);

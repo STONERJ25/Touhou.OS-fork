@@ -59,8 +59,8 @@ int run_filter(const char *cmd, const char *input, size_t inlen, char **out, siz
         close(ifd);
         close(ofd);
         const char *sh = getenv("SHELL");
-        if (!sh || !*sh) sh = "/bin/gapsh";
-        execl("/bin/gapsh", "gapsh", "-c", cmd, (char *)NULL);
+        if (!sh || !*sh) sh = "/ScarletDevilMansion/bin/gapsh";
+        execl("/ScarletDevilMansion/bin/gapsh", "gapsh", "-c", cmd, (char *)NULL);
         execl(sh, sh, "-c", cmd, (char *)NULL);
         _exit(127);
     }
@@ -89,7 +89,7 @@ static void run_interactive(const char *cmd) {
     pt_term_restore(&term);
     pid_t child = fork();
     if (child == 0) {
-        execl("/bin/gapsh", "gapsh", "-c", cmd, (char *)NULL);
+        execl("/ScarletDevilMansion/bin/gapsh", "gapsh", "-c", cmd, (char *)NULL);
         _exit(127);
     }
     int st;

@@ -75,10 +75,86 @@ Implemented, from the documented behaviour (return values and the last-error cod
   `GetProcAddress` (by name, by ordinal, forwarders; `ERROR_PROC_NOT_FOUND` 127, `ERROR_INVALID_ORDINAL` 182), `GetModuleHandleA/W` by name (`.dll` added to a name without
   an extension; `ERROR_MOD_NOT_FOUND` 126; kernel32 and ntdll have handles too, which `GetProcAddress` takes), `GetModuleFileNameA/W` of every module,
   `DisableThreadLibraryCalls`.
+* **Phase 2 of [UNIFIED_ROOT.md](UNIFIED_ROOT.md) (2026-12-01), the Windows view** (next section): every file call takes Windows paths; `SetCurrentDirectoryA/W`,
+  `GetWindowsDirectoryA/W`, `GetSystemDirectoryA/W`, `GetEnvironmentVariableW` (and both forms look names up without case), `MoveFileA/W` and `MoveFileExA/W`
+  (`ERROR_ALREADY_EXISTS` unless `MOVEFILE_REPLACE_EXISTING`, never over a directory, another volume `ERROR_NOT_SAME_DEVICE`; a rename that changes only the case of a
+  name goes through a temporary name in its directory, because the folded lookup would find the existing name for the target); `SHGetKnownFolderPath`,
+  `SHGetFolderPathA/W` in a built-in `shell32.dll`, `CoTaskMemAlloc`/`CoTaskMemFree` in a built-in `ole32.dll`.
 
 Not there: `CommandLineToArgvW`, named objects (a name given to `CreateEvent`/`CreateMutex`/`CreateSemaphore` is ignored: every object is new), `OpenEvent` and the
 other `Open*` calls, abandoned mutexes (`WAIT_ABANDONED`), `PulseEvent`, `SuspendThread`, thread priorities, alertable waits and APCs, overlapped I/O, `GetFileTime`,
-`AddVectoredContinueHandler`, `UnhandledExceptionFilter`, `GetModuleHandleEx`, `LoadLibraryEx` as a data file or without resolving references, anything else.
+`AddVectoredContinueHandler`, `UnhandledExceptionFilter`, `GetModuleHandleEx`, `LoadLibraryEx` as a data file or without resolving references,
+`MOVEFILE_COPY_ALLOWED` and `MOVEFILE_DELAY_UNTIL_REBOOT`, `GetFileAttributesEx`, `SetEnvironmentVariable`, anything else.
+
+## Phase 2: the Windows view (`paths.c`, and a lookup in the kernel)
+
+[UNIFIED_ROOT.md](UNIFIED_ROOT.md) puts every personality in one tree; this is how a Windows program sees it. **Drive C: is `/`**, with a table of
+redirections at its top, and every other name is the native one with backslashes (`C:\tmp\win\x.exe` is `/tmp/win/x.exe`):
+
+| Windows | native |
+|---|---|
+| `C:\Users` | `/HumanVillage` (so `C:\Users\reimu` is reimu's home, `~`) |
+| `C:\Windows` | `/ScarletDevilMansion/windows` (`system32` in it, spelt as Windows 11 spells it; the kernel's layout makes both) |
+| `C:\ProgramData` | `/ScarletDevilMansion/windows/ProgramData` (mode 1777: every user's programs keep state there) |
+| `C:\Program Files`, `C:\Program Files (x86)` | `/opt/program-files`, `/opt/program-files-x86` (once they exist: `/opt` is a distribution's, and the kernel does not make it) |
+
+* **Paths in.** Every file call (`CreateFile`, `GetFileAttributes`, `DeleteFile`, `CreateDirectory`, `RemoveDirectory`, `SetCurrentDirectory`, `FindFirstFile`,
+  `LoadLibrary` of a path, a program named by a Windows path on winrun's command line) takes a Windows path: drive-absolute (`C:\x`; another drive is
+  `ERROR_PATH_NOT_FOUND`), rooted (`\x`), drive-relative (`C:x`), relative, `/` or `\`, `\\?\` and `\\.\` prefixes; a native path is a rooted Windows path and
+  names the same file (`/HumanVillage/reimu/x.txt` is `C:\HumanVillage\reimu\x.txt`). The redirections match without case. `ENOENT` is `ERROR_PATH_NOT_FOUND`
+  when the directory part is missing and `ERROR_FILE_NOT_FOUND` when only the last name is, as Windows tells them apart.
+* **`GetFullPathName`** follows Windows 11's rules, as `paths.exe` prints them there: the current directory and the drive applied, `.` and `..` folded (never past
+  `C:\`), runs of separators folded, a component that ends in one period loses it, the last component loses its trailing periods and spaces unless the path ends
+  with a separator, a drive letter keeps the case it was given, and a **bare reserved name is the device** (`nul` is `\\.\nul`, `COM1` is `\\.\COM1`, with no file
+  part) while `NUL.txt` and `C:\dir\aux` are ordinary names on Windows 11.
+* **The devices**: `NUL` opens `/dev/null`, `CON`, `CONIN$` and `CONOUT$` the terminal (`/dev/tty`, so that, as on Windows, the console is not standard output when
+  that is redirected; a process without a terminal gets its standard handles), `PRN`, `AUX`, `COM1`-`9` and `LPT1`-`9` are `ERROR_FILE_NOT_FOUND` (what this PC's
+  Windows 11 says for ports it does not have); `GetFileType` of `NUL` is a character device, `GetFileAttributes("nul")` is `FILE_ATTRIBUTE_ARCHIVE`.
+* **Paths out.** `GetCurrentDirectory`, `GetFullPathName`, `GetModuleFileName` (made absolute when the module is loaded) and `GetTempPath` give Windows paths,
+  with the redirections read backwards (the longest native prefix wins). The command line stays as the program was started (Windows does not rewrite it either).
+* **Names Windows cannot write.** A name with a control character or one of `" * : < > ? \ |`, or with a trailing period or space (which a Linux or native program
+  may well make) is shown with each such character moved to the private-use area, U+F000 plus the character (`a:b` is `a\uF03Ab`, UTF-8 `EF 80 BA` in the A
+  calls, whose code page is UTF-8), the convention WSL and Cygwin use; a name with such characters is turned back on the way in, so the name `FindFirstFile`
+  gave opens the file. Contents are never translated.
+* **Hidden.** A name that begins with a dot gets `FILE_ATTRIBUTE_HIDDEN` (in `GetFileAttributes` and `FindFirstFile`); Windows itself does not do this, it is
+  the one tree's rule for `~/.config` and its kind.
+* **`C:\`** lists the root's own entries without `.` and `..` (a drive's root has none on Windows), then the redirections whose places exist.
+* **The profile.** At start winrun sets, in its own environment, `USERPROFILE` (the Windows form of `$HOME`: `C:\Users\reimu`), `APPDATA`, `LOCALAPPDATA`,
+  `TEMP` and `TMP` (`<profile>\AppData\Local\Temp`), `HOMEDRIVE`, `HOMEPATH`, `USERNAME`, `PROGRAMDATA`, `ALLUSERSPROFILE`, `PUBLIC`, `SystemDrive`,
+  `SystemRoot`, `windir`, `ProgramFiles`, `ProgramFiles(x86)`, `ProgramW6432`, `CommonProgramFiles`, `OS`, `PATHEXT`, `COMPUTERNAME` (the host name in capitals),
+  `PROCESSOR_ARCHITECTURE`, `NUMBER_OF_PROCESSORS`, and makes `AppData\Roaming` and `AppData\Local\Temp` in the home when it may write there. Variables are
+  looked up without case (`temp` is `TEMP`), exact name first.
+* **Known folders** (`SHGetKnownFolderPath`, `SHGetFolderPathA/W`, from the `KNOWNFOLDERID` and `CSIDL` values Microsoft Learn lists): Profile, RoamingAppData,
+  LocalAppData, LocalAppDataLow, Desktop, Documents, Downloads, Pictures, Music, Videos (folders of the profile), ProgramData, Windows, System
+  (`C:\Windows\system32`), ProgramFiles, ProgramFilesX86, UserProfiles, Public; `KF_FLAG_CREATE` and `CSIDL_FLAG_CREATE` make the folder. An unknown id is
+  `0x80070002` and an unknown CSIDL `E_INVALIDARG`, as on Windows 11.
+* **Case.** Windows programs expect `README.TXT` to open `readme.TXT`. winrun asks the kernel with **`SYS_namecase`** (88, `NAMECASE_FOLD`): every lookup of the
+  process (`kernel/fs/vfs.c`, `dir_lookup`) tries the exact name first and, only when it is not there, the one name of the directory that equals it with the ASCII
+  letters folded; **two such names and no exact one are `ENOTUNIQ`, an error and never a guess** (`ERROR_FILE_NOT_FOUND` to the program, what a case-sensitive
+  directory gives a Win32 call on Windows); the parent lookup of unlink, rmdir, rename, link and mkdir gives the existing name that differs only in case, so
+  `DeleteFile("README.txt")` removes `readme.TXT` and `CreateDirectory("Sub-Dir")` meets `sub-dir` (`ERROR_ALREADY_EXISTS`). The scan reads the directory, so it
+  needs read permission there; native and Linux programs keep exact names (fork copies the setting, execve clears it). Only ASCII letters fold; FAT (the homes
+  volume) compares without case by itself.
+
+**Tests** (`python tools/qemu-slot.py --slots 3 -- python tests/run_all.py windows_view_`): `windows_view_paths` runs `paths.exe` from a directory called
+`pathsrun`, its output in a file, as on Windows 11, and the text is the same: 25 `GetFullPathName` cases, the devices, the environment, 13 known folders and 8
+CSIDLs, what `C:\` and `C:\Users` list, the current directory; and `moves.exe` (`MoveFile` and `MoveFileEx`: onto an existing file with and without replacing,
+renames that change only the case of a file and of a directory, a source named in another case moved into a directory named in another case, a missing source and
+a missing directory, the wide form), whose text is also Windows 11's. `windows_view_one_tree` is the plan's "done when" and what only TouhouOS has: `view.exe` writes
+`C:\Users\NAME\x.txt` and the native `cat ~/x.txt` reads it; `CreateFile("README.TXT")` finds `readme.TXT` where it is the one candidate, fails (error 2) between
+`readme.TXT` and `Readme.txt`, takes `README.TXT` where it is exact, and folds a directory name as well; attributes, delete and mkdir through another case; a native
+`cat` of the same names stays exact; seven names native programs made (`a:b`, `q?`, `trail.`, `trail `, `x|y`, `.dot`, `plain.txt`) listed in the private-use form
+(and `.dot` hidden) and opened by those names; `C:\Windows\system32` in any case, a file written to `C:\ProgramData` read by the native `cat`, a native path given to
+`GetFullPathName`, the current directory in the profile, the program's own Windows path.
+
+**Host tests** (`python tools/hosttest.py discover -s tests/host -p test_winrun.py -k WindowsView`): `tests/win/pathtool.c` drives `paths.c` under the address and
+undefined-behaviour sanitizers: the 25 `GetFullPathName` cases against Windows 11's text without QEMU, both directions of the mapping, every byte value inside, at
+the end of and alone in a name, 20000 random native paths that must come back from their Windows form, 20000 random inputs.
+
+**Not done:** non-ASCII case folding (Windows folds all of Unicode), `GetFileAttributesEx`, short (8.3) names, other drives than C:, network paths, `PATH` and the
+other native variables in Windows form, `C:\Program Files` before someone makes `/opt/program-files`, `CreateProcess`. **Two collisions the mapping cannot avoid:** a
+native directory at the top whose name is a redirection's in any case (`/windows`, `/users`) cannot be reached from a Windows program (`C:\Windows` is the
+redirection), and a native name that holds a real character of U+F000 to U+F07F (in the mapped set) comes back as the ASCII character it stands for, as with WSL.
 
 ## W4: static TLS (`modules.c`)
 
@@ -123,11 +199,10 @@ its filter (HandlerAddress 1 is the constant `EXCEPTION_EXECUTE_HANDLER`), calle
 on, 1 calls `RtlUnwindEx` to the frame with the `__except` block as the target and the exception code as the return value. Unwinding, every `__finally` scope (JumpTarget 0)
 that holds RIP has its termination handler called (abnormal termination 1, the establisher frame), up to the target scope in the target frame.
 
-**`RtlUnwindEx`** starts from the exception's context when it is called inside a dispatch (the dispatches in progress are a per-thread list in winrun's part of the TEB;
-calling it inside a dispatch is equivalent to unwinding through the dispatcher's own frames, which Windows has unwind data for and winrun does not), otherwise from its
-caller's context; it calls every frame's `UNW_FLAG_UHANDLER` handler with `EXCEPTION_UNWINDING` (and `EXCEPTION_TARGET_UNWIND` in the target frame), then loads the target
-frame's context with RIP = the target and RAX = the return value (`winrun_restore_context`: `fxrstor`, the registers, then RIP, RAX, RDI and the flags from just below the
-target RSP; Windows x64 has no red zone).
+**`RtlUnwindEx`** starts from its caller's context (the unwind that `__C_specific_handler` starts, from the exception's context of the dispatch that called it); it
+calls every frame's `UNW_FLAG_UHANDLER` handler with `EXCEPTION_UNWINDING` (and `EXCEPTION_TARGET_UNWIND` in the target frame), then loads the target frame's context with
+RIP = the target and RAX = the return value (`winrun_restore_context`: `fxrstor`, the registers, then RIP, RAX, RDI and the flags from just below the target RSP; Windows
+x64 has no red zone). The record decides the end (windows-console, below): `STATUS_LONGJUMP` and `STATUS_UNWIND_CONSOLIDATE`.
 
 **The unwinder** (`unwind.c`, pure C, host-tested) handles **every unwind operation of versions 1 and 2**: `UWOP_PUSH_NONVOL`, `UWOP_ALLOC_LARGE` (both forms),
 `UWOP_ALLOC_SMALL`, `UWOP_SET_FPREG`, `UWOP_SAVE_NONVOL`, `UWOP_SAVE_NONVOL_FAR`, `UWOP_SAVE_XMM128`, `UWOP_SAVE_XMM128_FAR`, `UWOP_PUSH_MACHFRAME` (with and without an
@@ -146,6 +221,76 @@ default action, as before (no native program changes behaviour); with it the han
 
 **A test program needs unwind tables**: `-ffreestanding` turns clang's off, and then only the functions with a `__try` get `.pdata`; every other frame looks like a leaf
 to an unwinder, and Windows' own crashed on the `seh` program that way. `tools/make-winprogs.py` builds the C-runtime programs with `-fasynchronous-unwind-tables`.
+
+## Programs built by someone else (windows-console, 2026-12-01)
+
+The goal: real console programs already on the development PC, built by others with Microsoft's C runtime linked in, run under winrun and print what they print on
+Windows 11. **Running, with the same output as on Windows 11:** LLVM's `lldb-argdumper`, `llvm-cxxfilt`, `llvm-strings`, `llvm-size`, `llvm-readobj`, `llvm-ar`,
+`clang-format` and `llvm-objcopy` (which writes the same file, through a temporary file, a mapped view and a rename by handle) (MSVC's static C runtime, KERNEL32 +
+ADVAPI32 + ntdll, 0.4 to 18 MB), the JPEG XR decoder `JxrDecApp` (KERNEL32 only; its usage text), and, on **the DLL C runtime**, Graphviz's `dot` and `neato` as
+the MATLAB Runtime ships them (`mwdot`, `mwneato`: two layouts, floating point through ucrtbase) and HDF5's `h5repack`. Intel's `cpuinfo` from CST STUDIO SUITE runs as
+well (it names QEMU's processor, so it has no oracle). `tests/case_windows.py` `windows_real_programs` runs each one natively here first (the oracle) and then in the
+guest, with the same arguments and input files, and compares standard output and the exit status (and the MD5 of a written file).
+
+**The DLL C runtime** comes from a redistributable copy on the PC (the MATLAB Runtime's `ucrtbase.dll`, `vcruntime140.dll` and the `api-ms-win-crt-*` forwarders),
+copied next to the program: winrun loads them as the program's own DLLs and follows the forwarders. The forwarder DLLs all ask for 0x180000000 and have no relocation
+directory; the PE/COFF specification lets an image without `IMAGE_FILE_RELOCS_STRIPPED` be loaded elsewhere then, and `pe.c` now does. ucrtbase imports kernel32
+through the `api-ms-win-core-*` API sets, which resolve to winrun's kernel32. **The programs are the owner's files, like the Linux root: never committed**; the test
+copies the ones it finds into `build/winprogs` and prints `SKIP` for the others.
+
+**What a static C runtime asks of kernel32** (`crt.c`, new): fiber local storage (`FlsAlloc` with its callback at a thread's end and at `FlsFree`; `FlsSetValue` checks
+only the index's range, as Windows 11 does); the code pages (`GetACP` and `GetOEMCP` are UTF-8, 65001, as winrun's A calls and its console are; `GetCPInfo`,
+`IsValidCodePage`); the character types (`GetStringTypeW/A`: exact for ASCII and Latin-1), case mapping and sort keys (`LCMapStringW/Ex/A`), `CompareStringW/Ex/A`
+(two levels: the characters without case first, then lower case before upper case; Windows' full linguistic order is not), the locale (one, en-US, LCID 0x409:
+`GetLocaleInfoW/Ex/A` with Windows 11's values and `LOCALE_RETURN_NUMBER`, the default and name/LCID calls, `EnumSystemLocales`); `IsProcessorFeaturePresent` from
+CPUID (`PF_FASTFAIL_AVAILABLE` is true: `int 0x29` ends the process with `STATUS_STACK_BUFFER_OVERRUN`, 0xC0000409, no handler asked, as for `__fastfail`); the SList
+calls; `EncodePointer`/`DecodePointer` (a per-process cookie: the null pointer does not encode to null); `GetVersionEx` (6.2.9200, what an unmanifested program sees)
+and ntdll's `RtlGetVersion` (10.0.26200; the LLVM tools call it through `GetProcAddress` without checking); `GetModuleHandleEx` (by name or address; the C runtime
+asks for `mscoree.dll` at exit); `UnhandledExceptionFilter`, `TerminateProcess`; `FormatMessage` (a table of the common system messages); `SetEnvironmentVariable`,
+`ExpandEnvironmentStrings` (names without case); `FILETIME` and `SYSTEMTIME`; `GetTempFileName`. In `win32.c`: `SetStdHandle`, `GetFileInformationByHandle`,
+`GetFileAttributesEx`, `GetFinalPathNameByHandle`, `SetEndOfFile`, `GetFileSizeEx`, `SetFileTime`, `ReadConsoleW`, `GetConsoleScreenBufferInfo`, `VirtualProtect`,
+`VirtualQuery`, file mappings (a view is a private copy read in at `MapViewOfFile`; a writable view goes back to the file at `FlushViewOfFile` and
+`UnmapViewOfFile`), `SearchPath`, `SetFileInformationByHandle` (rename by handle, delete disposition, size, times), `SetFileAttributes`,
+`FILE_FLAG_DELETE_ON_CLOSE`, and **`ReadFile`/`WriteFile` with an `OVERLAPPED` offset** on a synchronous handle (how the LLVM tools read their inputs).
+advapi32 is built in for the LLVM tools: process tokens (`AdjustTokenPrivileges` grants nothing: `ERROR_NOT_ALL_ASSIGNED`), `CryptGenRandom` and `RtlGenRandom` (the
+kernel's random numbers), and an empty registry (every key is `ERROR_FILE_NOT_FOUND`). DLL names of the API sets (`api-ms-win-core-*`) resolve to kernel32.
+
+**`VirtualAlloc` keeps the 64 KiB allocation granularity** that `GetSystemInfo` reports: the LLVM tools carry their own allocator (rpmalloc), which finds the 64 KiB
+span of a block by clearing the low 16 bits of its address; with page-aligned regions they crashed at once. winrun maps 60 KiB more and gives back what lies around
+the aligned part.
+
+**RtlUnwindEx, as C++ catch blocks and the C runtime's `longjmp` use it** (`seh.c`; every case below is what Windows 11 does in `tests/win/crtsrc/console.c`):
+* `STATUS_LONGJUMP`: after the termination handlers ran, the nonvolatile registers, RSP, RIP, MXCSR, the x87 control word and xmm6-xmm15 come from the `_JUMP_BUFFER`
+  in `ExceptionInformation[0]` (setjmp.h's layout), RAX is the return value.
+* `STATUS_UNWIND_CONSOLIDATE`: after the termination handlers ran, the callback in `ExceptionInformation[0]` is called with the record, on the stack below the target
+  frame, and execution goes on at the address it returns (a C++ runtime's catch block runs inside the callback). `RtlRestoreContext` honours both records too.
+* **The operations in progress** (a dispatch, an unwind, a consolidation callback) form one chain per thread, each record in the frame of the native function doing
+  the work. A walk that comes up from Windows frames into winrun's own code (which has no unwind data) has reached the operation those frames were called by, and
+  goes on where it stands, as Windows' dispatcher goes on through its own frames: **an exception raised in a filter** is offered to that frame again (flagged
+  `EXCEPTION_NESTED_CALL`, 0x10; the frames below it already declined the first one), and when it is handled there, its unwind runs the termination handlers of the
+  frames between the first exception and that frame; **an exception raised in a termination handler during an unwind** (a collided unwind) is dispatched from the
+  frame whose handler was offering the first exception, and its unwind goes on from the frame the first unwind had reached, with that frame's scope index (the
+  `__finally` that raised is not run again; `EXCEPTION_COLLIDED_UNWIND`), abandoning the first unwind; **an exception in a consolidation callback** walks on at the
+  target frame, as if the callback had been called from there.
+
+**The stack overflow.** Every Windows thread stack (the main 1 MiB one and `CreateThread`'s) has, below the usable part, a 64 KiB guard and one more page, both without
+access (`winrun_stack_alloc`), and every thread an alternate signal stack (64 KiB). The fault handlers are installed with `SA_NATIVE_ONSTACK` as well, so the kernel
+puts the signal frame on the alternate stack: a thread that has run out of stack still gets its signal. Still on the alternate stack, `seh_signal_stack` decides where
+the exception is dispatched: a fault in the guard is **`STATUS_STACK_OVERFLOW`** (0xC00000FD, two parameters as for an access violation): the guard becomes usable (as
+Windows consumes its guard page; TEB StackLimit moves down) and the dispatch runs there; any other fault of a thread on its own stack is dispatched on that stack, below
+the faulting RSP and its red zone, as before. The handler moves the signal frame and the FXSAVE image there (`sigreturn` finds the frame through RSP), so the alternate
+stack is free again for a fault inside a filter, and the dispatch records, the handlers and the frames they unwind to stay on one stack. A second overflow, with no
+guard left, ends the process with `STATUS_ACCESS_VIOLATION`, as on Windows 11 (`_resetstkoflw` is not offered).
+
+**No kernel log line for a fault the program takes itself** (`kernel/sys/process.c`): a native program whose handler has `SA_NATIVE_FAULTS` and does not block the
+signal faults quietly; the seh test's 15 hardware exceptions no longer print `[Eiki]` lines. Linux programs and native programs without the flag are logged as before.
+
+**The kernel part (small):** `SYS_sigaltstack` (89: sp, size; size 0 removes it) sets the calling thread's alternate stack (the `Task` fields the Linux personality's
+`sigaltstack` uses; exec clears them), and `SA_NATIVE_ONSTACK` (0x8, beside `SA_NATIVE_FAULTS` 0x4 in `shared/syscall.h`) puts a native handler's frame at its top
+unless the thread already runs on it (`kernel/sys/signal.c`, three lines in the frame placement).
+
+`winrun -v` also names every `GetProcAddress` that finds nothing built in, every `LoadLibrary` that fails, and, for an unhandled exception, RSP, the return address at
+RSP (a call through a null pointer) and the registers.
 
 ## W4: the program's DLLs (`modules.c`)
 
@@ -300,25 +445,28 @@ each with its own reason.
 
 Graphics (`user32`, `gdi32`), COM, the registry, 32-bit images (compatibility mode; shared with the Linux L5 plan), services.
 
-What W4 left out: a **stack overflow** (`STATUS_STACK_OVERFLOW`: the kernel cannot write a signal frame below an exhausted stack and ends the process; it needs an
-alternate signal stack for native programs), **collided unwinds** (an exception that leaves a `__finally` while an unwind runs it), **an exception that leaves a
-filter** (Windows 11 walks on through its dispatcher's frames into the frames of the first exception and offers it to the same filter again: a probe program on this
-PC whose filter raises recursed until the stack overflowed; winrun's walk ends at its own dispatcher's frames, so such an exception is unhandled at once: both end
-the process), `STATUS_UNWIND_CONSOLIDATE` and `STATUS_LONGJUMP` in `RtlUnwindEx` (what C++ catch blocks and the C runtime's `longjmp` ask of it), exceptions in
-winrun's own code (a bad pointer handed to a Win32 call faults in native code without unwind data, and the process ends as unhandled), C++ exceptions
-(`__CxxFrameHandler3`/`4` and `_CxxThrowException` belong to a C runtime), `RtlAddFunctionTable` (code made at run time), a DLL unloading the DLLs it pulled in,
-`GetModuleHandleEx`, delay-loaded imports.
+What W4 left out and windows-console did (above): the stack overflow, collided unwinds, an exception that leaves a filter, `STATUS_UNWIND_CONSOLIDATE` and
+`STATUS_LONGJUMP`, `GetModuleHandleEx`, the quiet fault log. Still out: exceptions in winrun's own code (a bad pointer handed to a Win32 call faults in native code
+without unwind data, and the process ends as unhandled), C++ exceptions of a real C++ runtime have not met a test yet (`__CxxFrameHandler4` comes with the program and
+uses consolidation, which is tested by hand; no MSVC on this PC to build one), `RtlAddFunctionTable` (code made at run time), a DLL unloading the DLLs it pulled in,
+delay-loaded imports, `_resetstkoflw` (a guard made again after an overflow).
+
+**What blocks the next programs on this PC** (the survey of its 64-bit console programs, never C:\Windows): **creating processes** (`CreateProcessW`,
+`GetExitCodeProcess`, job objects: clang's driver, LLVM's tools that run others, every launcher), **MinGW programs** (they import `msvcrt.dll`, which only
+C:\Windows has: winrun would need its own), **MSYS2 and Git's tools** (`msys-2.0.dll`: fork emulation over shared sections and many `Nt*` calls), **Go programs**
+(`gh`, `tailscale`, `kopia`: I/O completion ports, `SuspendThread`/`GetThreadContext`/`SetThreadContext` for preemption, waitable timers), the GUI and
+`user32`, and for the bigger LLVM tools `version.dll`, COM (`CoCreateInstance` for the Visual Studio setup query) and `GetLogicalProcessorInformationEx`.
 
 ## Next steps
 
 * named objects and `Open*`, abandoned mutexes, freeing an ended thread's TEB and stack (from the thread that waits for it, or a reaper), a wait that wakes only the
   threads concerned.
-* **Then:** a first real program built by someone else (a static MSVC C runtime brings its own `__C_specific_handler`, `__CxxFrameHandler`, TLS support and `atexit`:
-  W4 gives it what it calls underneath), the stack-overflow exception (an alternate signal stack for native programs), the kernel's fault log quiet for a program that
-  handles its faults.
+* **Then:** `CreateProcessW` over the native fork and exec (with `winrun` as the image's interpreter, the handles a child inherits, `GetExitCodeProcess`, job objects
+  as process groups): it opens clang's driver and the launchers; a built-in `msvcrt.dll` for MinGW programs; a C++ program with exceptions built elsewhere as a test of
+  `__CxxFrameHandler4` over the consolidation path.
 
 ## Starting a Windows program by its name (W3's first step, done)
 
-`execve` of a file whose first two bytes are `MZ` (and that is at least 64 bytes long) is handled like a script that begins with `#!/bin/winrun`
-(`kernel/sys/exec.c`, the interpreter rule): the kernel runs `/bin/winrun PATH args...`, so `chmod +x hello.exe; ./hello.exe` works from the shell, `$?` is the program's
+`execve` of a file whose first two bytes are `MZ` (and that is at least 64 bytes long) is handled like a script that begins with `#!/ScarletDevilMansion/bin/winrun`
+(`kernel/sys/exec.c`, the interpreter rule): the kernel runs `/ScarletDevilMansion/bin/winrun PATH args...`, so `chmod +x hello.exe; ./hello.exe` works from the shell, `$?` is the program's
 status, and `argv[0]` of the Windows program is the path as typed. The file needs the execute bit like any program. The `#!` depth limit counts it too.

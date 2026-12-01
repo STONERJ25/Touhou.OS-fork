@@ -127,7 +127,7 @@ static void load_commands(void) {
     g_cmd_cached = 1;
     for (int i = 0; builtin_name(i); i++) sv_push(&g_cmd_cache, xstrdup(builtin_name(i)));
     const char *path = var_get("PATH");
-    if (!path) path = "/bin";
+    if (!path) path = "/ScarletDevilMansion/bin";
     while (*path) {
         const char *end = strchr(path, ':');
         size_t len = end ? (size_t)(end - path) : strlen(path);

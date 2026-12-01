@@ -1,5 +1,5 @@
 /*
- * netconf: applies /etc/network.conf (network.conf(5)). init runs it before the first session. A card whose line says "static" gets that address,
+ * netconf: applies /Hakurei/etc/network.conf (network.conf(5)). init runs it before the first session. A card whose line says "static" gets that address,
  * default route and name servers instead of asking DHCP; a card that has no line, or a "dhcp" line, is left to the DHCP client as before.
  *
  *   netconf [-n] [FILE]      -n: only say what would be done
@@ -77,7 +77,7 @@ static bool parse_line(char *text, Line *l) {
 
 APPLET(netconf) {
     bool dry = false;
-    const char *file = "/etc/network.conf";
+    const char *file = "/Hakurei/etc/network.conf";
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-n")) dry = true;
         else if (argv[i][0] != '-') file = argv[i];

@@ -1,4 +1,4 @@
-"""The page cache and the shared zero page (docs/PAGECACHE.md). Guest programs: user/test/pctest.c (/usr/lib/kernel-tests, native) and tests/linux/src/pc_map.c
+"""The page cache and the shared zero page (docs/PAGECACHE.md). Guest programs: user/test/pctest.c (/ScarletDevilMansion/lib/kernel-tests, native) and tests/linux/src/pc_map.c
 (a static glibc program compared with what a real Linux prints, tests/linux/golden/pc_map.txt).
 Run with `python tools/qemu-slot.py --slots 2 -- python tests/run_all.py pagecache_`.
 
@@ -15,7 +15,7 @@ from harness import test, Qemu
 
 PROMPT = test_shell.PROMPT
 ROOT_PROMPT = r"root@gensokyo \S+ # "
-TESTS_DIR = "/usr/lib/kernel-tests"
+TESTS_DIR = "/ScarletDevilMansion/lib/kernel-tests"
 
 
 def kstats(vm, prompt=PROMPT):
@@ -65,13 +65,13 @@ def copies_cost(cmdline, name, n=8):
     """Free memory that one living copy of a native program costs (kappabox `sleep`), measured over n copies at once."""
     with Qemu(cmdline=cmdline, mem="256M", name=name) as vm:
         vm.expect(PROMPT, timeout=90)
-        test_shell.run(vm, "/bin/sleep 0")                                          # once, so that the first copy finds what a later run would
+        test_shell.run(vm, "/ScarletDevilMansion/bin/sleep 0")                                          # once, so that the first copy finds what a later run would
         f0 = procfile(vm, "oom")["free_pages"]
-        test_shell.run(vm, "/bin/sleep 120 & true")
+        test_shell.run(vm, "/ScarletDevilMansion/bin/sleep 120 & true")
         time.sleep(1)
         f1 = procfile(vm, "oom")["free_pages"]
         for _ in range(n - 1):
-            test_shell.run(vm, "/bin/sleep 120 & true")
+            test_shell.run(vm, "/ScarletDevilMansion/bin/sleep 120 & true")
         time.sleep(2)
         f2 = procfile(vm, "oom")["free_pages"]
         pc = procfile(vm, "pagecache")
@@ -81,11 +81,11 @@ def copies_cost(cmdline, name, n=8):
 
 @test
 def pagecache_native_copies_share_text():
-    """Eight copies of a native program (/bin/sleep: the kappabox multicall binary, several MiB of text) alive at once: with the page cache a copy costs its stack,
+    """Eight copies of a native program (/ScarletDevilMansion/bin/sleep: the kappabox multicall binary, several MiB of text) alive at once: with the page cache a copy costs its stack,
     its data and its page tables, the text is the file's pages shared by all of them; with pagecache=off every copy reads the whole program again."""
     first_on, extra_on, pc = copies_cost("text", "t-pc-copies-on")
     first_off, extra_off, _ = copies_cost("text pagecache=off", "t-pc-copies-off")
-    print(f"    a copy of /bin/sleep: first {first_on} kB, each extra {extra_on} kB with the page cache; first {first_off} kB, each extra {extra_off} kB with pagecache=off")
+    print(f"    a copy of /ScarletDevilMansion/bin/sleep: first {first_on} kB, each extra {extra_on} kB with the page cache; first {first_off} kB, each extra {extra_off} kB with pagecache=off")
     assert pc["fs_pages"] > 0, pc                                                    # the text came from tmpfs's own pages
     assert extra_on * 4 < extra_off, (extra_on, extra_off)
 

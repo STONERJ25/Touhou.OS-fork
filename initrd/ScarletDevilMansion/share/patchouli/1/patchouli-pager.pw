@@ -81,7 +81,7 @@ Most commands take a count typed first: `10j`, `50g`, `5f`.
     Override the screen size reported by the console.
 
 # EXAMPLES
-    patchouli-pager /Hakurei/etc/motd
+    patchouli-pager /etc/motd
     dmesg | less
     grep -rn TODO . | more
     less +/gapsh /Hakurei/etc/profile

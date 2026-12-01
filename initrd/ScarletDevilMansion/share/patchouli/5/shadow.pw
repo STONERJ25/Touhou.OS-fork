@@ -1,7 +1,7 @@
 .page shadow 5 the password database
 
 # DESCRIPTION
-`/Hakurei/etc/shadow` holds what passwd(5) leaves out: one line per account, readable only by root (mode 0600), with colon-separated fields of which the first two matter:
+`/etc/shadow` holds what passwd(5) leaves out: one line per account, readable only by root (mode 0600), with colon-separated fields of which the first two matter:
 
     name:hash:19000:0:99999:7:::
 

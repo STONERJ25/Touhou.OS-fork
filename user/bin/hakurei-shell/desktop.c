@@ -29,7 +29,7 @@ static void init_icons(void) {
     snprintf(defs[0].args, sizeof defs[0].args, "%s", home);
     for (unsigned i = 0; i < sizeof defs / sizeof defs[0] && g_nicons < 8; i++) {
         char path[64];
-        snprintf(path, sizeof path, "/bin/%s", defs[i].bin);
+        snprintf(path, sizeof path, "/ScarletDevilMansion/bin/%s", defs[i].bin);
         if (access(path, X_OK) != 0) continue;
         DeskIcon *d = &g_icons[g_nicons++];
         d->label = defs[i].label;

@@ -512,10 +512,10 @@ def net6_static6_in_network_conf():
                 ("eth0 sttic6 fec0::77/64", "'sttic6' is neither dhcp, static nor static6"),
             ]
             for text, why in wrong:
-                out, rc = g.run(f"printf '{text}\\n' > /etc/network.conf; etckeep check network.conf")
-                assert re.search(r"^/etc/network\.conf: damaged: line \d+: " + re.escape(why), out, re.M) and rc == 1, (text, out)
+                out, rc = g.run(f"printf '{text}\\n' > /Hakurei/etc/network.conf; etckeep check network.conf")
+                assert re.search(r"^/Hakurei/etc/network\.conf: damaged: line \d+: " + re.escape(why), out, re.M) and rc == 1, (text, out)
             right = ["eth0 static6 fec0::77/64", "eth0 static6 2001:db8::5/128 gateway fe80::1", "eth0 static6 fec0::77/64 gateway fec0::1 mac 52:54:00:12:34:56",
                      "eth0 static6 fec0::77/64 mac 52:54:00:12:34:56\\neth0 static6 fec0::78/64", "eth0 static 10.0.2.77/24 gateway 10.0.2.2\\neth0 static6 fec0::77/64\\neth1 dhcp"]
             for text in right:
-                out, rc = g.run(f"printf '{text}\\n' > /etc/network.conf; etckeep check network.conf")
-                assert "/etc/network.conf: fine" in out and rc == 0, (text, out)
+                out, rc = g.run(f"printf '{text}\\n' > /Hakurei/etc/network.conf; etckeep check network.conf")
+                assert "/Hakurei/etc/network.conf: fine" in out and rc == 0, (text, out)

@@ -28,8 +28,8 @@
 # EXAMPLES
     echo -n abc | xxd -p
     echo 616263 | xxd -r -p
-    xxd -l 32 /bin/hello
-    xxd -c 8 -g 1 /Hakurei/etc/hostname
+    xxd -l 32 /ScarletDevilMansion/bin/hello
+    xxd -c 8 -g 1 /etc/hostname
 
 # SEE ALSO
 hexdump(1), od(1), base64(1)

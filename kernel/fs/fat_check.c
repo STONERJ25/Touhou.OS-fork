@@ -1,12 +1,12 @@
 /*
  * Keine goes through the ledger before she lets anyone write in it: the kernel side of the FAT consistency check, and of the opt-in repair.
  *
- * The scan itself is shared/fatck.c (the same source runs in /bin/fsck and in the host tests). This file gives it a block device to read,
+ * The scan itself is shared/fatck.c (the same source runs in /ScarletDevilMansion/bin/fsck and in the host tests). This file gives it a block device to read,
  * heap memory and a deadline, keeps the first few problems it finds as text, and decides what the answer means for the mount policy
  * (fatcheck.h has the contract). The check never writes: its session has no write callback at all.
  *
  * With `hvfsck=safe` on the kernel command line the mount policy follows a check that found damage with fat_repair_device(): the repair
- * engine of /bin/fsck (shared/fatfix.c) runs with FIX_SAFE on the unmounted volume, in a session of its own that writes through the block
+ * engine of /ScarletDevilMansion/bin/fsck (shared/fatfix.c) runs with FIX_SAFE on the unmounted volume, in a session of its own that writes through the block
  * layer and flushes the device where the engine asks for a barrier, and a second check, in a fresh session that reads everything from the
  * device again, says what the volume is like afterwards. docs/STORAGE.md ("Mending at boot") has the design and the limits.
  */

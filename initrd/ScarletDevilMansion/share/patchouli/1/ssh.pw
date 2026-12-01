@@ -20,7 +20,7 @@ Without a command, and when standard input is a terminal, you get a login shell 
 @ *-o* _KEYWORD_=_VALUE_
     Any ssh_config(5) keyword; the first value given for a keyword is the one that counts, so the command line beats the files.
 @ *-F* _FILE_
-    Read this configuration instead of `~/.ssh/config` and `/etc/ssh/ssh_config` (`-F /dev/null` reads none).
+    Read this configuration instead of `~/.ssh/config` and `/Hakurei/etc/ssh/ssh_config` (`-F /dev/null` reads none).
 @ *-t*, *-tt*, *-T*
     Ask for a terminal, ask for one even if standard input is not a terminal, or never ask for one.
 @ *-N*

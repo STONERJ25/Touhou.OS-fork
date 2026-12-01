@@ -1,4 +1,4 @@
-.page linuxroot 8 make or remove the directory tree that programs built for Linux run in
+.page linuxroot 8 install or remove the Linux distribution that Linux programs use
 
 # SYNOPSIS
 *linuxroot* _ARCHIVE_
@@ -6,34 +6,49 @@
 *linuxroot*
 
 # DESCRIPTION
-A program started with linux(1) finds its libraries, its dynamic linker and the other programs it starts under `/linux`: a directory tree that holds the files of a Linux distribution. `linuxroot` makes that tree. Given an _ARCHIVE_ (a plain tar file or a gzip-compressed one) it creates `/linux` if there is none, mounts a tmpfs on it, and unpacks the archive there with tar(1): modes, owners, times and symbolic links are kept, a hard link comes out as a copy, and a device node or a pipe in the archive is skipped with a line of its own. It then replaces `/linux/etc/resolv.conf` by the machine's own, so that name lookups of Linux programs use the name servers this machine learned.
+A Linux program that uses shared libraries needs a Linux distribution: its dynamic linker, its C library, the programs it starts. `linuxroot` installs one from an _ARCHIVE_ (a plain tar file or a gzip-compressed one, such as the one `tools/make-linux-root.py` builds from a Ubuntu 24.04) into the system's own root, next to TouhouOS's files: TouhouOS keeps its own in the thematic directories (`/ScarletDevilMansion`, `/Hakurei/etc` ...), the distribution gets the usual names. Afterwards a Linux program runs in the same tree as every other program: `python3` typed in the shell is `/usr/bin/python3`, and a file a Linux program writes in your home is the file `cat` reads there.
 
-Without an argument it only says whether a Linux root is mounted. Only root may make or remove the tree.
+What is unpacked where:
 
-The tree is a tmpfs: it lives in RAM and uses as much of it as the files in the archive weigh (about 15 MB for the archive that `tools/make-linux-root.py` builds from a Ubuntu 24.04 with glibc, bash, dash and the coreutils, which unpacks in about a second under QEMU). Nothing of it survives a restart; keep the archive on a disk, for example on the Human Village volume, and unpack it again when it is wanted.
+@ written
+    what is below `usr/`, `var/`, `opt/` and `srv/` (directories, never links), `etc/` except the files TouhouOS shares with every program, and a link `NAME -> usr/NAME` at the top (such as `lib32`). Modes, symbolic links, hard links and times are kept. A file that is already there is kept and named in a line, except `/usr/bin/sh` and `/usr/bin/env`, the two links TouhouOS has for scripts when no distribution is installed: the distribution's own files replace them.
+@ shared, never written
+    `/etc/passwd`, `group`, `shadow`, `gshadow`, `hostname`, `hosts`, `resolv.conf`, `motd` and `os-release` stay TouhouOS's: the system is TouhouOS (`ID=touhouos`), and the distribution's own identity is its `/usr/lib/os-release`. So does every `etc/NAME.new`, where TouhouOS writes the next version of a file.
+@ never written
+    everything else: `home/`, `root/`, `tmp/`, `proc/`, `sys/`, `dev/`, `run/`, `boot/`, `mnt/`, `media/`, `linux/`, the thematic directories, files and other links at the top. A device node or a pipe is skipped with a line, and so is a member whose name the system cannot take (more than 255 bytes in one name, or 1023 in the path).
+@ the system's own
+    `bin`, `sbin`, `lib` and `lib64` must be links to `usr/bin`, `usr/sbin`, `usr/lib` and `usr/lib64` in the archive, as they are in the system (a distribution with a merged `/usr`, as Ubuntu and Debian have it). An archive laid out otherwise is refused before anything is written.
+
+An archive that is not whole (one that ends without its end-of-archive block, or a compressed one without its gzip trailer, as an interrupted copy leaves it) is refused before anything is written.
+
+Setuid and setgid bits are dropped (the last line says how many): root comes from sudo(8) until the distribution's own set-id programs are trusted. The distribution's system accounts (ids below 1000 other than root, and `nobody` and `nogroup`) are added to `/etc/passwd`, `/etc/group` and `/etc/shadow` (locked) where both the name and the id are free and the primary group is not root's (gid 0); the ones that are not are named in a line (TouhouOS's group `shrine` has the id Ubuntu gives `users`). A group keeps only the members that came with the distribution, and a file owned by an account that was not added belongs to root. These accounts live in memory only: they are never kept on the Human Village volume, whatever writes `passwd` later (adduser(8), passwd(1), `etckeep save`).
+
+Everything written is listed, as it is written, in `/var/lib/touhouos/linuxroot.manifest`: one line per directory made (`dir PATH`), file (`file PATH`), symbolic link (`link PATH`), replaced fallback (`fallback PATH`) and added account (`user NAME UID`, `group NAME GID`), and `done` at the end once everything is in place.
+
+Without an argument `linuxroot` says whether a distribution is installed, from where and since when. Only root may install or remove one. Only one distribution is installed at a time.
+
+The tree lives in RAM and costs what its files weigh (about 20 MB for the default archive, 40 MB with Python, 75 MB with gcc); nothing of it survives a restart. Keep the archive on a disk, for example `/HumanVillage/linux-root.tar` on the Human Village volume, and install it again when it is wanted.
+
+With the Linux distribution's own volume, a partition named OUTSIDEWORLD holding an ext4 filesystem labelled OUTSIDEWORLD, the kernel mounts it on `/.boundary/OutsideWorld` at boot, and its `usr`, `var`, `opt`, `srv` and `etc` are mounted on `/usr`, `/var`, `/opt`, `/srv` and `/etc` (bind mounts): `linuxroot` then installs the distribution onto that volume, its manifest is kept there, and the distribution, what `apt` installs into it and its accounts outlive a restart (`-d` removes it from the volume). A link at the top of the archive (such as `lib32 -> usr/lib32`) is made in memory and on the volume's top, and the manifest lists both; at every start the kernel makes the one in memory again from the volume's.
 
 # OPTIONS
 @ *-d*
-    Empty `/linux` and unmount it, which gives the memory back. A Linux program that still runs in the tree keeps the (empty) mount; the command says so. A root that is a volume (see below) has nothing to empty: the command refuses and says so; `umount /linux` detaches it.
+    Remove the distribution: exactly what the manifest lists, the files and links first, then the accounts, then the directories it made, deepest first. A directory that holds something `linuxroot` did not unpack stays and is named. Nothing is removed through a link: a path whose directory has become a symbolic link is left alone, and so is anything outside the places a distribution is unpacked to, whatever the manifest says. `/usr/bin/sh` and `/usr/bin/env` become TouhouOS's again. A program of the distribution that still runs is not stopped: as when a package is removed on Linux, its files go, it keeps what it has open, and what it starts afterwards from the distribution is not found.
 
 # EXIT STATUS
-0 on success, and, without an argument, when a Linux root is mounted. 1 if the command failed (an archive that cannot be read or did not unpack cleanly, `/linux` already holding a root, no root to remove, not being root) and, without an argument, when no root is mounted. 2 for a wrong number of arguments.
+0 on success, and, without an argument, when a distribution is installed or a Linux volume is mounted on `/linux`. 1 if the command failed (an archive that cannot be read, is not whole, is not a merged-`/usr` distribution or did not unpack completely, an archive whose path has a newline in it, a distribution already installed, none to remove, not being root) and, without an argument, when nothing is installed. 2 for wrong arguments.
 
 # EXAMPLES
-    linuxroot /HumanVillage/linux-root.tar
-    linux /bin/ls /
-    linux /bin/bash
-    linuxroot -d
+    sudo linuxroot /HumanVillage/linux-root.tar
+    bash
+    python3 -c 'print(6 * 7)'
+    cat /var/lib/touhouos/linuxroot.manifest
+    sudo linuxroot -d
 
 # NOTES
-A root that is too big for RAM (Python's library, a compiler and its headers are a few hundred MB) can be a volume instead of an archive: any ext2, ext3 or ext4 volume that holds the tree (make one with `mke2fs -d DIRECTORY IMAGE SIZE` from the unpacked archive, or install a distribution on a disk) mounted read only on `/linux` is the Linux root, `linuxroot` says so, and programs find their files there with their real owners, modes and symbolic links:
+A distribution too big for RAM can be a read-only ext4 volume mounted on `/linux` by hand instead (see mount(8)): Linux programs then run in that tree as their root, with only `/proc`, `/dev`, `/tmp`, `/sys` and `/run` of the machine laid over it, as all Linux programs did before the distribution moved into `/`. `linuxroot` says such a volume is mounted, refuses to install a distribution while it is, and `linuxroot -d` refuses on it (there is nothing to remove: `umount /linux` detaches it).
 
-    mkdir -p /linux
-    mount -t ext4 -o ro /dev/sdb1 /linux
-
-The tree stays where it is on the disk, nothing is copied into RAM, and the volume is never written; see mount(8) for the driver.
-
-`/proc`, `/dev`, `/tmp`, `/sys` and `/run` are not taken from the tree: a Linux program sees the machine's own, so that it can talk to the machine and hand files to native programs through `/tmp`. The native directories (`/HumanVillage` and the others) do not exist for it at all.
+When `execve` changes the personality, the kernel reorders `PATH`: TouhouOS's own directories (`/ScarletDevilMansion/bin` and `/ScarletDevilMansion/sbin`) move to the end of a Linux program's `PATH` and to the front of a native program's, the other directories keeping their order. So in a bash started from TouhouOS's shell `ls` is the distribution's `ls`, `dpkg -i` finds the distribution's `tar`, and a native tool that bash starts finds TouhouOS's tools first. Nothing else in the environment changes, and nothing at all when the personality stays the same.
 
 # SEE ALSO
-linux(1), tar(1), mount(8), umount(8), gensokyo(7)
+linux(1), tar(1), mount(8), adduser(8), etckeep(8), gensokyo(7)

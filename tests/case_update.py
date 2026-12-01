@@ -3,7 +3,7 @@
 Every test copies the installed NVMe image of case_espgrant.py (made by `install`, cached), boots it alone with a network card whose port 22 is
 forwarded to the host, and puts the "main" key of case_ssh.py into marisa's ~/.ssh on the volume (so it survives the restarts). The "new
 system" is made on the host: the kernel with trailing bytes (an ELF with trailing bytes still loads) and the initrd with one more file,
-/etc/update-marker, which says that the new files are the ones running.
+/Hakurei/etc/update-marker, which says that the new files are the ones running.
 
   python tests/run_all.py update_
 """
@@ -153,7 +153,7 @@ def kernel_bytes_in_log(g):
 def update_push_and_confirm():
     """push-update.py sends a new kernel and initrd through ssh; the machine writes them to the ESP, keeps the old pair, restarts on trial with the
     new files, answers ssh again, and `update confirm` ends the trial: update.try is gone, kernel.old and initrd.old hold the old pair. The pushed initrd is a gzip
-    member (so is the installed one, the build's own): the machine accepts it, the loader loads it, the kernel inflates it, and /etc/update-marker comes out of it"""
+    member (so is the installed one, the build's own): the machine accepts it, the loader loads it, the kernel inflates it, and /Hakurei/etc/update-marker comes out of it"""
     src = new_system("v2", gz=True)
     assert (src / "initrd.img").read_bytes()[:2] == b"\x1f\x8b"
     with UpdateGuest("update-push") as g:
@@ -173,7 +173,7 @@ def update_push_and_confirm():
         assert re.search(r"loader: the new files are on trial \(update\.try\): start 1 of 2", log), log[-1500:]
         assert kernel_bytes_in_log(g)[-1] == new_len and old_len != new_len, (kernel_bytes_in_log(g), old_len, new_len)
         assert re.search(r"cmdline '[^']*update\.trial=1", log), log[-1500:]
-        out = g.run("cat /etc/update-marker; update status; grep -c update.trial /proc/cmdline")[0]
+        out = g.run("cat /Hakurei/etc/update-marker; update status; grep -c update.trial /proc/cmdline")[0]
         assert "pushed v2" in out and "installed by the last push: version test-v2" in out and "update.try: absent" in out, out
         assert "previous kernel and initrd kept: yes" in out, out
         g.run("sync")
@@ -206,7 +206,7 @@ def update_unconfirmed_falls_back():
         g.vm.expect(r"loader: starting the previous kernel and initrd \(kernel\.old, initrd\.old, cmdline\.old\): the new files did not confirm themselves in time",
                     timeout=300)
         g.wait_both(ROOT_PROMPT, r"\[Yukari\] eth0: lease", timeout=300)
-        out = g.run("ls /etc/update-marker; grep -c update.fellback /proc/cmdline; update status")[0]
+        out = g.run("ls /Hakurei/etc/update-marker; grep -c update.fellback /proc/cmdline; update status")[0]
         assert "No such file" in out and "this start: the PREVIOUS kernel and initrd" in out and "update.try: present" in out, out
         assert "update.watchdog" not in g.run("cat /proc/cmdline")[0], "the old command line must be the one in use"
         out, rc = g.run("update rollback")
@@ -217,7 +217,7 @@ def update_unconfirmed_falls_back():
         g.vm.expect(ROOT_PROMPT, timeout=300)
         out = g.run("update status")[0]
         assert "this start: the installed files" in out and "update.try: absent" in out, out
-        assert "No such file" in g.run("ls /etc/update-marker")[0]
+        assert "No such file" in g.run("ls /Hakurei/etc/update-marker")[0]
         g.run("sync")
     files = esp_files(g.img, "kernel.elf", "update.try", "cmdline.txt")
     assert files["kernel.elf"] == (BUILD / "esp" / "kernel.elf").read_bytes() and files["update.try"] is None
@@ -243,7 +243,7 @@ def update_hung_kernel_falls_back():
         g.vm.qmp("system_reset")
         g.vm.expect(r"loader: starting the previous kernel and initrd \(kernel\.old, initrd\.old\): the new files did not confirm themselves in time", timeout=120)
         g.vm.expect(ROOT_PROMPT, timeout=300)
-        out = g.run("update status; ls /etc/update-marker")[0]
+        out = g.run("update status; ls /Hakurei/etc/update-marker")[0]
         assert "this start: the PREVIOUS kernel and initrd" in out and "No such file" in out, out
         g.run("sync")
     assert esp_files(g.img, "kernel.old")["kernel.old"] == (BUILD / "esp" / "kernel.elf").read_bytes()
@@ -353,7 +353,7 @@ def update_confirm_works_on_a_dirty_esp():
     assert any("dirty" in w for w in mkdisk.check_image(str(img), only=1).warnings)
     with UpdateGuest("update-dirty", image=img) as g:
         assert re.search(r"loader: the new files are on trial \(update\.try\): start 1 of 2", g.vm.text()), g.vm.text()[-1500:]
-        assert "pushed v6" in g.run("cat /etc/update-marker")[0]
+        assert "pushed v6" in g.run("cat /Hakurei/etc/update-marker")[0]
         r = g.ssh("sudo update recv", input=push_update.build_stream([("kernel.elf", (src / "kernel.elf").read_bytes() + b"x"),
                                                                        ("initrd.img", (src / "initrd.img").read_bytes())], "dirty-2"))
         assert r.returncode != 0 and b"not cleanly unmounted" in r.stderr and b"update recv --force" in r.stderr, (r.returncode, r.stdout, r.stderr)
@@ -393,7 +393,7 @@ def update_a_push_is_not_proven_by_the_start_that_received_it():
         g.vm.send("reboot\n")
         g.vm.expect(r"loader: the new files are on trial \(update\.try\): start 1 of 2", timeout=240)
         g.wait_both(ROOT_PROMPT, r"\[Yukari\] eth0: lease", timeout=300)
-        assert "pushed v7" in g.run("cat /etc/update-marker")[0]
+        assert "pushed v7" in g.run("cat /Hakurei/etc/update-marker")[0]
         out = g.run("update status")[0]                                                  # the trial start of the first push: its files are the ones running
         assert "this start: the new files, on trial (start 1 of 2)" in out and "version written-1" in out, out
         out, rc = g.run("update confirm")
@@ -411,7 +411,7 @@ def update_a_push_is_not_proven_by_the_start_that_received_it():
         g.vm.send("reboot\n")
         g.vm.expect(r"loader: the new files are on trial \(update\.try\): start 1 of 2", timeout=240)    # (a new trial counts from 1 again)
         g.wait_both(ROOT_PROMPT, r"\[Yukari\] eth0: lease", timeout=300)
-        assert "pushed v8" in g.run("cat /etc/update-marker")[0]
+        assert "pushed v8" in g.run("cat /Hakurei/etc/update-marker")[0]
         out = g.run("update status")[0]
         assert "this start: the new files, on trial (start 1 of 2)" in out and "version written-2" in out, out
         out, rc = g.run("update confirm")
@@ -473,7 +473,7 @@ def update_push_through_a_jump_host():
                      "this start: the new files, on trial (start 1 of 2)", "confirmed: the new files are the installed system", "push-update: done."):
             assert want in r.stdout, (want, r.stdout)
         assert kernel_bytes_in_log(g)[-1] == (src / "kernel.elf").stat().st_size and old_len != kernel_bytes_in_log(g)[-1]
-        out = g.run("cat /etc/update-marker; update status")[0]
+        out = g.run("cat /Hakurei/etc/update-marker; update status")[0]
         assert "pushed via" in out and "installed by the last push: version via-v1" in out and "update.try: absent" in out, out
         # and off
         r = tool("off")

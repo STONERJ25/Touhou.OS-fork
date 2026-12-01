@@ -1,7 +1,7 @@
 .page gapsh-builtins 7 the builtin commands of gapsh
 
 # DESCRIPTION
-Builtins run inside the shell itself. A few of them (`echo`, `true`, `false`, `kill`) also exist as separate programs in `/bin`; the builtin is used when a name is typed. `type NAME` tells which is which. A function or alias of the same name hides a builtin; `command NAME` runs the builtin or program regardless.
+Builtins run inside the shell itself. A few of them (`echo`, `true`, `false`, `kill`) also exist as separate programs in `/ScarletDevilMansion/bin`; the builtin is used when a name is typed. `type NAME` tells which is which. A function or alias of the same name hides a builtin; `command NAME` runs the builtin or program regardless.
 
 # THE BUILTINS
     :  true  false            do nothing; succeed; fail

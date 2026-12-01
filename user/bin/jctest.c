@@ -306,12 +306,12 @@ static void test_stop_semantics(void) {
     CHECK(sigaction(SIGSTOP, &sa, NULL) < 0 && errno == EINVAL);        /* SIGSTOP cannot be caught */
 }
 
-/* /bin/kill is a kappabox applet; run it as a program, with the signal given by name */
+/* /ScarletDevilMansion/bin/kill is a kappabox applet; run it as a program, with the signal given by name */
 static int run_kill(const char *sig, pid_t pid) {
     char pidstr[16];
     snprintf(pidstr, sizeof pidstr, "%d", (int)pid);
     pid_t k = fork();
-    if (k == 0) { execl("/bin/kill", "kill", sig, pidstr, (char *)NULL); _exit(127); }
+    if (k == 0) { execl("/ScarletDevilMansion/bin/kill", "kill", sig, pidstr, (char *)NULL); _exit(127); }
     int st = 0;
     wait_for(k, &st, 0, 10000);
     return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
@@ -838,8 +838,20 @@ static void test_links(void) {
     if (stat("/HumanVillage/reimu", &home) == 0 && access("/HumanVillage/reimu", W_OK) == 0)
         CHECK(link("/tmp/jl/d", "/HumanVillage/reimu/jl-x") < 0 && errno == EXDEV);       /* another mount */
     if (getuid() != 0) {                                    /* other people's files: only those you could read and write yourself */
-        CHECK(link("/etc/passwd", "/tmp/jl/pw") < 0 && errno == EPERM);
-        CHECK(link("/bin/su", "/tmp/jl/su") < 0 && errno == EPERM);                       /* set-user-id program, owned by root */
+        /* The owner rule (Linux's protected_hardlinks) is asked after the mount, as Linux asks it: across mounts the answer is EXDEV whoever owns the file. /tmp
+         * is /BambooForest, a tmpfs of its own, and /etc and the programs are on the root, so the rule itself is tried in /Netherworld, the root's sticky
+         * directory. (Until 2026-12-01 the kernel asked the owner first and this test made its links in /tmp; WSL's Ubuntu, as a user, answers `ln /etc/passwd
+         * /dev/shm/x` "Invalid cross-device link" and `ln /etc/passwd /tmp/x`, the same filesystem there, "Operation not permitted".) */
+        CHECK(link("/etc/passwd", "/tmp/jl/pw") < 0 && errno == EXDEV);
+        struct stat pw, su, nw;
+        if (stat("/etc/passwd", &pw) == 0 && stat("/ScarletDevilMansion/bin/su", &su) == 0 && stat("/Netherworld", &nw) == 0 &&
+            pw.st_dev == nw.st_dev && su.st_dev == nw.st_dev) {
+            CHECK(link("/etc/passwd", "/Netherworld/jl-pw") < 0 && errno == EPERM);
+            CHECK(link("/ScarletDevilMansion/bin/su", "/Netherworld/jl-su") < 0 && errno == EPERM);           /* set-user-id program, owned by root */
+            unlink("/Netherworld/jl-pw"); unlink("/Netherworld/jl-su");
+        } else {
+            CHECK(!"/etc/passwd, su and /Netherworld are on one filesystem");     /* (an /etc on the OUTSIDEWORLD volume is not what this test boots) */
+        }
     }
     unlink("/tmp/jl/d"); unlink("/tmp/jl/e"); unlink("/tmp/jl/s"); unlink("/tmp/jl/s2");
 }
@@ -898,21 +910,21 @@ static void test_proc_links(void) {
     CHECK(n > 0 && (target[n] = 0, !strcmp(target, "/tmp/jl")));
     chdir(cwd0);
     n = readlink("/proc/self/exe", target, sizeof target - 1);
-    CHECK(n > 0 && (target[n] = 0, !strcmp(target, "/bin/jctest")));
+    CHECK(n > 0 && (target[n] = 0, !strcmp(target, "/ScarletDevilMansion/bin/jctest")));
 
     g_shared[0] = 0;
     pid_t kid = fork();
-    if (kid == 0) { chdir("/tmp"); execl("/bin/sleep", "sleep", "30", (char *)NULL); _exit(127); }
+    if (kid == 0) { chdir("/tmp"); execl("/ScarletDevilMansion/bin/sleep", "sleep", "30", (char *)NULL); _exit(127); }
     long end = now_ms() + 10000;
-    for (;;) {                                              /* wait for the exec: the link then names /bin/kappabox or /bin/sleep */
+    for (;;) {                                              /* wait for the exec: the link then names /ScarletDevilMansion/bin/kappabox or .../sleep */
         snprintf(path, sizeof path, "/proc/%d/exe", (int)kid);
         n = readlink(path, target, sizeof target - 1);
         if (n > 0) target[n] = 0;
-        if (n > 0 && strcmp(target, "/bin/jctest") != 0) break;
+        if (n > 0 && strcmp(target, "/ScarletDevilMansion/bin/jctest") != 0) break;
         if (now_ms() > end) break;
         nap(10);
     }
-    CHECK(n > 0 && !strcmp(target, "/bin/sleep"));
+    CHECK(n > 0 && !strcmp(target, "/ScarletDevilMansion/bin/sleep"));
     snprintf(path, sizeof path, "/proc/%d/cwd", (int)kid);
     n = readlink(path, target, sizeof target - 1);
     CHECK(n > 0 && (target[n] = 0, !strcmp(target, "/tmp")));
@@ -945,7 +957,7 @@ static int pty_relay(int argc, char **argv) {
         dup2(s, 0); dup2(s, 1); dup2(s, 2);
         if (s > 2) close(s);
         if (argc > 2) execvp(argv[2], argv + 2);
-        else execl("/bin/gapsh", "gapsh", "-i", (char *)NULL);
+        else execl("/ScarletDevilMansion/bin/gapsh", "gapsh", "-i", (char *)NULL);
         _exit(127);
     }
     struct termios old, raw;

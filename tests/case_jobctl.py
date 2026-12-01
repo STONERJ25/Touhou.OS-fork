@@ -69,7 +69,7 @@ TOOLS = [
     ("ls -l /proc/$!/fd | grep -c '^l'", "3", 0),
     ("ls -l /proc/$!/fd | grep -c /dev/console", "3", 0),     # job control: a background job keeps the terminal as input
     ("ls -l /proc/$!/fd/1", "-> /dev/console", 0),
-    ("readlink /proc/$!/exe", "/bin/sleep", 0),
+    ("readlink /proc/$!/exe", "/ScarletDevilMansion/bin/sleep", 0),
     ("readlink /proc/self/cwd", "/HumanVillage/reimu", 0),
     ("kill $!; sleep 1; ls /proc/$!/fd 2>&1 | head -1", "No such file", None),
     # hard links

@@ -3,7 +3,7 @@
  *
  * What it does: variables (= := ::= ?= += != and the command line, the environment), $(...) expansion with the usual text functions,
  * ifeq/ifneq/ifdef/ifndef, define/endef, include, explicit rules with several targets, .PHONY, order-only prerequisites, pattern rules
- * and static pattern rules (% stems), the automatic variables $@ $< $^ $+ $? $* with the D and F forms, recipes run by /bin/sh one line
+ * and static pattern rules (% stems), the automatic variables $@ $< $^ $+ $? $* with the D and F forms, recipes run by TouhouOS's shell one line
  * at a time (@ - + prefixes), -f -C -n -s -k -i -B -j (accepted, always one job) and VAR=value on the command line.
  * What it leaves out: parallel jobs, suffix rules (.c.o:), target-specific variables, secondary expansion, vpath, remaking makefiles,
  * $(eval), archive members; a Makefile that needs one of those is told so ("not supported") instead of getting something else.
@@ -1751,7 +1751,7 @@ static int needs_shell(const char *s) {
 }
 
 /* Runs a command line and waits; the wait status, or -1 when nothing could be started.  A line without shell syntax is started by
- * itself; one whose program is not found (a shell built-in the system has no program for) is handed to /bin/sh after all. */
+ * itself; one whose program is not found (a shell built-in the system has no program for) is handed to the shell after all. */
 static int run_sh(const char *line) {
     pid_t pid = fork();
     if (pid < 0) return -1;
@@ -1768,11 +1768,11 @@ static int run_sh(const char *line) {
             }
         }
         char *argv[4];
-        argv[0] = (char *)"/bin/sh";
+        argv[0] = (char *)"/ScarletDevilMansion/bin/gapsh";
         argv[1] = (char *)"-c";
         argv[2] = (char *)line;
         argv[3] = NULL;
-        execv("/bin/sh", argv);
+        execv("/ScarletDevilMansion/bin/gapsh", argv);
         _exit(127);
     }
     int st = 0;
@@ -1944,7 +1944,7 @@ static const char *default_makefile_text =
     "AR = mar\n"
     "ARFLAGS = rcs\n"
     "RM = rm -f\n"
-    "SHELL = /bin/sh\n"
+    "SHELL = /ScarletDevilMansion/bin/gapsh\n"
     "%.o: %.c\n"
     "\t$(CC) $(CFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c -o $@ $<\n";
 

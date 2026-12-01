@@ -138,7 +138,7 @@ static void test_processes(void) {
         close(fds[0]);
         dup2(fds[1], 1);
         close(fds[1]);
-        execl("/bin/hello", "hello", "one", "two", (char *)NULL);
+        execl("/ScarletDevilMansion/bin/hello", "hello", "one", "two", (char *)NULL);
         _exit(111);
     }
     CHECK(pid > 0);

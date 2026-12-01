@@ -1,0 +1,10 @@
+Package: suid-probe
+Version: 1.0
+Architecture: amd64
+Maintainer: TouhouOS tests <tests@touhouos.invalid>
+Installed-Size: 1
+Section: misc
+Priority: optional
+Description: a test package with a set-id program, for dpkg on TouhouOS
+ It installs /usr/bin/suid-probe, the id(1) of the machine that built it,
+ setuid and setgid root, to show what the system makes of such a program.

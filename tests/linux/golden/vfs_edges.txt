@@ -1,0 +1,67 @@
+setup: 0 0 0 0
+-- O_CREAT|O_EXCL: EEXIST for every name that exists, whatever a symbolic link names
+open new with O_CREAT|O_EXCL: ok
+  new is a file
+open file with O_CREAT|O_EXCL: EEXIST
+open dir with O_CREAT|O_EXCL: EEXIST
+open dangling with O_CREAT|O_EXCL: EEXIST
+  missing is nothing
+open dangling_abs with O_CREAT|O_EXCL: EEXIST
+  missing_abs is nothing
+open to_file with O_CREAT|O_EXCL: EEXIST
+open to_dir with O_CREAT|O_EXCL: EEXIST
+open loop_a with O_CREAT|O_EXCL: EEXIST
+open to_long with O_CREAT|O_EXCL: EEXIST
+open through_file with O_CREAT|O_EXCL: EEXIST
+open into_nowhere with O_CREAT|O_EXCL: EEXIST
+open dangling with O_CREAT|O_EXCL|O_NOFOLLOW: EEXIST
+-- O_CREAT|O_EXCL: a symbolic link before the last name is followed
+open to_dir/inside with O_CREAT|O_EXCL: ok
+  dir/inside is a file
+open file/x with O_CREAT|O_EXCL: ENOTDIR
+open nowhere/x with O_CREAT|O_EXCL: ENOENT
+open dangling/x with O_CREAT|O_EXCL: ENOENT
+open to_file/x with O_CREAT|O_EXCL: ENOTDIR
+-- O_CREAT without O_EXCL follows the link
+open to_long with O_CREAT: ENAMETOOLONG
+open loop_a with O_CREAT: ELOOP
+open through_file with O_CREAT: ENOTDIR
+open into_nowhere with O_CREAT: ENOENT
+open to_dir with O_CREAT: EISDIR
+open dangling with O_CREAT|O_NOFOLLOW: ELOOP
+  missing is nothing
+open dangling with O_CREAT: ok
+  missing is a file
+open dangling_abs with O_CREAT: ok
+  missing_abs is a file
+open dangling with O_CREAT|O_EXCL: EEXIST
+-- link of a directory: the new name is looked at first
+link dir as file: EEXIST
+link dir as dir2: EEXIST
+link dir as to_dir: EEXIST
+link dir as loop_a: EEXIST
+link dir as nowhere/x: ENOENT
+link dir as file/x: ENOTDIR
+link dir as dangling2/x: ENOENT
+link dir as to_dir/x: EPERM
+link dir as fresh: EPERM
+  fresh is nothing
+-- link: the old name first, then the new one
+link no_such as file: ENOENT
+link no_such as fresh: ENOENT
+link no_such/x as fresh: ENOENT
+link file/x as fresh: ENOTDIR
+link file as dir: EEXIST
+link file as to_long: EEXIST
+link file as file/x: ENOTDIR
+link file as nowhere/x: ENOENT
+link file as hard: ok
+  file has 2 names
+-- link of a symbolic link makes a second name for the link itself
+link to_dir as hard_to_dir: ok
+  hard_to_dir is a symbolic link
+link loop_a as hard_loop: ok
+  hard_loop is a symbolic link
+  the same link: 1
+cleaned: 1
+exit status: 0

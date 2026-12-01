@@ -10,7 +10,7 @@
  * specifications); the parser below is this file's own and refuses every byte sequence the format does not allow.
  *
  * The order is the safe one: the manifest is fetched (at most 4096 bytes), parsed, its key id and signature checked against the key of this image
- * (/etc/update/pubkey: 130 hex digits, the point 04 || X || Y; no key, no pull, never a built-in one), its anti-rollback number `issued` compared
+ * (/Hakurei/etc/update/pubkey: 130 hex digits, the point 04 || X || Y; no key, no pull, never a built-in one), its anti-rollback number `issued` compared
  * with the last pull's (update.iss on the ESP); files whose installed copy already has the listed hash are not fetched; the others are fetched into
  * memory with their size as a hard limit, hashed as they arrive and checked; only then is the whole verified set handed to the push's own code
  * (update.c, install_detached(): the power-cut-safe ESP sequence, the kept previous set and the trial), and the machine restarts. Nothing is written
@@ -36,7 +36,7 @@ int upd_install(int n, const char *const *names, uint8_t *const *data, const siz
 int tlsc_ecdsa_verify(int curve, const uint8_t *pub, size_t publen, const uint8_t *hash, size_t hashlen, const uint8_t *r, size_t rlen, const uint8_t *s, size_t slen);
 #define TLSC_P256 1
 
-#define PUBKEY_PATH   "/etc/update/pubkey"
+#define PUBKEY_PATH   "/Hakurei/etc/update/pubkey"
 #define ISSUED_NAME   "update.iss"
 #define MAX_URL       300
 #define MIN_INTERVAL  60                 /* seconds: the shortest update.pull.interval that is not 0 */

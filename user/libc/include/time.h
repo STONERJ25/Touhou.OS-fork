@@ -24,7 +24,7 @@ size_t strftime(char *buf, size_t n, const char *fmt, const struct tm *tm);
 char *asctime(const struct tm *tm);
 char *ctime(const time_t *t);
 
-/* Time zone: $TZ, else the first line of /etc/timezone, else UTC. POSIX syntax: EST5EDT,M3.2.0,M11.1.0  JST-9  UTC */
+/* Time zone: $TZ, else the first line of /Hakurei/etc/timezone, else UTC. POSIX syntax: EST5EDT,M3.2.0,M11.1.0  JST-9  UTC */
 void tzset(void);
 extern char *tzname[2];
 extern long timezone;               /* seconds WEST of UTC, standard time */

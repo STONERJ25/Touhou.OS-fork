@@ -51,8 +51,8 @@ def find_cc():
 
 
 # every source of the libraries the glue stands on: compiled once per change into objects (other agents' code: no -Werror)
-LIBS = ("web", "ttf", "img", "z", "http", "tls", "sshcrypto")
-GLUE = ["fonts.c", "paint.c", "urls.c", "loader.c", "errpage.c", "core.c", "input.c", "forms.c"]
+LIBS = ("web", "ttf", "img", "z", "http", "tls", "sshcrypto", "js")
+GLUE = ["fonts.c", "paint.c", "urls.c", "loader.c", "errpage.c", "core.c", "input.c", "forms.c", "script.c", "domapi.c", "net.c", "storage.c"]
 
 
 def _compile(cc, flags, src, obj):
@@ -60,18 +60,33 @@ def _compile(cc, flags, src, obj):
     return None if r.returncode == 0 else "build of %s failed:\n%s%s" % (src.name, r.stdout, r.stderr)
 
 
+_BUILT = {}
+
+
 def build(name="browsertool", sanitize=True):
     """Builds browsertool and returns its path. Objects are kept in build/ and rebuilt when their source (or any header of the
-    same library or of the browser) is newer."""
+    same library or of the browser) is newer. Checked once per test process: the tests that time a session (the loader's
+    timeouts) must not pay for a few thousand stat calls on WSL's /mnt/c each time."""
+    if (name, sanitize) not in _BUILT:
+        _BUILT[(name, sanitize)] = _build(name, sanitize)
+    return _BUILT[(name, sanitize)]
+
+
+def _build(name, sanitize):
     OUT.mkdir(parents=True, exist_ok=True)
     cc = find_cc()
     tag = "" if sanitize else "-fast"
     base = ["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"] if sanitize else ["-O2", "-g", "-DNDEBUG"]
     inc = []
+    hostinc = OUT / "inc"                                  # netconn.h alone out of the OS's libc headers (libhttp connects through it): the host's C library stays the C library
+    hostinc.mkdir(exist_ok=True)
+    nh = REPO / "user" / "libc" / "include" / "netconn.h"
+    if not (hostinc / "netconn.h").exists() or (hostinc / "netconn.h").read_bytes() != nh.read_bytes():
+        (hostinc / "netconn.h").write_bytes(nh.read_bytes())
     for d in [LIB / "web" / "include", LIB / "ttf" / "include", LIB / "img" / "include", LIB / "z" / "include", LIB / "http" / "include",
-              LIB / "tls" / "include", LIB / "tls" / "src", LIB / "sshcrypto" / "include", REPO / "shared", APP]:
+              LIB / "tls" / "include", LIB / "tls" / "src", LIB / "sshcrypto" / "include", LIB / "js" / "include", REPO / "shared", APP, hostinc]:
         inc += ["-I", str(d)]
-    jobs = []
+    jobs = [(REPO / "user" / "libc" / "src" / "netconn.c", OUT / ("libc-netconn%s.o" % tag), ["-std=gnu17", "-w", "-D_GNU_SOURCE"], [nh])]
     headers = {}
     for lib in LIBS:
         headers[lib] = list((LIB / lib).rglob("*.h"))
@@ -80,15 +95,22 @@ def build(name="browsertool", sanitize=True):
                 continue
             flags = ["-std=gnu17", "-w"] + (["-fno-sanitize=shift-base"] if lib == "sshcrypto" and sanitize else [])    # curve25519's carries shift negative values
             jobs.append((src, OUT / ("lib-%s-%s%s.o" % (lib, src.stem, tag)), flags, headers[lib]))
-    app_headers = list(APP.glob("*.h")) + headers["web"] + headers["ttf"] + headers["http"] + headers["tls"]
+    app_headers = list(APP.glob("*.h")) + headers["web"] + headers["ttf"] + headers["http"] + headers["tls"] + list((LIB / "js" / "include").glob("*.h"))
     strict = ["-std=gnu17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Wno-sign-compare", "-Wno-missing-field-initializers", "-Wno-format-truncation"]
     srcs = [APP / g for g in GLUE] + [REPO / "shared" / "font8x16.c", HERE / "browsertool.c"]
     for src in srcs:
         stem = "%s-%s" % (src.parent.name, src.stem)
         jobs.append((src, OUT / ("%s%s.o" % (stem, tag)), strict if src.parent == APP or src.name == "browsertool.c" else ["-std=gnu17", "-w"], app_headers))
     todo = []
+    mtimes = {}
+    newest = {}                                            # the newest header of each list, each file stat'ed once
     for src, obj, flags, hdrs in jobs:
-        t = max([src.stat().st_mtime] + [h.stat().st_mtime for h in hdrs])
+        if id(hdrs) not in newest:
+            for h in hdrs:
+                if h not in mtimes:
+                    mtimes[h] = h.stat().st_mtime
+            newest[id(hdrs)] = max([mtimes[h] for h in hdrs], default=0)
+        t = max(src.stat().st_mtime, newest[id(hdrs)])
         if not obj.exists() or obj.stat().st_mtime < t:
             todo.append((src, obj, flags))
     if todo:
@@ -106,7 +128,9 @@ def build(name="browsertool", sanitize=True):
 
 
 def env(**extra):
-    e = dict(os.environ, ASAN_OPTIONS="detect_leaks=0:allocator_may_return_null=1", BROWSER_FONT_DIR=str(FONTS))
+    # localStorage goes to a folder of the build, never to the home of whoever runs the tests (a test that counts on it names its own)
+    e = dict(os.environ, ASAN_OPTIONS="detect_leaks=0:allocator_may_return_null=1", BROWSER_FONT_DIR=str(FONTS),
+             BROWSER_STORAGE_DIR=str(OUT / "storage"))
     e.pop("SSL_CERT_FILE", None)
     e.update(extra)
     return e
@@ -201,7 +225,8 @@ class Samples(unittest.TestCase):
             res = render(page, page.stem)
             self.assertEqual(res["rc"], "0", page.name)
             self.assertGreater(int(res["items"]), 10, page.name)
-            self.assertEqual(res["files"], "1" if (FONTS / "GensokyoSans-Regular.ttf").exists() else "0")
+            faces = [FONTS / ("Gensokyo%s-%s.ttf" % (f, s)) for f in ("Sans", "Mono") for s in ("Regular", "Bold", "Italic", "BoldItalic")]
+            self.assertEqual(res["files"], str(sum(1 for p in faces if p.exists())))      # every face fonts.c knows that is there (Bold and Mono came later)
 
     def test_hidpi_pages_paint_at_twice_the_size(self):
         res = render(PAGES / "article.html", "article-2x", 400, 300, 2)
@@ -576,7 +601,8 @@ class CoreSession(unittest.TestCase):
 
     def test_errors_become_pages_with_the_plain_fact_in_them(self):
         lines = session("size 600 300\ngo /no/such/file.html\nwait 5\ntitle\nhtml\ngo @FIX@/\nwait 5\ntitle\nhtml\ngo two words here\nwait 3\ntitle\ngo about:nothing\nwait 3\ntitle\n"
-                        "go about:blank\nwait 3\ntitle\ngo @FIX@/index.html\nwait 8\ngo javascript:alert(1)\nwait 2\ntitle")
+                        "go about:blank\nwait 3\ntitle\ngo @FIX@/index.html\nwait 8\ntitle\ngo javascript:alert(1)\nwait 2\ntitle\nconsole\n"
+                        "go mailto:someone@example.org\nwait 2\ntitle")
         t = answers(lines, "title")
         h = answers(lines, "html")
         self.assertEqual(t[0], "Nothing here but the wind")
@@ -586,7 +612,9 @@ class CoreSession(unittest.TestCase):
         self.assertEqual(t[2], "That is not an address")
         self.assertEqual(t[3], "Nothing here but the wind")
         self.assertEqual(t[4], "about:blank")
-        self.assertEqual(t[5], "Kyouko does not speak that language")
+        self.assertEqual(t[6], t[5], "a javascript: address runs in the page (docs/BROWSER.md \"Scripts\"): it stays")
+        self.assertIn("alert: 1", last(lines, "console"))
+        self.assertEqual(t[7], "Kyouko does not speak that language")
 
     def test_data_urls_noscript_and_a_script_free_page(self):
         import base64
@@ -790,6 +818,13 @@ class Loader(unittest.TestCase):
         self.assertEqual(last(lines, "title"), "Cut page")
         self.assertIn("only a few bytes", last(lines, "html"))
         self.assertIn("cut short", last(lines, "status") + " ".join(answers(lines, "status")))
+        # the same when the window looks only after the fetch has ended (it showed the error page then: the result said "failed"
+        # before the headers were taken)
+        lines = session("size 400 200\ngo %s\npause 700\nwait 20\ntitle\nhtml\nstatus" % self.srv.url("/cut"))
+        self.assertEqual(last(lines, "title"), "Cut page")
+        self.assertIn("only a few bytes", last(lines, "html"))
+        lines = session("size 400 200\ngo %s\npause 700\nwait 20\ntitle" % self.srv.url("/missing"))   # an answer without a body still shows as before
+        self.assertEqual(last(lines, "title"), "No such shrine")
 
     def test_long_header_fields_as_real_servers_send_them(self):
         # Wikipedia's Content-Security-Policy is 4.5 KiB: libhttp's old limit for a field was 4 KiB (found by loading the real page)

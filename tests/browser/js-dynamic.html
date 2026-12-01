@@ -1,0 +1,28 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Scripts that scripts insert</title></head>
+<body>
+<p id="out">waiting</p>
+<script>
+var ran = [];
+var s = document.createElement("script");
+s.textContent = "ran.push('inline:' + (document.currentScript === s))";
+document.body.appendChild(s);
+ran.push("after inline");
+var e = document.createElement("script");
+e.src = "js-ext-dyn.js";
+e.onload = function () { ran.push("onload"); };
+document.head.appendChild(e);
+ran.push("after external");
+var bad = document.createElement("script");
+bad.src = "missing-file.js";
+bad.addEventListener("error", function () { ran.push("error event"); });
+document.body.appendChild(bad);
+var holder = document.createElement("div");
+holder.innerHTML = "<script>ran.push('innerHTML script ran')<\/script>";
+document.body.appendChild(holder);
+var data = document.createElement("script");
+data.type = "text/plain";
+data.textContent = "ran.push('a data block ran')";
+document.body.appendChild(data);
+</script>
+</body></html>

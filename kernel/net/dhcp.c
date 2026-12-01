@@ -99,7 +99,7 @@ void dhcp_start_now(NetDev *d) {
  * The hold. A card that network.conf gives a static address must never ask DHCP, but the client starts the moment there is a carrier (the boot, long before init), while
  * netconf, a user-space program, applies the static line only after init has started: a lease could arrive first (QEMU answers within milliseconds), and a real DHCP server
  * would have heard a machine that was told to be static. So the first card to register (netdev_register: the card drivers run before net_init, after the volume is mounted)
- * looks at the network.conf that is kept on the Human Village volume (/HumanVillage/.system/etc: the file init puts into /etc before it runs netconf). When that has a static
+ * looks at the network.conf that is kept on the Human Village volume (/HumanVillage/.system/etc: the file init puts into /Hakurei/etc before it runs netconf). When that has a static
  * line, the automatic starts only note that a card wants an address (Dhcp.held), and the client waits for one of three things: init says that netconf has run
  * (NETCTL_NETCONF_DONE), the boot finds that there is no init to run it (the kernel shell, or init did not start), or netconf.wait seconds (20 unless the kernel command line
  * says otherwise, 0 turns the wait off) pass after init started without it. Then every card that waited and still has no address of its own starts. A boot whose kept file

@@ -7,15 +7,18 @@ restarts that followed cut that connection each time. So every heavy job the Tou
 
   * it runs in a systemd scope of its own with a cap on tasks and memory (systemd-run --user --scope -p TasksMax=512 -p MemoryMax=8G): a runaway of ours
     fails by itself (a fork past the cap fails, memory past it is reclaimed or the scope ends) instead of taking WSL down for everybody;
-  * one at a time across every checkout and worktree of this repository: a lock file next to the QEMU slots (build/qemu-slots/wsl-heavy.lock in the main
-    checkout), taken over only when its holder's process is gone (not by its age: after the PC slept a live holder's file is hours old); a child of the
-    holder does not lock again;
+  * at most two at a time across every checkout and worktree of this repository, through two lock files next to the QEMU slots (build/qemu-slots/ in the
+    main checkout), each taken over only when its holder's process is gone (not by its age: after the PC slept a live holder's file is hours old); a child
+    of a holder does not lock again. The first slot (wsl-heavy.lock) is the one there always was. **The second (wsl-heavy-2.lock) is taken only while the
+    first is busy and WSL has at least 10 GB available at that moment**, asked again with the slot in hand: the condition the session with the cluster
+    connection set when it agreed to two jobs at once (2026-11-30; its ssh master lives in WSL and dies when WSL reaches its 20 GB limit, which ShrineC's
+    capped runs share). A copy of this file from before that knows only the first slot and keeps working. TOUHOU_WSLCAP_SLOTS=1 goes back to one slot;
   * only while WSL has at least 4 GB available: it waits until it has (and says so), and gives up after half an hour of waiting (the hours a PC sleeps
     do not count: on 2026-11-30 they made two waiting tests fail);
   * never by restarting WSL: when WSL does not answer, the job stops with that message. Tell the owner; do not run `wsl --shutdown`.
 
   python tools/wslcap.py [--light] [--distro NAME] [--user USER] -- CMD ARGS...     CMD inside WSL that way (--light: the cap only, no lock and no wait)
-  python tools/wslcap.py --status                                                   whether systemd scopes work, the lock's holder, WSL's available memory
+  python tools/wslcap.py --status                                                   whether systemd scopes work, the slots' holders, WSL's available memory
 
 Library (tools/ is on the path of the tests): wsl_argv(argv) is the command line, run(argv, **kw) and call(argv, **kw) are subprocess.run and subprocess.call
 through the lock (light=True: without it), heavy() is the lock as a context manager. TOUHOU_WSLCAP=off: plain `wsl.exe -e CMD`, no cap, no lock.
@@ -33,6 +36,8 @@ from pathlib import Path
 TASKS_MAX = 512
 MEMORY_MAX = "8G"
 NEED_AVAILABLE_MB = 4000
+SECOND_SLOT_MB = 10240                      # the second slot only with this much available when it is taken (the cluster session's condition, 2026-11-30)
+SLOTS = 1 if os.environ.get("TOUHOU_WSLCAP_SLOTS", "").strip() == "1" else 2
 WAIT_LIMIT_S = 1800
 HELD_ENV = "TOUHOU_WSLCAP_HELD"
 DISTRO = os.environ.get("TOUHOU_WSL_DISTRO", "Ubuntu")
@@ -145,9 +150,44 @@ def _stale(lock):
     return not _alive(pid)
 
 
+def slot_locks():
+    """The lock files of the heavy-job slots: the first one always, the second unless TOUHOU_WSLCAP_SLOTS=1."""
+    d = slots_dir()
+    return [d / "wsl-heavy.lock", d / "wsl-heavy-2.lock"][:SLOTS]
+
+
+def _take(lock, label):
+    """Takes a slot's lock file if it is free or its holder is gone; True when it is this process's now."""
+    try:
+        if lock.exists() and _stale(lock):
+            lock.unlink()                                           # a holder that died
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except OSError:                                                 # FileExistsError: somebody holds it (or took it a moment ago)
+        return False
+    try:
+        os.write(fd, f"{os.getpid()} {time.strftime('%H:%M:%S')} {label}\n".encode())
+    finally:
+        os.close(fd)
+    return True
+
+
+def _drop(lock):
+    try:
+        lock.unlink()
+    except OSError:
+        pass
+
+
+def _holder(lock):
+    try:
+        return lock.read_text().strip() if lock.exists() else "free"
+    except OSError:
+        return "?"
+
+
 @contextmanager
 def heavy(label=None):
-    """Holds the one heavy-WSL-job lock and waits for WSL's memory; a no-op outside Windows, with TOUHOU_WSLCAP=off, or inside a holder."""
+    """Holds a heavy-WSL-job slot and waits for WSL's memory; a no-op outside Windows, with TOUHOU_WSLCAP=off, or inside a holder."""
     global _depth
     if not enabled() or os.environ.get(HELD_ENV) or _depth:
         _depth += 1
@@ -157,28 +197,34 @@ def heavy(label=None):
             _depth -= 1
         return
     label = label or " ".join(sys.argv)[:120]
-    lock = slots_dir() / "wsl-heavy.lock"
-    waited, said = 0, -60                                           # seconds this process spent waiting: a PC that sleeps does not count as waiting (2026-11-30)
-    while True:
-        try:
-            if lock.exists() and _stale(lock):
-                lock.unlink()                                       # a holder that died
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, f"{os.getpid()} {time.strftime('%H:%M:%S')} {label}\n".encode())
-            os.close(fd)
+    locks = slot_locks()
+    lock = None
+    waited, said, asked = 0, -60, -15                               # seconds this process spent waiting: a PC that sleeps does not count as waiting (2026-11-30)
+    while lock is None:
+        if _take(locks[0], label):
+            lock = locks[0]
             break
-        except FileExistsError:
-            pass
-        except OSError:
-            pass
-        if waited > WAIT_LIMIT_S:
-            raise RuntimeError(f"wslcap: another heavy WSL job has held the lock for {WAIT_LIMIT_S} s ({lock})")
-        if waited - said >= 60:
+        if len(locks) > 1 and waited - asked >= 15:                 # the first slot is busy: the second, if WSL has the room for it right now
+            asked = waited
             try:
-                holder = lock.read_text().strip()
-            except OSError:
-                holder = "?"
-            _say(f"waiting for the heavy WSL job of {holder}")
+                room = available_mb()
+            except RuntimeError:
+                room = 0
+            if room >= SECOND_SLOT_MB and _take(locks[1], label):
+                try:
+                    room = available_mb()                           # "at that moment": asked again with the slot in hand
+                except RuntimeError:
+                    _drop(locks[1])
+                    raise
+                if room >= SECOND_SLOT_MB:
+                    lock = locks[1]
+                    break
+                _drop(locks[1])
+        if waited > WAIT_LIMIT_S:
+            raise RuntimeError(f"wslcap: the heavy WSL slots have been busy for {WAIT_LIMIT_S} s ({', '.join(str(p) for p in locks)})")
+        if waited - said >= 60:
+            note = "" if len(locks) < 2 else f"; second slot: {_holder(locks[1])} (taken only with {SECOND_SLOT_MB} MB available)"
+            _say(f"waiting for the heavy WSL job of {_holder(locks[0])}{note}")
             said = waited
         time.sleep(3)
         waited += 3
@@ -212,10 +258,7 @@ def heavy(label=None):
         else:
             os.environ[HELD_ENV] = old
         stop.set()
-        try:
-            lock.unlink()
-        except OSError:
-            pass
+        _drop(lock)
 
 
 def run(argv, distro=None, user=None, light=False, **kw):
@@ -243,9 +286,9 @@ def main(argv=None):
     a = ap.parse_args(argv)
     try:
         if a.status:
-            lock = slots_dir() / "wsl-heavy.lock"
             print("systemd scopes:", "yes" if scope_ok() else "no")
-            print("lock:", lock.read_text().strip() if lock.exists() else "free")
+            for i, lock in enumerate(slot_locks()):
+                print(f"slot {i + 1}:", _holder(lock) + ("" if i == 0 else f"  (taken only with {SECOND_SLOT_MB} MB available)"))
             print("available:", available_mb(), "MB")
             return 0
         cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd

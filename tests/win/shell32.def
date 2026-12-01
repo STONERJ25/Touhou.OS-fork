@@ -1,0 +1,6 @@
+; The shell32.dll names the phase 2 test programs import (the known folders), for llvm-dlltool.
+LIBRARY shell32.dll
+EXPORTS
+SHGetKnownFolderPath
+SHGetFolderPathA
+SHGetFolderPathW

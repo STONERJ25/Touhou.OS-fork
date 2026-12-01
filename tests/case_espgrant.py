@@ -204,6 +204,40 @@ def espgrant_helper():
     assert rep.ok and not rep.warnings, rep.text(True)
 
 
+@test
+def espgrant_kept_copies_take_the_whole_previous_generation():
+    """`espgrant -k put` of two files on a nearly full ESP: the room check counts both previous .old copies as free, so the copy of the second file may need the
+    room of the first file's .old as well, and the step that keeps the copies removes the whole previous generation (until 2026-12-01 only the second file's
+    own .old went, the first one's stayed in space the check had promised, and the write of the copy failed with ENOSPC after the new files were staged: the
+    update tests' pulls of plain-tar sets of 21 MiB ran into it)"""
+    MiB = 1 << 20
+    sizes = {"a1": 1, "b1": 4, "a2": 1, "b2": 8, "a3": 1, "b3": 8}           # MiB: generation 1 (the .old copies), 2 (the current files), 3 (the new ones)
+    img = fresh("espgrant-room")
+    with InstalledGuest(img, "nvme", "t-espgrant-room") as g:
+        for tag, mib in sizes.items():
+            g.ok(f"yes {tag} | head -c {mib * MiB} > /tmp/{tag}")
+        g.ok("espgrant -q -k put /tmp/a1 room-a.bin /tmp/b1 room-b.bin", timeout=300)
+        g.ok("espgrant -q -k put /tmp/a2 room-a.bin /tmp/b2 room-b.bin", timeout=300)
+        avail = int(re.search(r"^\S+\s+\d+\s+\d+\s+(\d+)\s", g.ok("espgrant -q run sh -c 'df -k $ESP'"), re.M).group(1))     # KiB
+        # Free space F = 13.5 MiB. The check: new 1+8 and copies 1+8 = 18 MiB against F + the .old copies 1+4 = 18.5 MiB. After staging the new files 4.5 MiB
+        # are left, enough for the copy of room-a.bin (1 MiB), so its .old stays; then 3.5 MiB for the copy of room-b.bin (8 MiB): 7.5 with room-b.old alone
+        # (ENOSPC), 8.5 with room-a.old too.
+        fill = avail - int(13.5 * 1024)
+        assert fill > 0, f"the ESP has only {avail} KiB free"
+        g.ok(f"espgrant -q run sh -c 'yes fill | head -c {fill * 1024} > $ESP/room-fill.bin'", timeout=300)
+        out, rc = g.run("espgrant -k put /tmp/a3 room-a.bin /tmp/b3 room-b.bin", timeout=300)
+        assert rc == 0 and "No space left" not in out and "the ESP holds the new files" in out, out
+        g.ok("sync")
+    files = esp_files(img, "room-a.bin", "room-b.bin", "room-a.old", "room-b.old", "room-a.bin.new", "room-b.old.new")
+    want = {name: (f"{tag}\n".encode() * (sizes[tag] * MiB // len(tag) + 1))[:sizes[tag] * MiB]
+            for name, tag in (("room-a.bin", "a3"), ("room-b.bin", "b3"), ("room-a.old", "a2"), ("room-b.old", "b2"))}
+    for name, data in want.items():
+        assert files[name] == data, f"{name} is not what it should hold ({None if files[name] is None else len(files[name])} bytes)"
+    assert files["room-a.bin.new"] is None and files["room-b.old.new"] is None, "a staged file is left over"
+    rep = esp_check(img)
+    assert rep.ok and not rep.warnings, "the ESP is not clean after the update:\n" + rep.text(True)
+
+
 # --------------------------------------------------------------------------------------------------------------- power cuts
 
 # What a power cut may leave on a FAT volume without a journal (as in task 7's crash test): lost clusters, a chain longer than its file,

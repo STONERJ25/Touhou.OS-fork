@@ -35,7 +35,7 @@ The loader (`EFI/BOOT/BOOTX64.EFI`) is replaced only with `--loader`: a loader t
 @ *watchdog*
     Started by init(8) on a trial start: waits _SECONDS_ (default 300) for `update confirm` and restarts the machine if it does not come.
 @ *pull* _URL_
-    Fetch an update instead of waiting for one: _URL_`manifest` is a list of files with their sizes and SHA-256, signed with the owner's ECDSA P-256 key (`tools/serve-update.py export` or `serve` on the development PC writes it). It is checked against the public key of this image (`/etc/update/pubkey`; an image without one pulls nothing) and against the number of the last pulled update (`update.iss`: an older manifest is refused, the same one is "nothing new"); then every file that differs from the installed one is fetched from _URL_`files/`, each within its size and checked against its hash, and only then is the set installed exactly as a push is, on trial. Exit status 0 when it installed or there was nothing new, 2 when the manifest or a file was refused, 1 when it could not run (no key, no server, the ESP).
+    Fetch an update instead of waiting for one: _URL_`manifest` is a list of files with their sizes and SHA-256, signed with the owner's ECDSA P-256 key (`tools/serve-update.py export` or `serve` on the development PC writes it). It is checked against the public key of this image (`/Hakurei/etc/update/pubkey`; an image without one pulls nothing) and against the number of the last pulled update (`update.iss`: an older manifest is refused, the same one is "nothing new"); then every file that differs from the installed one is fetched from _URL_`files/`, each within its size and checked against its hash, and only then is the set installed exactly as a push is, on trial. Exit status 0 when it installed or there was nothing new, 2 when the manifest or a file was refused, 1 when it could not run (no key, no server, the ESP).
 @ *auto*
     Started by init(8) when the kernel command line has `update.pull=`_URL_: on a trial start that a pull installed, `autoconfirm`; otherwise, after `update.pull.delay=` seconds (default 90), a pull, and again every `update.pull.interval=` seconds (default 21600; 0: once per start; at least 60). With `update.pull.then=poweroff` the machine switches itself off after a check that found nothing new and after a pulled update was confirmed. Nothing happens on a start that fell back to the previous files.
 @ *autoconfirm* [_SECONDS_]
@@ -68,7 +68,7 @@ The loader (`EFI/BOOT/BOOTX64.EFI`) is replaced only with `--loader`: a loader t
     The previous set that is kept (names, sizes, SHA-256), written by the push that kept it.
 @ update.iss
     The number of the last pulled manifest: written before a pull renames its first file, closed with `done` after the last, so that a power cut cannot make an older manifest acceptable.
-@ /etc/update/pubkey
+@ /Hakurei/etc/update/pubkey
     The public half of the key pulled updates must be signed with, put into the image when it is built.
 
 # SEE ALSO

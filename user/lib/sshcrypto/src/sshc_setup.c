@@ -1,6 +1,6 @@
 /*
  * From options to a connection description, once, for every client program: where the config files are, which names the options go by, what the defaults are.
- * Defaults are OpenSSH's: port 22, the local user's name, StrictHostKeyChecking ask, ~/.ssh/known_hosts then /etc/ssh/ssh_known_hosts, the identity
+ * Defaults are OpenSSH's: port 22, the local user's name, StrictHostKeyChecking ask, ~/.ssh/known_hosts then /Hakurei/etc/ssh/ssh_known_hosts, the identity
  * ~/.ssh/id_ed25519 (the only key type this client has), public key then keyboard-interactive then password, three password tries.
  */
 #include <sshc.h>
@@ -19,7 +19,7 @@ int sshc_load_configs(SshcConfig *cfg, const char *config_file, const char *host
     }
     char path[512];
     if (sshc_expand_path("~/.ssh/config", path, sizeof path, host, NULL, 22) && sshc_cfg_load(cfg, path, host, user, false, err, errcap) != 0) return -1;
-    return sshc_cfg_load(cfg, "/etc/ssh/ssh_config", host, user, false, err, errcap);
+    return sshc_cfg_load(cfg, "/Hakurei/etc/ssh/ssh_config", host, user, false, err, errcap);
 }
 
 char *sshc_split_userhost(char *s, const char **user) {
@@ -99,7 +99,7 @@ int sshc_login_setup(SshcSetup *s, const SshcConfig *cfg, const char *host, int 
         lg->known_hosts[lg->n_known_hosts] = s->kh[lg->n_known_hosts];
         lg->n_known_hosts++;
     }
-    const char *gkh = sshc_cfg_str(cfg, SSHC_O_GLOBALKNOWNHOSTS) ? sshc_cfg_str(cfg, SSHC_O_GLOBALKNOWNHOSTS) : "/etc/ssh/ssh_known_hosts";
+    const char *gkh = sshc_cfg_str(cfg, SSHC_O_GLOBALKNOWNHOSTS) ? sshc_cfg_str(cfg, SSHC_O_GLOBALKNOWNHOSTS) : "/Hakurei/etc/ssh/ssh_known_hosts";
     if (strcasecmp(gkh, "none") && lg->n_known_hosts < 4) {
         if (!sshc_expand_path(gkh, s->kh[lg->n_known_hosts], sizeof s->kh[0], host, user, (int)port)) { snprintf(s->err, sizeof s->err, "bad GlobalKnownHostsFile '%s'", gkh); return -1; }
         lg->known_hosts[lg->n_known_hosts] = s->kh[lg->n_known_hosts];

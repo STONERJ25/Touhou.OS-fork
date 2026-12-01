@@ -1,0 +1,20 @@
+sync_file_range, a written file: 0
+sync_file_range, every flag: 0
+sync_file_range, no flag: 0
+sync_file_range, a part of the file: 0
+sync_file_range, past its end: 0
+sync_file_range, an unknown flag: EINVAL
+sync_file_range, a negative offset: EINVAL
+sync_file_range, a negative length: EINVAL
+sync_file_range, a range past the largest offset: EINVAL
+sync_file_range, the largest offset to the end: 0
+sync_file_range, a read-only descriptor: 0
+sync_file_range, a file without a name: 0
+sync_file_range, a closed descriptor: EBADF
+sync_file_range, a closed descriptor and an unknown flag: EBADF
+sync_file_range, a directory: 0
+sync_file_range, a pipe: ESPIPE
+sync_file_range, a pipe and an unknown flag: EINVAL
+sync_file_range, a socket: ESPIPE
+sync_file_range, a character device: ESPIPE
+exit status: 0

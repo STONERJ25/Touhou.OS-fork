@@ -69,7 +69,7 @@ size_t blk_describe_fs(char *buf, size_t cap);                   /* text for /pr
  * nothing is mounted on /HumanVillage yet. storage_automount_busy() is true while a worker is still at work (usb_wait_settled() waits
  * for it). A volume that is mounted when its disk disappears keeps failing with -ENODEV (the FAT driver says so once in the log). */
 void storage_mount_boot_volumes(void);
-void storage_disk_added(BlockDev *disk);
+void storage_mount_outside_world(void);                 /* the Linux distribution's own volume, OUTSIDEWORLD, on /.boundary/OutsideWorld, its usr var opt srv etc bound on /usr ... (docs/UNIFIED_ROOT.md, phase 4) */void storage_disk_added(BlockDev *disk);
 bool storage_automount_busy(void);
 int  storage_tz_offset_minutes(const char *tz);         /* POSIX TZ string -> minutes east of UTC (standard time only); 0 if unusable */
 

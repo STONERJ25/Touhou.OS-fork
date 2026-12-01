@@ -87,7 +87,7 @@ static int run_pager(const char *pager, const char *title, const PtBuf *data) {
         const char *base = strrchr(pager, '/');
         base = base ? base + 1 : pager;
         if (strpbrk(pager, " \t")) {
-            execl("/bin/gapsh", "gapsh", "-c", pager, (char *)NULL);
+            execl("/ScarletDevilMansion/bin/gapsh", "gapsh", "-c", pager, (char *)NULL);
         } else if (!strcmp(base, "patchouli-pager") || !strcmp(base, "less") || !strcmp(base, "more")) {
             execlp(pager, pager, "-R", "--title", title, (char *)NULL);
         } else {

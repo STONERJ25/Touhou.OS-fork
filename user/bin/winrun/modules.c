@@ -81,7 +81,13 @@ WinModule *winrun_add_module(const PeImage *pe, uint64_t base, const char *path,
     WinModule *m = calloc(1, sizeof *m);
     if (!m) { snprintf(err, errlen, "out of memory"); return NULL; }
     snprintf(m->name, sizeof m->name, "%s", base_name(path));
-    m->path = strdup(path);
+    if (path[0] == '/') m->path = strdup(path);
+    else {                                                  /* phase 2: made absolute now, while the current directory is the one the name was meant in */
+        char cwd[1024], abs[2048];
+        if (!getcwd(cwd, sizeof cwd)) snprintf(cwd, sizeof cwd, "/");
+        snprintf(abs, sizeof abs, "%s%s%s", cwd, strcmp(cwd, "/") ? "/" : "", path[0] == '.' && path[1] == '/' ? path + 2 : path);
+        m->path = strdup(abs);
+    }
     m->base = base;
     m->size = pe->size_of_image;
     m->entry_rva = pe->entry_rva;
@@ -132,8 +138,8 @@ static WinModule *find_module(const char *name) {
 static int builtin_index(const char *name) {
     char want[80];
     norm_name(name, want, sizeof want);
-    for (int i = 0; win32_dlls[i].dll; i++) if (!strcasecmp(win32_dlls[i].dll, want)) return i;
-    return -1;
+    const Win32Dll *d = win32_dll_named(want);
+    return d ? (int)(d - win32_dlls) : -1;
 }
 
 /* ------------------------------------------------------------------ static TLS */
@@ -287,7 +293,9 @@ static char *find_in(const char *dir, const char *name) {
 static char *find_dll_file(const char *name) {
     char n[4096];
     snprintf(n, sizeof n, "%s", name);
-    for (char *p = n; *p; p++) if (*p == '\\') *p = '/';
+    int dev = 0;
+    if ((strchr(name, '\\') || strchr(name, '/') || (name[0] && name[1] == ':')) && (win_to_native(name, n, sizeof n, &dev) || dev))
+        return NULL;                                        /* phase 2: a path is a Windows path (C:\x\y.dll, ..\y.dll, /x/y.dll alike) */
     char *slash = strrchr(n, '/');
     char file[256];
     norm_name(n, file, sizeof file);
@@ -507,6 +515,7 @@ static WINAPI_ void *GetProcAddress(void *h, const char *name) {
         if (by_ordinal) { set_error(ERROR_INVALID_ORDINAL); return NULL; }
         void *p = win32_builtin(&win32_dlls[b], name);
         if (!p) set_error(ERROR_PROC_NOT_FOUND);
+        if (!p && winrun_verbose) fprintf(stderr, "winrun: GetProcAddress(%s, %s): not built in\n", win32_dlls[b].dll, name);
         return p;
     }
     WinModule *m = module_of_handle((uint64_t)h);
@@ -531,16 +540,41 @@ static WINAPI_ void *GetModuleHandleW(const uint16_t *name) {
     free(s);
     return h;
 }
+/* windows-console: GetModuleHandleEx. GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (4): the module that holds the address; otherwise by name. The reference count
+ * is not changed (FLAG_UNCHANGED_REFCOUNT, 2) or does not matter (FLAG_PIN, 1, and a module this process keeps anyway); a C runtime asks for "mscoree.dll"
+ * at exit and goes on without it. */
+static WINAPI_ int GetModuleHandleExA(uint32_t flags, const char *name, void **out) {
+    if (!out || (flags & ~7u)) { set_error(ERROR_INVALID_PARAMETER); return 0; }
+    *out = NULL;
+    if (flags & 4) {
+        WinModule *m = winrun_module_at((uint64_t)name);
+        if (!m) { set_error(ERROR_MOD_NOT_FOUND); return 0; }
+        *out = (void *)m->base;
+        return 1;
+    }
+    *out = GetModuleHandleA(name);
+    return *out != NULL;
+}
+static WINAPI_ int GetModuleHandleExW(uint32_t flags, const uint16_t *name, void **out) {
+    if (flags & 4 || !name) return GetModuleHandleExA(flags, (const char *)name, out);
+    char *s = narrow(name);
+    if (!s) { set_error(ERROR_INVALID_PARAMETER); return 0; }
+    int r = GetModuleHandleExA(flags, s, out);
+    free(s);
+    return r;
+}
 
-/* GetModuleFileName: the path the module was loaded from (the program's as it was given to winrun); too small a buffer gets the truncated name, its
- * size and ERROR_INSUFFICIENT_BUFFER */
-static const char *module_path(void *h) {
+/* GetModuleFileName: the Windows full path of the file the module was loaded from (phase 2: C:\tmp\win\x.exe for /tmp/win/x.exe, C:\Users\reimu\y.dll for
+ * /HumanVillage/reimu/y.dll); too small a buffer gets the truncated name, its size and ERROR_INSUFFICIENT_BUFFER */
+static const char *module_path(void *h, char *w, size_t n) {
     WinModule *m = h ? module_of_handle((uint64_t)h) : winrun_modules;
     if (!m) { set_error(ERROR_MOD_NOT_FOUND); return NULL; }
-    return m->path;
+    native_to_win(m->path, w, n);
+    return w;
 }
 static WINAPI_ uint32_t GetModuleFileNameA(void *h, char *buf, uint32_t size) {
-    const char *p = module_path(h);
+    char w[1024];
+    const char *p = module_path(h, w, sizeof w);
     if (!p) return 0;
     size_t n = strlen(p);
     if (!size) { set_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
@@ -550,7 +584,8 @@ static WINAPI_ uint32_t GetModuleFileNameA(void *h, char *buf, uint32_t size) {
     return (uint32_t)n;
 }
 static WINAPI_ uint32_t GetModuleFileNameW(void *h, uint16_t *buf, uint32_t size) {
-    const char *p = module_path(h);
+    char w[1024];
+    const char *p = module_path(h, w, sizeof w);
     if (!p) return 0;
     size_t n = strlen(p);                                   /* the paths winrun loads from are ASCII in practice: widened byte by byte */
     if (!size) { set_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
@@ -565,6 +600,6 @@ static WINAPI_ uint32_t GetModuleFileNameW(void *h, uint16_t *buf, uint32_t size
 #define X(f) { #f, (void *)f }
 const Win32Export modules_kernel32[] = {
     X(LoadLibraryA), X(LoadLibraryW), X(LoadLibraryExA), X(LoadLibraryExW), X(FreeLibrary), X(GetProcAddress), X(GetModuleHandleA), X(GetModuleHandleW),
-    X(GetModuleFileNameA), X(GetModuleFileNameW), X(DisableThreadLibraryCalls),
+    X(GetModuleFileNameA), X(GetModuleFileNameW), X(DisableThreadLibraryCalls), X(GetModuleHandleExA), X(GetModuleHandleExW),
     { NULL, NULL },
 };

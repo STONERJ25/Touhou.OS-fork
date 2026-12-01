@@ -23,12 +23,12 @@ static bool word_is(const char *s, const char *const *words) {
     return false;
 }
 
-/* The switch, in order: $HAKUREI_SOUNDS, the file /etc/hakurei/sounds ("on" or "off"), "nosounds" on the kernel command line. */
+/* The switch, in order: $HAKUREI_SOUNDS, the file /Hakurei/etc/hakurei/sounds ("on" or "off"), "nosounds" on the kernel command line. */
 bool audio_events_enabled(void) {
     static const char *const off[] = { "0", "off", "no", "false", NULL }, *const on[] = { "1", "on", "yes", "true", NULL };
     const char *env = getenv("HAKUREI_SOUNDS");
     if (env && *env) return !word_is(env, off);
-    int fd = open("/etc/hakurei/sounds", O_RDONLY);
+    int fd = open("/Hakurei/etc/hakurei/sounds", O_RDONLY);
     if (fd >= 0) {
         char buf[32];
         ssize_t n = read(fd, buf, sizeof buf - 1);

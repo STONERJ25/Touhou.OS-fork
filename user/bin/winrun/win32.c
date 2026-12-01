@@ -17,6 +17,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <utime.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include "winrun.h"
@@ -83,7 +84,10 @@ enum {
  * object (for DuplicateHandle of GetCurrentThread) and the link in the list of all TEBs (TlsAlloc clears a new slot in every thread). The main thread's TEB
  * is static; CreateThread allocates the others. */
 struct Obj;
-typedef struct TebExtra { struct Obj *self; uint8_t *next; int detached; void *seh_top; } TebExtra;   /* W4: detached (modules.c), seh_top (seh.c) */
+typedef struct TebExtra {
+    struct Obj *self; uint8_t *next; int detached; void *seh_top;      /* W4: detached (modules.c), seh_top (seh.c) */
+    uint64_t alt[2];                            /* windows-console: the alternate signal stack (seh.c) */
+} TebExtra;
 #define EXTRA(teb) ((TebExtra *)((teb) + TEB_SIZE))
 static uint8_t g_teb[TEB_SIZE + 4096] __attribute__((aligned(4096)));
 static uint8_t g_peb[PEB_SIZE] __attribute__((aligned(4096)));
@@ -112,10 +116,13 @@ static const char *g_image_path;
 /* The objects behind the handles. One lock (g_lock) guards the table and the state of every waitable object, and one condition variable (g_cond) is
  * broadcast whenever any of them changes: a waiter rechecks what it waits for. That is simple and correct; it wakes more threads than needed when many
  * wait on different objects, which a program with a handful of threads does not notice. */
-enum { OBJ_FILE = 1, OBJ_THREAD, OBJ_EVENT, OBJ_MUTEX, OBJ_SEMAPHORE };
+enum { OBJ_FILE = 1, OBJ_THREAD, OBJ_EVENT, OBJ_MUTEX, OBJ_SEMAPHORE, OBJ_DUMMY, OBJ_MAPPING };   /* windows-console: a token, a file mapping */
 typedef struct Obj {
     int kind, refs;
-    int fd;                                     /* OBJ_FILE */
+    int fd;                                     /* OBJ_FILE; OBJ_MAPPING: its own descriptor of the file (-1: memory only) */
+    char *path;                                 /* OBJ_FILE: the native path it was opened by (GetFinalPathNameByHandle), or NULL */
+    int delete_on_close;                        /* OBJ_FILE: FILE_FLAG_DELETE_ON_CLOSE or a delete disposition: the name goes with the last handle */
+    uint64_t map_size; DWORD map_prot;          /* OBJ_MAPPING */
     int signaled, manual;                       /* OBJ_EVENT; OBJ_THREAD: signaled once it ended */
     DWORD exit_code, tid; int suspended;        /* OBJ_THREAD */
     DWORD owner; int count;                     /* OBJ_MUTEX: the owning thread id and the recursion count */
@@ -133,6 +140,8 @@ uint8_t *win32_next_teb(uint8_t *teb) { return teb ? EXTRA(teb)->next : g_tebs; 
 uint8_t *win32_cur_teb(void) { return cur_teb(); }
 int *win32_detached(uint8_t *teb) { return &EXTRA(teb)->detached; }
 void **win32_seh_top(void) { return &EXTRA(cur_teb())->seh_top; }
+uint64_t *win32_alt_stack(void) { return EXTRA(cur_teb())->alt; }
+uint32_t *win32_last_error(void) { return (uint32_t *)(cur_teb() + TEB_LAST_ERROR); }
 static void wake_all(void) { if (g_waiters) pthread_cond_broadcast(&g_cond); }
 /* waits on g_cond (g_lock held) until woken or until the absolute CLOCK_REALTIME deadline (NULL: no deadline); 1 when the deadline passed */
 static int wait_until(const struct timespec *deadline) {
@@ -169,7 +178,9 @@ static HANDLE new_handle_locked(Obj *o) {
 }
 static void put_obj_locked(Obj *o) {
     if (--o->refs > 0 || (o >= g_std && o < g_std + 3)) return;
-    if (o->kind == OBJ_FILE) close(o->fd);
+    if ((o->kind == OBJ_FILE || o->kind == OBJ_MAPPING) && o->fd >= 0) close(o->fd);
+    if (o->kind == OBJ_FILE && o->delete_on_close && o->path) unlink(o->path);
+    free(o->path);
     free(o);
 }
 static int fd_of(HANDLE h) {
@@ -182,6 +193,7 @@ static int fd_of(HANDLE h) {
 static DWORD from_errno(int e) {
     switch (e) {
     case ENOENT: return ERROR_FILE_NOT_FOUND;
+    case ENOTUNIQ: return ERROR_FILE_NOT_FOUND;     /* phase 2: two names that differ only in case and no exact one (the kernel never guesses) */
     case ENOTDIR: return ERROR_PATH_NOT_FOUND;
     case EACCES: case EPERM: case EISDIR: return ERROR_ACCESS_DENIED;
     case EEXIST: return ERROR_FILE_EXISTS;
@@ -215,6 +227,7 @@ void win32_init(uint64_t image_base, const char *image_path, const char *cmdline
     /* the TEB and the PEB */
     PUT64(g_teb, TEB_STACK_BASE, stack_hi);
     PUT64(g_teb, TEB_STACK_LIMIT, stack_lo);
+    PUT64(g_teb, TEB_DEALLOCATION_STACK, stack_lo - WINRUN_STACK_GUARD - 4096);     /* winrun_stack_alloc's guard and last page */
     PUT64(g_teb, TEB_SELF, g_teb);
     PUT64(g_teb, TEB_PROCESS_ID, getpid());
     PUT64(g_teb, TEB_THREAD_ID, gettid());
@@ -242,6 +255,27 @@ void win32_init(uint64_t image_base, const char *image_path, const char *cmdline
 
 void *win32_teb(void) { return g_teb; }
 
+/* windows-console: a Windows thread's stack. Below the size bytes the thread may use lie WINRUN_STACK_GUARD bytes of guard and one more page, both without
+ * access: the first touch of the guard is STATUS_STACK_OVERFLOW (seh.c makes the guard usable, as Windows consumes its guard page, so that the exception
+ * can be dispatched on what is left), a touch of the last page ends the process. The pages arrive on first touch. Returns the usable bottom. */
+uint8_t *winrun_stack_alloc(size_t size) {
+    size_t below = WINRUN_STACK_GUARD + 4096;
+    uint8_t *m = mmap(NULL, size + below, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) return NULL;
+    mprotect(m, below, PROT_NONE);
+    return m + below;
+}
+void *win32_new_dummy(void) {
+    Obj *o = calloc(1, sizeof *o);
+    if (!o) { g_last_error = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+    o->kind = OBJ_DUMMY; o->refs = 1; o->fd = -1;
+    lock();
+    HANDLE h = new_handle_locked(o);
+    unlock();
+    if (!h) { free(o); g_last_error = ERROR_TOO_MANY_OPEN_FILES; }
+    return h;
+}
+
 /* ---------------------------------------------------------------- W0: process, standard handles, errors */
 
 static WINAPI void ExitProcess(DWORD code) {
@@ -250,19 +284,25 @@ static WINAPI void ExitProcess(DWORD code) {
     _exit((int)code);
 }
 
+/* windows-console: SetStdHandle may replace the three (a C runtime's freopen of stdout does) */
+static HANDLE g_stdh[3] = { (HANDLE)4, (HANDLE)8, (HANDLE)12 };
 static WINAPI HANDLE GetStdHandle(DWORD which) {
-    if (which == STD_INPUT_HANDLE) return handle_of(0);
-    if (which == STD_OUTPUT_HANDLE) return handle_of(1);
-    if (which == STD_ERROR_HANDLE) return handle_of(2);
+    if (which >= STD_ERROR_HANDLE && which <= STD_INPUT_HANDLE) return g_stdh[STD_INPUT_HANDLE - which];
     g_last_error = ERROR_INVALID_HANDLE;
     return INVALID_HANDLE_VALUE;
 }
+static WINAPI BOOL SetStdHandle(DWORD which, HANDLE h) {
+    if (which < STD_ERROR_HANDLE || which > STD_INPUT_HANDLE) { g_last_error = ERROR_INVALID_HANDLE; return FALSE; }
+    g_stdh[STD_INPUT_HANDLE - which] = h;
+    return TRUE;
+}
 
+static BOOL io_at(int fd, void *buf, DWORD n, DWORD *done, uint8_t *ov, int writing);
 static WINAPI BOOL WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *written, void *overlapped) {
     int fd = fd_of(h);
     if (written) *written = 0;
     if (fd < 0) { g_last_error = ERROR_INVALID_HANDLE; return FALSE; }
-    if (overlapped) { g_last_error = ERROR_INVALID_PARAMETER; return FALSE; }
+    if (overlapped) return io_at(fd, (void *)buf, n, written, overlapped, 1);
     DWORD done = 0;
     while (done < n) {
         long r = write(fd, (const char *)buf + done, n - done);
@@ -279,11 +319,27 @@ static WINAPI BOOL WriteConsoleA(HANDLE h, const void *buf, DWORD n, DWORD *writ
     return WriteFile(h, buf, n, written, NULL);
 }
 
+/* windows-console: an OVERLAPPED structure on a handle opened without FILE_FLAG_OVERLAPPED (all of winrun's) is a synchronous read or write at the offset it
+ * holds (Offset at +16, OffsetHigh at +20); afterwards the file position is past the bytes moved, and Internal/InternalHigh hold the status and the count.
+ * The LLVM tools read their input files this way. Reading past the end is ERROR_HANDLE_EOF (38) then, as Microsoft documents. */
+static BOOL io_at(int fd, void *buf, DWORD n, DWORD *done, uint8_t *ov, int writing) {
+    uint64_t off = (uint64_t)*(DWORD *)(ov + 16) | (uint64_t)*(DWORD *)(ov + 20) << 32;
+    if (lseek(fd, (long)off, SEEK_SET) < 0) { g_last_error = from_errno(errno); return FALSE; }
+    long r;
+    do r = writing ? write(fd, buf, n) : read(fd, buf, n); while (r < 0 && errno == EINTR);
+    if (r < 0) { g_last_error = from_errno(errno); return FALSE; }
+    if (done) *done = (DWORD)r;
+    PUT64(ov, 0, 0);
+    PUT64(ov, 8, r);
+    if (!writing && r == 0 && n) { PUT64(ov, 0, 0xC0000011u); g_last_error = 38; return FALSE; }      /* STATUS_END_OF_FILE, ERROR_HANDLE_EOF */
+    return TRUE;
+}
+
 static WINAPI BOOL ReadFile(HANDLE h, void *buf, DWORD n, DWORD *got, void *overlapped) {
     int fd = fd_of(h);
     if (got) *got = 0;
     if (fd < 0) { g_last_error = ERROR_INVALID_HANDLE; return FALSE; }
-    if (overlapped) { g_last_error = ERROR_INVALID_PARAMETER; return FALSE; }
+    if (overlapped) return io_at(fd, buf, n, got, overlapped, 0);
     long r;
     do r = read(fd, buf, n); while (r < 0 && errno == EINTR);
     if (r < 0) { g_last_error = from_errno(errno); return FALSE; }
@@ -381,8 +437,21 @@ static WINAPI void *HeapReAlloc(HANDLE heap, DWORD flags, void *mem, size_t n) {
 
 /* VirtualAlloc over the native mmap: a reservation and its commit are the same mapping here (the pages are zero and arrive on first touch either way).
  * VirtualFree(MEM_RELEASE) needs the size of the whole region, so the regions are remembered. */
-#define NREGIONS 256
+#define NREGIONS 4096
 static struct { uint64_t base, size; } g_region[NREGIONS];
+
+/* windows-console: a new region starts at a multiple of the allocation granularity, 64 KiB, as GetSystemInfo says and Windows does. Programs rely on it:
+ * the allocator built into the LLVM tools (rpmalloc) finds the 64 KiB span of a block by clearing the low 16 bits of its address. The native mmap
+ * aligns to pages only: map 60 KiB more and give back what lies before and after the aligned part. */
+static void *map_aligned(size_t size, int prot) {
+    size_t slack = 0x10000 - 0x1000;
+    uint8_t *m = mmap(NULL, size + slack, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) return MAP_FAILED;
+    uint8_t *a = (uint8_t *)(((uint64_t)m + 0xFFFF) & ~0xFFFFull);
+    if (a > m) munmap(m, (size_t)(a - m));
+    if (m + size + slack > a + size) munmap(a + size, (size_t)(m + size + slack - (a + size)));
+    return a;
+}
 
 static int prot_of(DWORD p) {
     switch (p & 0xFF) {
@@ -414,7 +483,7 @@ static WINAPI void *VirtualAlloc(void *addr, size_t size, DWORD type, DWORD prot
     for (int i = 0; i < NREGIONS && slot < 0; i++) if (!g_region[i].size) slot = i;
     if (slot < 0) { g_last_error = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     size = (size + 0xFFF) & ~(size_t)0xFFF;
-    void *p = mmap(NULL, size, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void *p = map_aligned(size, prot);
     if (p == MAP_FAILED) { g_last_error = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     g_region[slot].base = (uint64_t)p;
     g_region[slot].size = size;
@@ -442,8 +511,18 @@ static WINAPI BOOL VirtualFree(void *addr, size_t size, DWORD type) {
     return FALSE;
 }
 
+/* phase 2: Windows compares variable names without case (TEMP, temp, Temp): the exact name first, then the first one that differs only in case */
+static const char *env_lookup(const char *name) {
+    const char *v = getenv(name);
+    if (v || strchr(name, '=')) return v;
+    size_t n = strlen(name);
+    for (char **e = environ; *e; e++)
+        if (!strncasecmp(*e, name, n) && (*e)[n] == '=') return *e + n + 1;
+    return NULL;
+}
+
 static WINAPI DWORD GetEnvironmentVariableA(const char *name, char *buf, DWORD size) {
-    const char *v = name ? getenv(name) : NULL;
+    const char *v = name && *name ? env_lookup(name) : NULL;
     if (!v) { g_last_error = ERROR_ENVVAR_NOT_FOUND; return 0; }
     size_t n = strlen(v);
     if (!buf || n + 1 > size) return (DWORD)(n + 1);       /* too small: the size needed, counting the terminating NUL */
@@ -473,7 +552,7 @@ static WINAPI DWORD GetFileType(HANDLE h) {
     struct stat st;
     if (fd < 0 || fstat(fd, &st) < 0) { g_last_error = ERROR_INVALID_HANDLE; return FILE_TYPE_UNKNOWN; }
     g_last_error = ERROR_SUCCESS;                           /* FILE_TYPE_UNKNOWN with NO_ERROR means "known handle, unknown type" */
-    if (isatty(fd)) return FILE_TYPE_CHAR;
+    if (isatty(fd) || S_ISCHR(st.st_mode)) return FILE_TYPE_CHAR;      /* a terminal, NUL (/dev/null) and the other character devices */
     if (S_ISREG(st.st_mode)) return FILE_TYPE_DISK;
     if (S_ISFIFO(st.st_mode)) return FILE_TYPE_PIPE;
     return FILE_TYPE_UNKNOWN;
@@ -498,8 +577,50 @@ static int access_ok(const char *name) {
     return stat(name, &st) == 0;
 }
 
-static WINAPI HANDLE CreateFileA(const char *name, DWORD access, DWORD share, void *sa, DWORD disp, DWORD attrs, HANDLE tmpl) {
-    if (!name || disp < CREATE_NEW || disp > TRUNCATE_EXISTING) { g_last_error = ERROR_INVALID_PARAMETER; return INVALID_HANDLE_VALUE; }
+/* phase 2: a Windows path (C:\..., \..., relative, with / or \) to the native one; 0, or the Windows error with g_last_error set. A device name gives *dev. */
+static int to_native(const char *win, char *out, size_t n, int *dev) {
+    int d = WDEV_NONE;
+    uint32_t e = win ? win_to_native(win, out, n, &d) : ERROR_INVALID_PARAMETER;
+    if (e) { g_last_error = e; return -1; }
+    if (dev) *dev = d;
+    else if (d) { g_last_error = ERROR_FILE_NOT_FOUND; return -1; }       /* a call that takes no device */
+    return 0;
+}
+/* the Windows error of a failed native call on path: ENOENT says whether the directory or only the last name is missing */
+static DWORD path_error(int e, const char *native) { return e == ENOENT ? win_enoent(native) : from_errno(e); }
+
+/* the reserved device names (phase 2): NUL is /dev/null, CON, CONIN$ and CONOUT$ the terminal (CON is CONIN$ when it is opened only for reading), as on Windows
+ * whatever standard input and output are; PRN, AUX, COMn and LPTn are not there (ERROR_FILE_NOT_FOUND, as on a Windows 11 PC without such ports) */
+static int open_device(int dev, DWORD access) {
+    int fl = (access & GENERIC_READ) && (access & GENERIC_WRITE) ? O_RDWR : (access & GENERIC_WRITE) ? O_WRONLY : O_RDONLY;
+    if (dev == WDEV_CON) dev = (access & GENERIC_WRITE) ? WDEV_CONOUT : WDEV_CONIN;
+    int fd = -1;
+    if (dev == WDEV_NUL) fd = open("/dev/null", fl);
+    else if (dev == WDEV_CONIN || dev == WDEV_CONOUT) {
+        fd = open("/dev/tty", fl);
+        if (fd < 0) fd = dup(dev == WDEV_CONIN ? 0 : 1);                /* no terminal of its own: the standard handles */
+    } else errno = ENOENT;
+    return fd;
+}
+
+static WINAPI HANDLE CreateFileA(const char *wname, DWORD access, DWORD share, void *sa, DWORD disp, DWORD attrs, HANDLE tmpl) {
+    if (!wname || disp < CREATE_NEW || disp > TRUNCATE_EXISTING) { g_last_error = ERROR_INVALID_PARAMETER; return INVALID_HANDLE_VALUE; }
+    char name[1024];
+    int dev;
+    if (to_native(wname, name, sizeof name, &dev)) return INVALID_HANDLE_VALUE;
+    if (dev) {
+        int fd = open_device(dev, access);
+        if (fd < 0) { g_last_error = ERROR_FILE_NOT_FOUND; return INVALID_HANDLE_VALUE; }
+        Obj *o = calloc(1, sizeof *o);
+        if (!o) { close(fd); g_last_error = ERROR_NOT_ENOUGH_MEMORY; return INVALID_HANDLE_VALUE; }
+        o->kind = OBJ_FILE; o->refs = 1; o->fd = fd;
+        lock();
+        HANDLE h = new_handle_locked(o);
+        unlock();
+        if (!h) { close(fd); free(o); g_last_error = ERROR_TOO_MANY_OPEN_FILES; return INVALID_HANDLE_VALUE; }
+        g_last_error = ERROR_SUCCESS;
+        return h;
+    }
     int fl = (access & GENERIC_READ) && (access & GENERIC_WRITE) ? O_RDWR : (access & GENERIC_WRITE) ? O_WRONLY : O_RDONLY;
     int existed = access_ok(name);
     switch (disp) {
@@ -511,12 +632,14 @@ static WINAPI HANDLE CreateFileA(const char *name, DWORD access, DWORD share, vo
     Obj *o = calloc(1, sizeof *o);
     if (!o) { g_last_error = ERROR_NOT_ENOUGH_MEMORY; return INVALID_HANDLE_VALUE; }
     int fd = open(name, fl, 0644);
-    if (fd < 0) { free(o); g_last_error = from_errno(errno); return INVALID_HANDLE_VALUE; }
+    if (fd < 0) { int e = errno; free(o); g_last_error = path_error(e, name); return INVALID_HANDLE_VALUE; }
     o->kind = OBJ_FILE; o->refs = 1; o->fd = fd;
+    o->path = strdup(name);
+    o->delete_on_close = (attrs & 0x04000000u) != 0;      /* FILE_FLAG_DELETE_ON_CLOSE */
     lock();
     HANDLE h = new_handle_locked(o);
     unlock();
-    if (!h) { close(fd); free(o); g_last_error = ERROR_TOO_MANY_OPEN_FILES; return INVALID_HANDLE_VALUE; }
+    if (!h) { close(fd); free(o->path); free(o); g_last_error = ERROR_TOO_MANY_OPEN_FILES; return INVALID_HANDLE_VALUE; }
     /* CREATE_ALWAYS and OPEN_ALWAYS succeed on an existing file and say so through the last error */
     g_last_error = (existed && (disp == CREATE_ALWAYS || disp == OPEN_ALWAYS)) ? ERROR_ALREADY_EXISTS : ERROR_SUCCESS;
     return h;
@@ -527,7 +650,7 @@ static WINAPI HANDLE CreateFileA(const char *name, DWORD access, DWORD share, vo
 static WINAPI BOOL CloseHandle(HANDLE h) {
     lock();
     Obj *o = obj_locked(h);
-    if (!o || o->kind > OBJ_SEMAPHORE) { unlock(); g_last_error = ERROR_INVALID_HANDLE; return FALSE; }     /* a search handle needs FindClose */
+    if (!o || o->kind > OBJ_MAPPING) { unlock(); g_last_error = ERROR_INVALID_HANDLE; return FALSE; }       /* a search handle needs FindClose */
     g_obj[slot_of(h)] = NULL;
     put_obj_locked(o);
     unlock();
@@ -658,37 +781,114 @@ static WINAPI BOOL SetFilePointerEx(HANDLE h, int64_t dist, int64_t *newpos, DWO
     return TRUE;
 }
 
-static WINAPI DWORD GetFileAttributesA(const char *name) {
+/* the attributes of a native file: FILE_ATTRIBUTE_DIRECTORY, or FILE_ATTRIBUTE_ARCHIVE (what Windows reports for an ordinary new file), READONLY without a
+ * write bit, and (phase 2) HIDDEN for a name that begins with a dot */
+static DWORD attributes_of(const struct stat *st, const char *native) {
+    const char *base = strrchr(native, '/');
+    base = base ? base + 1 : native;
+    int hidden = base[0] == '.' && strcmp(base, ".") && strcmp(base, "..");
+    return (S_ISDIR(st->st_mode) ? 0x10 : 0x20) | (st->st_mode & 0200 ? 0 : 0x01) | (hidden ? 0x02 : 0);
+}
+static WINAPI DWORD GetFileAttributesA(const char *wname) {
+    char name[1024];
+    int dev;
     struct stat st;
-    if (!name || stat(name, &st) < 0) { g_last_error = name ? from_errno(errno) : ERROR_INVALID_PARAMETER; return INVALID_FILE_ATTRIBUTES; }
-    /* FILE_ATTRIBUTE_DIRECTORY, or FILE_ATTRIBUTE_ARCHIVE (what Windows reports for an ordinary new file), plus READONLY without a write bit */
-    return (S_ISDIR(st.st_mode) ? 0x10 : 0x20) | (st.st_mode & 0200 ? 0 : 0x01);
+    if (to_native(wname, name, sizeof name, &dev)) return INVALID_FILE_ATTRIBUTES;
+    if (dev) {                                              /* NUL and the console are there (FILE_ATTRIBUTE_ARCHIVE, as Windows 11 says), the ports are not */
+        if (dev == WDEV_OTHER) { g_last_error = ERROR_FILE_NOT_FOUND; return INVALID_FILE_ATTRIBUTES; }
+        return 0x20;
+    }
+    if (stat(name, &st) < 0) { g_last_error = path_error(errno, name); return INVALID_FILE_ATTRIBUTES; }
+    return attributes_of(&st, name);
 }
-static WINAPI BOOL DeleteFileA(const char *name) {
-    if (unlink(name) < 0) { g_last_error = from_errno(errno); return FALSE; }
+static WINAPI BOOL DeleteFileA(const char *wname) {
+    char name[1024];
+    if (to_native(wname, name, sizeof name, NULL)) return FALSE;
+    if (unlink(name) < 0) { g_last_error = path_error(errno, name); return FALSE; }
     return TRUE;
 }
-static WINAPI BOOL CreateDirectoryA(const char *name, void *sa) {
-    if (mkdir(name, 0755) < 0) { g_last_error = errno == EEXIST ? ERROR_ALREADY_EXISTS : from_errno(errno); return FALSE; }
+static WINAPI BOOL CreateDirectoryA(const char *wname, void *sa) {
+    char name[1024];
+    if (to_native(wname, name, sizeof name, NULL)) return FALSE;
+    if (mkdir(name, 0755) < 0) { g_last_error = errno == EEXIST ? ERROR_ALREADY_EXISTS : path_error(errno, name); return FALSE; }
     return TRUE;
 }
-static WINAPI BOOL RemoveDirectoryA(const char *name) {
-    if (rmdir(name) < 0) { g_last_error = from_errno(errno); return FALSE; }
+static WINAPI BOOL RemoveDirectoryA(const char *wname) {
+    char name[1024];
+    if (to_native(wname, name, sizeof name, NULL)) return FALSE;
+    if (rmdir(name) < 0) { g_last_error = path_error(errno, name); return FALSE; }
     return TRUE;
 }
+/* phase 2: the current directory as a Windows path (C:\Users\reimu for /HumanVillage/reimu) */
 static WINAPI DWORD GetCurrentDirectoryA(DWORD size, char *buf) {
-    char tmp[4096];
+    char tmp[4096], w[4096];
     if (!getcwd(tmp, sizeof tmp)) { g_last_error = from_errno(errno); return 0; }
-    size_t n = strlen(tmp);
+    native_to_win(tmp, w, sizeof w);
+    size_t n = strlen(w);
     if (!buf || n + 1 > size) return (DWORD)(n + 1);       /* too small: the size needed with the NUL */
-    memcpy(buf, tmp, n + 1);
+    memcpy(buf, w, n + 1);
     return (DWORD)n;
 }
+static WINAPI BOOL SetCurrentDirectoryA(const char *wname) {
+    char name[1024];
+    if (to_native(wname, name, sizeof name, NULL)) return FALSE;
+    if (chdir(name) < 0) { g_last_error = errno == ENOTDIR ? 267 /* ERROR_DIRECTORY */ : path_error(errno, name); return FALSE; }
+    return TRUE;
+}
+/* MoveFile and MoveFileEx (phase 2): rename(2) with Windows' rules: an existing target is ERROR_ALREADY_EXISTS unless MOVEFILE_REPLACE_EXISTING (1), and never a
+ * directory; another volume is ERROR_NOT_SAME_DEVICE (MOVEFILE_COPY_ALLOWED is not done). A move whose target is the same file in another case (b.txt to B.TXT)
+ * changes the case: the kernel's lookup for this process would find the existing name for the target, so the file goes through a temporary name in its
+ * directory first. The other flags (MOVEFILE_WRITE_THROUGH ...) change nothing here; a NULL target (MOVEFILE_DELAY_UNTIL_REBOOT) is not done. */
+#define MOVEFILE_REPLACE_EXISTING 1
+static WINAPI BOOL MoveFileExA(const char *wfrom, const char *wto, DWORD flags) {
+    char from[1024], to[1024];
+    if (!wfrom || !wto) { g_last_error = ERROR_INVALID_PARAMETER; return FALSE; }
+    if (to_native(wfrom, from, sizeof from, NULL) || to_native(wto, to, sizeof to, NULL)) return FALSE;
+    struct stat sf, st;
+    if (lstat(from, &sf) < 0) { g_last_error = path_error(errno, from); return FALSE; }
+    if (lstat(to, &st) == 0) {
+        if (sf.st_ino == st.st_ino && sf.st_dev == st.st_dev) {       /* the same file: perhaps only the case of its name changes */
+            const char *bf = strrchr(from, '/'), *bt = strrchr(to, '/');
+            bf = bf ? bf + 1 : from;
+            bt = bt ? bt + 1 : to;
+            if (!strcmp(bf, bt)) return TRUE;
+            char tmp[1100];
+            snprintf(tmp, sizeof tmp, "%.*s.winrun-move-%d", (int)(bf - from), from, (int)getpid());
+            if (rename(from, tmp) < 0) { g_last_error = from_errno(errno); return FALSE; }
+            if (rename(tmp, to) < 0) { int e = errno; rename(tmp, from); g_last_error = from_errno(e); return FALSE; }
+            return TRUE;
+        }
+        if (!(flags & MOVEFILE_REPLACE_EXISTING)) { g_last_error = ERROR_ALREADY_EXISTS; return FALSE; }
+        if (S_ISDIR(st.st_mode)) { g_last_error = ERROR_ACCESS_DENIED; return FALSE; }
+    }
+    if (rename(from, to) < 0) { g_last_error = errno == EXDEV ? 17 /* ERROR_NOT_SAME_DEVICE */ : path_error(errno, to); return FALSE; }
+    return TRUE;
+}
+static WINAPI BOOL MoveFileA(const char *from, const char *to) { return MoveFileExA(from, to, 0); }
+static char *utf8_of(const WCHAR *w);
+static WINAPI BOOL MoveFileExW(const WCHAR *from, const WCHAR *to, DWORD flags) {
+    char *a = utf8_of(from), *b = utf8_of(to);
+    BOOL r = a && b ? MoveFileExA(a, b, flags) : (g_last_error = ERROR_INVALID_PARAMETER, FALSE);
+    free(a);
+    free(b);
+    return r;
+}
+static WINAPI BOOL MoveFileW(const WCHAR *from, const WCHAR *to) { return MoveFileExW(from, to, 0); }
+
+/* GetWindowsDirectory and GetSystemDirectory (phase 2): C:\Windows and C:\Windows\system32, spelt as Windows 11 spells them */
+static DWORD copy_out(const char *s, char *buf, DWORD size) {
+    size_t n = strlen(s);
+    if (!buf || n + 1 > size) return (DWORD)(n + 1);
+    memcpy(buf, s, n + 1);
+    return (DWORD)n;
+}
+static WINAPI DWORD GetWindowsDirectoryA(char *buf, DWORD size) { return copy_out("C:\\Windows", buf, size); }
+static WINAPI DWORD GetSystemDirectoryA(char *buf, DWORD size) { return copy_out("C:\\Windows\\system32", buf, size); }
 
 /* MultiByteToWideChar and WideCharToMultiByte for CP_UTF8 (65001) and, as UTF-8 too, CP_ACP (0): a length of -1 means "up to and with the NUL"; an output size
  * of 0 asks for the size needed; too small an output is 0 and ERROR_INSUFFICIENT_BUFFER. Invalid UTF-8 becomes U+FFFD. */
 static WINAPI int MultiByteToWideChar(DWORD cp, DWORD flags, const char *src, int srclen, WCHAR *dst, int dstlen) {
-    if (!src || (cp != 65001 && cp != 0) || dstlen < 0) { g_last_error = ERROR_INVALID_PARAMETER; return 0; }
+    if (!src || (cp != 65001 && cp > 3) || dstlen < 0) { g_last_error = ERROR_INVALID_PARAMETER; return 0; }
     size_t n = srclen < 0 ? strlen(src) + 1 : (size_t)srclen;
     const unsigned char *s = (const unsigned char *)src;
     int o = 0;
@@ -711,7 +911,7 @@ static WINAPI int MultiByteToWideChar(DWORD cp, DWORD flags, const char *src, in
     return o;
 }
 static WINAPI int WideCharToMultiByte(DWORD cp, DWORD flags, const WCHAR *src, int srclen, char *dst, int dstlen, const char *defchar, BOOL *useddef) {
-    if (!src || (cp != 65001 && cp != 0) || dstlen < 0) { g_last_error = ERROR_INVALID_PARAMETER; return 0; }
+    if (!src || (cp != 65001 && cp > 3) || dstlen < 0) { g_last_error = ERROR_INVALID_PARAMETER; return 0; }
     size_t n = 0;
     if (srclen < 0) { while (src[n]) n++; n++; } else n = (size_t)srclen;
     if (useddef) *useddef = FALSE;
@@ -754,7 +954,9 @@ typedef struct { Obj *obj; uint8_t *teb; ThreadProc fn; void *param; uint8_t *st
  * process running while other threads do, as on Windows. */
 static __attribute__((noreturn)) void thread_finish(DWORD code) {
     uint8_t *me = cur_teb();
+    winrun_fls_thread_exit();                  /* windows-console: the FLS callbacks of its values (crt.c; already done when the start routine returned) */
     winrun_thread_detach();                    /* W4: DLL_THREAD_DETACH (once: a thread that returned did it on its Windows stack already) */
+    winrun_seh_thread_exit();                  /* windows-console: its alternate signal stack goes */
     void **tls = *(void ***)(me + TEB_TLS_POINTER);
     PUT64(me, TEB_TLS_POINTER, 0);
     winrun_tls_array_free(tls);
@@ -772,6 +974,7 @@ typedef struct { ThreadProc fn; void *param; } ThreadBody;
 static WINAPI DWORD thread_body(ThreadBody *b) {
     winrun_thread_attach();
     DWORD code = b->fn(b->param);
+    winrun_fls_thread_exit();
     winrun_thread_detach();
     return code;
 }
@@ -781,6 +984,7 @@ static void *thread_main(void *arg) {
     uint8_t *teb = ts->teb;
     PUT64(teb, TEB_THREAD_ID, gettid());
     if (g_gs_ok) gap_set_gsbase(teb);         /* the new thread inherited its creator's base: point it at its own TEB before any Windows code runs */
+    winrun_seh_thread_init();                  /* windows-console: its alternate signal stack (a stack overflow is still an exception) */
     lock();
     ts->obj->tid = (DWORD)gettid();
     wake_all();                                /* CreateThread waits for the id */
@@ -797,12 +1001,12 @@ static WINAPI HANDLE CreateThread(void *sa, size_t stack_size, ThreadProc fn, vo
     if (!g_gs_ok) { g_last_error = ERROR_NOT_SUPPORTED; return NULL; }     /* a second thread needs a TEB of its own behind gs: */
     /* the stack: what the caller asks for (rounded up to whole pages, at least 64 KiB), 1 MiB by default like the main thread's */
     size_t size = stack_size ? (stack_size + 0xFFFF) & ~(size_t)0xFFFF : (size_t)1 << 20;
-    uint8_t *stack = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint8_t *stack = winrun_stack_alloc(size);     /* windows-console: with its guard (STATUS_STACK_OVERFLOW) */
     uint8_t *teb = aligned_alloc(4096, TEB_SIZE + 4096);
     Obj *o = calloc(1, sizeof *o);
     ThreadStart *ts = malloc(sizeof *ts);
-    if (stack == MAP_FAILED || !teb || !o || !ts) {
-        if (stack != MAP_FAILED) munmap(stack, size);
+    if (!stack || !teb || !o || !ts) {
+        if (stack) munmap(stack - WINRUN_STACK_GUARD - 4096, size + WINRUN_STACK_GUARD + 4096);
         free(teb); free(o); free(ts);
         g_last_error = ERROR_NOT_ENOUGH_MEMORY;
         return NULL;
@@ -811,6 +1015,7 @@ static WINAPI HANDLE CreateThread(void *sa, size_t stack_size, ThreadProc fn, vo
     uint8_t *mine = cur_teb();
     PUT64(teb, TEB_STACK_BASE, stack + size);
     PUT64(teb, TEB_STACK_LIMIT, stack);
+    PUT64(teb, TEB_DEALLOCATION_STACK, stack - WINRUN_STACK_GUARD - 4096);
     PUT64(teb, TEB_SELF, teb);
     PUT64(teb, TEB_PROCESS_ID, getpid());
     PUT64(teb, TEB_PEB, g_peb);
@@ -820,7 +1025,7 @@ static WINAPI HANDLE CreateThread(void *sa, size_t stack_size, ThreadProc fn, vo
     *ts = (ThreadStart){ o, teb, fn, param, stack, size };
     lock();
     HANDLE h = new_handle_locked(o);
-    if (!h) { unlock(); munmap(stack, size); free(teb); free(o); free(ts); g_last_error = ERROR_TOO_MANY_OPEN_FILES; return NULL; }
+    if (!h) { unlock(); munmap(stack - WINRUN_STACK_GUARD - 4096, size + WINRUN_STACK_GUARD + 4096); free(teb); free(o); free(ts); g_last_error = ERROR_TOO_MANY_OPEN_FILES; return NULL; }
     PUT64(teb, TEB_TLS_POINTER, winrun_tls_array_new());      /* W4: its own copy of every module's TLS, made under the lock a DLL's load takes too */
     EXTRA(teb)->self = o;
     EXTRA(teb)->next = g_tebs;
@@ -837,7 +1042,7 @@ static WINAPI HANDLE CreateThread(void *sa, size_t stack_size, ThreadProc fn, vo
         for (uint8_t **p = &g_tebs; *p; p = &EXTRA(*p)->next) if (*p == teb) { *p = EXTRA(teb)->next; break; }
         unlock();
         winrun_tls_array_free(*(void ***)(teb + TEB_TLS_POINTER));
-        munmap(stack, size); free(teb); free(o); free(ts);
+        munmap(stack - WINRUN_STACK_GUARD - 4096, size + WINRUN_STACK_GUARD + 4096); free(teb); free(o); free(ts);
         g_last_error = ERROR_NOT_ENOUGH_MEMORY;
         return NULL;
     }
@@ -1219,74 +1424,85 @@ static WINAPI BOOL WriteConsoleW(HANDLE h, const WCHAR *buf, DWORD n, DWORD *wri
     return r;
 }
 
-/* GetFullPathNameA: an absolute path stays as it is, a relative one is put after the current directory. "." and ".." are not folded (a known gap). */
+/* GetFullPathName (phase 2): Windows' rules, in paths.c win_full_path: the Windows full path, "." and ".." folded, trailing periods and spaces, a bare reserved
+ * name as the device \\.\NAME (file part NULL, as Windows 11 has it) */
 static WINAPI DWORD GetFullPathNameA(const char *name, DWORD size, char *buf, char **filepart) {
-    if (!name || !*name) { g_last_error = ERROR_INVALID_PARAMETER; return 0; }
-    char tmp[4096];
-    if (name[0] == '/' || name[0] == '\\') snprintf(tmp, sizeof tmp, "%s", name);
-    else {
-        if (!getcwd(tmp, sizeof tmp - 1)) { g_last_error = from_errno(errno); return 0; }
-        size_t l = strlen(tmp);
-        snprintf(tmp + l, sizeof tmp - l, "%s%s", l && tmp[l - 1] == '/' ? "" : "/", name);
-    }
-    size_t n = strlen(tmp);
+    char full[4096], *part = NULL;
+    int dev;
+    uint32_t e = name ? win_full_path(name, full, sizeof full, &part, &dev) : ERROR_INVALID_PARAMETER;
+    if (e) { g_last_error = e; return 0; }
+    size_t n = strlen(full);
     if (!buf || n + 1 > size) return (DWORD)(n + 1);
-    memcpy(buf, tmp, n + 1);
-    if (filepart) {
-        char *s = strrchr(buf, '/');
-        *filepart = s && s[1] ? s + 1 : NULL;
-    }
+    memcpy(buf, full, n + 1);
+    if (filepart) *filepart = part ? buf + (part - full) : NULL;
     return (DWORD)n;
+}
+/* a UTF-8 result into a UTF-16 buffer of size units with the Windows size rules: the length without the NUL, or the size needed with it */
+static DWORD wide_out(const char *s, WCHAR *buf, DWORD size) {
+    int need = MultiByteToWideChar(65001, 0, s, -1, NULL, 0);
+    if (!buf || (DWORD)need > size) return (DWORD)need;
+    return (DWORD)wide_into(s, buf, (int)size);
 }
 static WINAPI DWORD GetFullPathNameW(const WCHAR *name, DWORD size, WCHAR *buf, WCHAR **filepart) {
-    char *s = utf8_of(name), out[4096];
+    char *s = utf8_of(name), out[4096], *part = NULL;
+    int dev;
     if (!s) { g_last_error = ERROR_INVALID_PARAMETER; return 0; }
-    DWORD n = GetFullPathNameA(s, sizeof out, out, NULL);
+    uint32_t e = win_full_path(s, out, sizeof out, &part, &dev);
     free(s);
-    if (!n) return 0;
-    int need = MultiByteToWideChar(65001, 0, out, -1, NULL, 0);
-    if (!buf || (DWORD)need > size) return (DWORD)need;
-    wide_into(out, buf, (int)size);
-    if (filepart) {
+    if (e) { g_last_error = e; return 0; }
+    DWORD n = wide_out(out, buf, size);
+    if (buf && n < size && filepart) {
         WCHAR *last = NULL;
-        for (WCHAR *p = buf; *p; p++) if (*p == '/') last = p;
-        *filepart = last && last[1] ? last + 1 : NULL;
+        for (WCHAR *p = buf; *p; p++) if (*p == '\\') last = p;
+        *filepart = part && last ? last + 1 : NULL;
     }
-    return (DWORD)need - 1;
+    return n;
 }
-/* GetTempPath: $TMP, $TEMP, or /tmp, always with the separator at the end */
+/* GetTempPath: %TMP%, %TEMP% (both <profile>\AppData\Local\Temp since phase 2), %USERPROFILE%, C:\Windows; always with a backslash at the end */
 static WINAPI DWORD GetTempPathA(DWORD size, char *buf) {
-    const char *t = getenv("TMP");
-    if (!t || !*t) t = getenv("TEMP");
-    if (!t || !*t) t = "/tmp";
-    char tmp[4096];
+    const char *t = env_lookup("TMP");
+    if (!t || !*t) t = env_lookup("TEMP");
+    if (!t || !*t) t = env_lookup("USERPROFILE");
+    if (!t || !*t) t = "C:\\Windows";
+    char w[4096], tmp[4096];
+    if (t[0] == '/') { native_to_win(t, w, sizeof w); t = w; }                     /* a native path someone put there */
     size_t l = strlen(t);
-    snprintf(tmp, sizeof tmp, "%s%s", t, l && t[l - 1] == '/' ? "" : "/");
-    size_t n = strlen(tmp);
-    if (!buf || n + 1 > size) return (DWORD)(n + 1);
-    memcpy(buf, tmp, n + 1);
-    return (DWORD)n;
+    snprintf(tmp, sizeof tmp, "%s%s", t, l && (t[l - 1] == '\\' || t[l - 1] == '/') ? "" : "\\");
+    return copy_out(tmp, buf, size);
 }
 static WINAPI DWORD GetTempPathW(DWORD size, WCHAR *buf) {
     char tmp[4096];
     if (!GetTempPathA(sizeof tmp, tmp)) return 0;
-    int need = MultiByteToWideChar(65001, 0, tmp, -1, NULL, 0);
-    if (!buf || (DWORD)need > size) return (DWORD)need;
-    return (DWORD)wide_into(tmp, buf, (int)size);
+    return wide_out(tmp, buf, size);
 }
 static WINAPI DWORD GetCurrentDirectoryW(DWORD size, WCHAR *buf) {
     char tmp[4096];
-    if (!getcwd(tmp, sizeof tmp)) { g_last_error = from_errno(errno); return 0; }
-    int need = MultiByteToWideChar(65001, 0, tmp, -1, NULL, 0);
-    if (!buf || (DWORD)need > size) return (DWORD)need;
-    return (DWORD)wide_into(tmp, buf, (int)size);
+    if (!GetCurrentDirectoryA(sizeof tmp, tmp)) return 0;
+    return wide_out(tmp, buf, size);
+}
+static WINAPI BOOL SetCurrentDirectoryW(const WCHAR *name) {
+    char *s = utf8_of(name);
+    if (!s) { g_last_error = ERROR_INVALID_PARAMETER; return FALSE; }
+    BOOL r = SetCurrentDirectoryA(s);
+    free(s);
+    return r;
+}
+static WINAPI DWORD GetWindowsDirectoryW(WCHAR *buf, DWORD size) { return wide_out("C:\\Windows", buf, size); }
+static WINAPI DWORD GetSystemDirectoryW(WCHAR *buf, DWORD size) { return wide_out("C:\\Windows\\system32", buf, size); }
+static WINAPI DWORD GetEnvironmentVariableW(const WCHAR *name, WCHAR *buf, DWORD size) {
+    char *s = utf8_of(name);
+    if (!s) { g_last_error = ERROR_INVALID_PARAMETER; return 0; }
+    const char *v = *s ? env_lookup(s) : NULL;
+    free(s);
+    if (!v) { g_last_error = ERROR_ENVVAR_NOT_FOUND; return 0; }
+    return wide_out(v, buf, size);
 }
 
 /* FindFirstFile / FindNextFile / FindClose: the pattern's directory part is opened with opendir, and the last component is matched against each name
  * with * and ? (ASCII letters without case, as on NTFS). "." and ".." come as readdir gives them. The handle is an object of its own kind in the one
  * handle table (FindClose, not CloseHandle, ends it; CloseHandle refuses it as on Windows). WIN32_FIND_DATA (Microsoft Learn): attributes, three
  * FILETIMEs, the size high and low, two reserved DWORDs, cFileName[260] at 44, cAlternateFileName[14]. Only the write time is filled. */
-typedef struct { DIR *dir; char *dirpath; char *pat; } FindState;
+typedef struct { DIR *dir; char *dirpath; char *pat; int root, virt; } FindState;      /* root: C:\ (phase 2), virt: the next redirection to list there */
 static int lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
 static int wild_match(const char *p, const char *s) {
     if (!*p) return !*s;
@@ -1295,20 +1511,35 @@ static int wild_match(const char *p, const char *s) {
     if (*p != '?' && lower((unsigned char)*p) != lower((unsigned char)*s)) return 0;
     return wild_match(p + 1, s + 1);
 }
-/* the next matching entry into the A-shaped fields: 1, or 0 when there is none */
+/* the next matching entry into the A-shaped fields: 1, or 0 when there is none. Phase 2: every name as Windows shows it (the private-use mapping of the names
+ * Windows cannot write, matched against the pattern in that form), hidden when it begins with a dot; C:\ has no "." and "..", and after its own entries it
+ * lists the redirections (Users, Windows, ProgramData, Program Files, Program Files (x86)) whose places exist. */
 static int find_next(FindState *f, DWORD *attrs, uint64_t *mtime, uint64_t *fsize, char *name) {
     struct dirent *e;
+    char wname[1024];
     while ((e = readdir(f->dir))) {
+        if (f->root && (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))) continue;
+        win_name_of(e->d_name, wname, sizeof wname);
         /* "*.*" matches every name, with or without a dot, as on Windows */
-        if (!wild_match(f->pat, e->d_name) && strcmp(f->pat, "*.*")) continue;
+        if (!wild_match(f->pat, wname) && strcmp(f->pat, "*.*")) continue;
         char full[4096];
         snprintf(full, sizeof full, "%s/%s", f->dirpath, e->d_name);
         struct stat st;
         if (stat(full, &st) < 0) memset(&st, 0, sizeof st);
-        *attrs = (S_ISDIR(st.st_mode) ? 0x10 : 0x20) | (st.st_mode & 0200 ? 0 : 0x01);
+        *attrs = attributes_of(&st, full);
         *mtime = ((uint64_t)st.st_mtime + 11644473600ull) * 10000000ull;
         *fsize = (uint64_t)st.st_size;
-        snprintf(name, 256, "%s", e->d_name);
+        snprintf(name, 256, "%s", wname);
+        return 1;
+    }
+    while (f->root && f->virt < win_redirects()) {
+        const char *native, *w = win_redirect(f->virt++, &native);
+        struct stat st;
+        if (stat(native, &st) < 0 || !S_ISDIR(st.st_mode) || (!wild_match(f->pat, w) && strcmp(f->pat, "*.*"))) continue;
+        *attrs = 0x10;
+        *mtime = ((uint64_t)st.st_mtime + 11644473600ull) * 10000000ull;
+        *fsize = 0;
+        snprintf(name, 256, "%s", w);
         return 1;
     }
     return 0;
@@ -1334,11 +1565,25 @@ static HANDLE find_first(const char *pattern, uint8_t *fd, int wide) {
     FindState *f = calloc(1, sizeof *f);
     char *copy = strdup(pattern);
     if (!f || !copy) { free(f); free(copy); g_last_error = ERROR_NOT_ENOUGH_MEMORY; return INVALID_HANDLE_VALUE; }
-    for (char *p = copy; *p; p++) if (*p == '\\') *p = '/';
-    char *slash = strrchr(copy, '/');
-    if (slash) { *slash = 0; f->dirpath = strdup(slash == copy ? "/" : copy); f->pat = strdup(slash + 1); }
-    else { f->dirpath = strdup("."); f->pat = strdup(copy); }
+    /* phase 2: the directory part is a Windows path (C:\x\*.txt, \x\*, x\*, C:*, with / or \), the name part a pattern of Windows names */
+    char *slash = NULL;
+    for (char *p = copy; *p; p++) if (*p == '\\' || *p == '/') slash = p;
+    char dirw[1024], native[1024];
+    if (slash) {
+        snprintf(dirw, sizeof dirw, "%.*s", (int)(slash - copy) + (slash == copy || (slash == copy + 2 && copy[1] == ':') ? 1 : 0), copy);
+        f->pat = strdup(slash + 1);
+    } else if (copy[0] && copy[1] == ':') { snprintf(dirw, sizeof dirw, "%.2s", copy); f->pat = strdup(copy + 2); }
+    else { snprintf(dirw, sizeof dirw, "."); f->pat = strdup(copy); }
     free(copy);
+    int dev = 0;
+    uint32_t werr = win_to_native(dirw, native, sizeof native, &dev);
+    if (werr || dev) {
+        g_last_error = werr ? werr : ERROR_PATH_NOT_FOUND;
+        free(f->pat); free(f);
+        return INVALID_HANDLE_VALUE;
+    }
+    f->dirpath = strdup(native);
+    f->root = !strcmp(native, "/");
     f->dir = opendir(f->dirpath);
     if (!f->dir) {
         g_last_error = errno == ENOENT || errno == ENOTDIR ? ERROR_PATH_NOT_FOUND : from_errno(errno);
@@ -1399,6 +1644,448 @@ static WINAPI BOOL FindClose(HANDLE h) {
     unlock();
     closedir(f->dir); free(f->dirpath); free(f->pat); free(f);
     return TRUE;
+}
+
+/* ---------------------------------------------------------------- windows-console: what C runtimes and the LLVM tools ask of files and memory */
+
+static WINAPI HANDLE FindFirstFileExA(const char *pattern, int level, void *fd, int op, void *filter, DWORD flags) { return find_first(pattern, fd, 0); }
+static WINAPI HANDLE FindFirstFileExW(const WCHAR *pattern, int level, void *fd, int op, void *filter, DWORD flags) { return FindFirstFileW(pattern, fd); }
+
+static Obj *file_obj(HANDLE h) {                /* a file's object with a reference, or NULL (ERROR_INVALID_HANDLE) */
+    lock();
+    Obj *o = obj_locked(h);
+    if (o && o->kind == OBJ_FILE) o->refs++; else o = NULL;
+    unlock();
+    if (!o) g_last_error = ERROR_INVALID_HANDLE;
+    return o;
+}
+static void file_put(Obj *o) { lock(); put_obj_locked(o); unlock(); }
+static uint64_t ft_of(time_t t) { return ((uint64_t)t + 11644473600ull) * 10000000ull; }
+
+static WINAPI BOOL GetFileSizeEx(HANDLE h, int64_t *size) {
+    int fd = fd_of(h);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) < 0) { g_last_error = ERROR_INVALID_HANDLE; return FALSE; }
+    if (size) *size = st.st_size;
+    return TRUE;
+}
+static WINAPI BOOL SetEndOfFile(HANDLE h) {
+    int fd = fd_of(h);
+    if (fd < 0) { g_last_error = ERROR_INVALID_HANDLE; return FALSE; }
+    long pos = lseek(fd, 0, SEEK_CUR);
+    if (pos < 0 || ftruncate(fd, pos) < 0) { g_last_error = from_errno(errno); return FALSE; }
+    return TRUE;
+}
+/* BY_HANDLE_FILE_INFORMATION (52 bytes): attributes, the three times, the volume serial number, the size, the links, the file index (the inode) */
+static WINAPI BOOL GetFileInformationByHandle(HANDLE h, uint8_t *info) {
+    Obj *o = file_obj(h);
+    struct stat st;
+    if (!o) return FALSE;
+    if (fstat(o->fd, &st) < 0) { file_put(o); g_last_error = ERROR_INVALID_HANDLE; return FALSE; }
+    memset(info, 0, 52);
+    *(DWORD *)info = attributes_of(&st, o->path ? o->path : "");
+    PUT64(info, 4, ft_of(st.st_mtime)); PUT64(info, 12, ft_of(st.st_atime)); PUT64(info, 20, ft_of(st.st_mtime));
+    *(DWORD *)(info + 28) = 0x70756F53;         /* the volume serial number: one volume, one constant */
+    *(DWORD *)(info + 32) = (DWORD)((uint64_t)st.st_size >> 32);
+    *(DWORD *)(info + 36) = (DWORD)st.st_size;
+    *(DWORD *)(info + 40) = (DWORD)st.st_nlink;
+    *(DWORD *)(info + 44) = (DWORD)((uint64_t)st.st_ino >> 32);
+    *(DWORD *)(info + 48) = (DWORD)st.st_ino;
+    file_put(o);
+    return TRUE;
+}
+/* SetFileInformationByHandle (the classes of FILE_INFO_BY_HANDLE_CLASS a program uses to finish writing a file): FileBasicInfo (0: the times, read-only),
+ * FileRenameInfo (3) and FileRenameInfoEx (22: replace if it exists, POSIX semantics) rename the open file, FileDispositionInfo (4) and
+ * FileDispositionInfoEx (21) delete it when the last handle closes (at once with FILE_DISPOSITION_FLAG_POSIX_SEMANTICS), FileAllocationInfo (5) is
+ * accepted, FileEndOfFileInfo (6) sets the size. The new name of a rename may come with \??\ or \\?\ in front. */
+static int native_of_w(const WCHAR *w, size_t units, char *out, size_t n) {
+    char *s = malloc(units * 3 + 1);
+    if (!s) { g_last_error = ERROR_NOT_ENOUGH_MEMORY; return -1; }
+    int k = WideCharToMultiByte(65001, 0, w, (int)units, s, (int)(units * 3), NULL, NULL);
+    s[k > 0 ? k : 0] = 0;
+    const char *p = s;
+    if (!strncmp(p, "\\??\\", 4) || !strncmp(p, "\\\\?\\", 4)) p += 4;
+    int dev = 0, r = to_native(p, out, n, &dev);
+    free(s);
+    if (r) return -1;
+    if (dev) { g_last_error = ERROR_ACCESS_DENIED; return -1; }
+    return 0;
+}
+static WINAPI BOOL SetFileInformationByHandle(HANDLE h, int cls, const uint8_t *info, DWORD size) {
+    Obj *o = file_obj(h);
+    if (!o) return FALSE;
+    BOOL ok = TRUE;
+    switch (cls) {
+    case 0: {                                   /* FILE_BASIC_INFO: four times, then the attributes */
+        struct stat st;
+        if (size < 36 || !o->path || fstat(o->fd, &st) < 0) { g_last_error = ERROR_INVALID_PARAMETER; ok = FALSE; break; }
+        uint64_t acc = *(const uint64_t *)(info + 8), wr = *(const uint64_t *)(info + 16);
+        struct utimbuf ub = { st.st_atime, st.st_mtime };
+        if (acc && acc != ~0ull) ub.actime = (time_t)(acc / 10000000ull - 11644473600ull);
+        if (wr && wr != ~0ull) ub.modtime = (time_t)(wr / 10000000ull - 11644473600ull);
+        utime(o->path, &ub);
+        DWORD a = *(const DWORD *)(info + 32);
+        if (a) chmod(o->path, (a & 1) ? (st.st_mode & 0555) : (st.st_mode | 0200));
+        break;
+    }
+    case 3: case 22: {                          /* FILE_RENAME_INFO: ReplaceIfExists (or Flags), RootDirectory, FileNameLength in bytes, FileName */
+        char to[1024];
+        uint32_t flags = cls == 22 ? *(const uint32_t *)info : info[0] ? 1 : 0;
+        uint32_t len = *(const uint32_t *)(info + 16);
+        if (size < 20 || len > size - 20 || !o->path || native_of_w((const WCHAR *)(info + 20), len / 2, to, sizeof to)) {
+            if (size < 20 || len > size - 20 || !o->path) g_last_error = ERROR_INVALID_PARAMETER;
+            ok = FALSE;
+            break;
+        }
+        struct stat st;
+        if (!(flags & 1) && stat(to, &st) == 0) { g_last_error = ERROR_ALREADY_EXISTS; ok = FALSE; break; }
+        if (rename(o->path, to) < 0) { g_last_error = path_error(errno, to); ok = FALSE; break; }
+        lock();
+        free(o->path);
+        o->path = strdup(to);
+        unlock();
+        break;
+    }
+    case 4: case 21: {                          /* FILE_DISPOSITION_INFO: DeleteFile (a BOOLEAN); _EX: Flags (DELETE 1, POSIX_SEMANTICS 2) */
+        uint32_t flags = cls == 21 ? *(const uint32_t *)info : info[0] ? 1 : 0;
+        lock();
+        o->delete_on_close = (flags & 1) && !(flags & 2);
+        unlock();
+        if ((flags & 3) == 3 && o->path) unlink(o->path);
+        break;
+    }
+    case 5: break;                              /* FILE_ALLOCATION_INFO: the space comes when it is written */
+    case 6:                                     /* FILE_END_OF_FILE_INFO */
+        if (size < 8 || ftruncate(o->fd, *(const int64_t *)info) < 0) { g_last_error = size < 8 ? ERROR_INVALID_PARAMETER : from_errno(errno); ok = FALSE; }
+        break;
+    default:
+        g_last_error = ERROR_INVALID_PARAMETER;
+        ok = FALSE;
+    }
+    file_put(o);
+    return ok;
+}
+/* SetFileAttributes: FILE_ATTRIBUTE_READONLY takes the write permission away, anything else gives it back; the other attributes have no place here */
+static WINAPI BOOL SetFileAttributesA(const char *wname, DWORD attrs) {
+    char name[1024];
+    int dev;
+    struct stat st;
+    if (to_native(wname, name, sizeof name, &dev)) return FALSE;
+    if (dev || stat(name, &st) < 0) { g_last_error = dev ? ERROR_ACCESS_DENIED : path_error(errno, name); return FALSE; }
+    if (chmod(name, (attrs & 1) ? (st.st_mode & 07555) : (st.st_mode | 0200)) < 0) { g_last_error = from_errno(errno); return FALSE; }
+    return TRUE;
+}
+static WINAPI BOOL SetFileAttributesW(const WCHAR *wname, DWORD attrs) {
+    char *s = utf8_of(wname);
+    BOOL r = s ? SetFileAttributesA(s, attrs) : FALSE;
+    if (!s) g_last_error = ERROR_INVALID_PARAMETER;
+    free(s);
+    return r;
+}
+static WINAPI BOOL FlushInstructionCache(HANDLE p, const void *addr, size_t n) { return TRUE; }      /* x86 keeps its caches coherent */
+
+/* WIN32_FILE_ATTRIBUTE_DATA (36 bytes) of a path */
+static WINAPI BOOL GetFileAttributesExA(const char *wname, int level, uint8_t *info) {
+    char name[1024];
+    int dev;
+    struct stat st;
+    if (level != 0 || !info) { g_last_error = ERROR_INVALID_PARAMETER; return FALSE; }
+    if (to_native(wname, name, sizeof name, &dev)) return FALSE;
+    if (dev || stat(name, &st) < 0) { g_last_error = dev ? ERROR_INVALID_PARAMETER : path_error(errno, name); return FALSE; }
+    memset(info, 0, 36);
+    *(DWORD *)info = attributes_of(&st, name);
+    PUT64(info, 4, ft_of(st.st_mtime)); PUT64(info, 12, ft_of(st.st_atime)); PUT64(info, 20, ft_of(st.st_mtime));
+    if (!S_ISDIR(st.st_mode)) { *(DWORD *)(info + 28) = (DWORD)((uint64_t)st.st_size >> 32); *(DWORD *)(info + 32) = (DWORD)st.st_size; }
+    return TRUE;
+}
+static WINAPI BOOL GetFileAttributesExW(const WCHAR *wname, int level, uint8_t *info) {
+    char *s = utf8_of(wname);
+    BOOL r = s ? GetFileAttributesExA(s, level, info) : FALSE;
+    free(s);
+    return r;
+}
+/* GetFinalPathNameByHandle: the Windows path the file was opened by, with the \\?\ prefix of VOLUME_NAME_DOS (the default) */
+static DWORD final_path(HANDLE h, char *out, size_t n, DWORD flags) {
+    Obj *o = file_obj(h);
+    if (!o) return 0;
+    if (!o->path) { file_put(o); g_last_error = ERROR_INVALID_HANDLE; return 0; }
+    char win[1024];
+    native_to_win(o->path, win, sizeof win);
+    file_put(o);
+    snprintf(out, n, "%s%s", (flags & 0xF0) ? "" : "\\\\?\\", (flags & 0xF0) == 0x4 ? win + 2 : win);     /* VOLUME_NAME_NONE: without C: */
+    return 1;
+}
+static WINAPI DWORD GetFinalPathNameByHandleA(HANDLE h, char *buf, DWORD n, DWORD flags) {
+    char p[1100];
+    if (!final_path(h, p, sizeof p, flags)) return 0;
+    DWORD len = (DWORD)strlen(p);
+    if (!buf || n <= len) return len + 1;
+    memcpy(buf, p, len + 1);
+    return len;
+}
+static WINAPI DWORD GetFinalPathNameByHandleW(HANDLE h, WCHAR *buf, DWORD n, DWORD flags) {
+    char p[1100];
+    WCHAR w[1100];
+    if (!final_path(h, p, sizeof p, flags)) return 0;
+    DWORD len = (DWORD)MultiByteToWideChar(65001, 0, p, -1, w, 1100) - 1;
+    if (!buf || n <= len) return len + 1;
+    memcpy(buf, w, (len + 1) * 2);
+    return len;
+}
+/* SetFileTime: the access and modification times (Windows' creation time has no place here) */
+static WINAPI BOOL SetFileTime(HANDLE h, const uint64_t *created, const uint64_t *accessed, const uint64_t *written) {
+    Obj *o = file_obj(h);
+    struct stat st;
+    if (!o) return FALSE;
+    BOOL ok = TRUE;
+    if (o->path && (accessed || written) && fstat(o->fd, &st) == 0) {
+        struct utimbuf ub = { st.st_atime, st.st_mtime };
+        if (accessed && *accessed) ub.actime = (time_t)(*accessed / 10000000ull - 11644473600ull);
+        if (written && *written) ub.modtime = (time_t)(*written / 10000000ull - 11644473600ull);
+        ok = utime(o->path, &ub) == 0;
+        if (!ok) g_last_error = from_errno(errno);
+    }
+    file_put(o);
+    return ok;
+}
+/* GetTempFileName: path\PRE<hex>.tmp (up to three letters of the prefix, the number in upper-case hexadecimal); with 0 a number that makes a new file,
+ * which is created */
+static WINAPI DWORD GetTempFileNameA(const char *path, const char *prefix, DWORD unique, char *out) {
+    if (!path || !out) { g_last_error = ERROR_INVALID_PARAMETER; return 0; }
+    size_t pl = strlen(path);
+    const char *sep = pl && (path[pl - 1] == '\\' || path[pl - 1] == '/') ? "" : "\\";
+    DWORD u = unique ? unique & 0xFFFF : (DWORD)(mono_ns() / 1000 & 0xFFFF);
+    for (int tries = 0; tries < 65536; tries++, u = (u + 1) & 0xFFFF) {
+        if (!u) continue;
+        snprintf(out, 260, "%s%s%.3s%X.tmp", path, sep, prefix ? prefix : "", (unsigned)u);
+        if (unique) return unique;
+        char name[1024];
+        int dev;
+        if (to_native(out, name, sizeof name, &dev) || dev) return 0;
+        int fd = open(name, O_WRONLY | O_CREAT | O_EXCL, 0644);
+        if (fd >= 0) { close(fd); return u; }
+        if (errno != EEXIST) { g_last_error = path_error(errno, name); return 0; }
+    }
+    g_last_error = ERROR_FILE_EXISTS;
+    return 0;
+}
+static WINAPI DWORD GetTempFileNameW(const WCHAR *path, const WCHAR *prefix, DWORD unique, WCHAR *out) {
+    char *p = utf8_of(path), *pre = prefix ? utf8_of(prefix) : NULL, o[300];
+    DWORD r = p ? GetTempFileNameA(p, pre, unique, o) : 0;
+    free(p); free(pre);
+    if (r) MultiByteToWideChar(65001, 0, o, -1, out, 260);
+    return r;
+}
+/* ReadConsole: what the terminal gives, as UTF-16 (a line at a time, as the console's line input does) */
+static WINAPI BOOL ReadConsoleA(HANDLE h, char *buf, DWORD n, DWORD *got, void *ctl) {
+    int fd = fd_of(h);
+    if (got) *got = 0;
+    if (fd < 0 || !isatty(fd)) { g_last_error = ERROR_INVALID_HANDLE; return FALSE; }
+    long r;
+    do r = read(fd, buf, n); while (r < 0 && errno == EINTR);
+    if (r < 0) { g_last_error = from_errno(errno); return FALSE; }
+    if (got) *got = (DWORD)r;
+    return TRUE;
+}
+static WINAPI BOOL ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *got, void *ctl) {
+    char tmp[1024];
+    DWORD k = 0;
+    if (!ReadConsoleA(h, tmp, n < sizeof tmp ? n : sizeof tmp, &k, ctl)) return FALSE;
+    int units = k ? MultiByteToWideChar(65001, 0, tmp, (int)k, buf, (int)n) : 0;
+    if (got) *got = (DWORD)units;
+    return TRUE;
+}
+/* CONSOLE_SCREEN_BUFFER_INFO (22 bytes) for a terminal: 80 x 25, grey on black, the window the whole buffer */
+static WINAPI BOOL GetConsoleScreenBufferInfo(HANDLE h, uint16_t *info) {
+    int fd = fd_of(h);
+    if (fd < 0 || !isatty(fd)) { g_last_error = ERROR_INVALID_HANDLE; return FALSE; }
+    memset(info, 0, 22);
+    info[0] = 80; info[1] = 25; info[4] = 7; info[7] = 79; info[8] = 24; info[9] = 80; info[10] = 25;
+    return TRUE;
+}
+static WINAPI BOOL SetConsoleTextAttribute(HANDLE h, uint16_t attr) {
+    int fd = fd_of(h);
+    if (fd < 0 || !isatty(fd)) { g_last_error = ERROR_INVALID_HANDLE; return FALSE; }
+    return TRUE;                                /* accepted; the terminal keeps its colours */
+}
+
+/* VirtualProtect over mprotect. The old protection is not tracked: it is reported as read-write (PAGE_READWRITE), which a program that puts it back later
+ * hands back harmlessly. */
+static WINAPI BOOL VirtualProtect(void *addr, size_t size, DWORD prot, DWORD *old) {
+    int p = prot_of(prot);
+    if (!old || p < 0 || !size) { g_last_error = ERROR_INVALID_PARAMETER; return FALSE; }
+    uint64_t lo = (uint64_t)addr & ~0xFFFull, hi = ((uint64_t)addr + size + 0xFFF) & ~0xFFFull;
+    WinModule *m = winrun_module_at(lo);
+    *old = m ? 0x02 : 0x04;
+    if (mprotect((void *)lo, hi - lo, p) < 0) { g_last_error = ERROR_INVALID_ADDRESS; return FALSE; }
+    return TRUE;
+}
+/* MEMORY_BASIC_INFORMATION (48 bytes): the page of addr in the region winrun knows it from (an image, the thread's stack, a VirtualAlloc region), or the
+ * page alone as committed private memory */
+static WINAPI size_t VirtualQuery(const void *addr, uint8_t *mbi, size_t len) {
+    if (!mbi || len < 48) { g_last_error = 24; return 0; }        /* ERROR_BAD_LENGTH */
+    uint64_t a = (uint64_t)addr & ~0xFFFull, base = a, end = a + 4096;
+    DWORD prot = 0x04, type = 0x20000, state = 0x1000;            /* PAGE_READWRITE, MEM_PRIVATE, MEM_COMMIT */
+    uint8_t *teb = cur_teb();
+    uint64_t top = *(uint64_t *)(teb + TEB_STACK_BASE), limit = *(uint64_t *)(teb + TEB_STACK_LIMIT), bottom = *(uint64_t *)(teb + TEB_DEALLOCATION_STACK);
+    WinModule *m = winrun_module_at(a);
+    if (m) { base = m->base; end = m->base + m->size; prot = 0x20; type = 0x1000000; }        /* PAGE_EXECUTE_READ, MEM_IMAGE */
+    else if (bottom && a >= bottom && a < top) {
+        base = bottom;
+        if (a >= limit) end = top; else { end = limit; prot = 0x01; }                       /* the guard: PAGE_NOACCESS */
+    } else
+        for (int i = 0; i < NREGIONS; i++)
+            if (g_region[i].size && a >= g_region[i].base && a < g_region[i].base + g_region[i].size) { base = g_region[i].base; end = base + g_region[i].size; break; }
+    memset(mbi, 0, 48);
+    PUT64(mbi, 0, a); PUT64(mbi, 8, base);
+    *(DWORD *)(mbi + 16) = prot;
+    PUT64(mbi, 24, end - a);
+    *(DWORD *)(mbi + 32) = state; *(DWORD *)(mbi + 36) = prot; *(DWORD *)(mbi + 40) = type;
+    return 48;
+}
+
+/* File mappings. A view of a file is a private copy read in when it is mapped; a writable view (FILE_MAP_WRITE) is written back to the file when it is
+ * flushed or unmapped. That is all one process needs (the LLVM tools read their inputs and write their outputs this way); two views of one file do not
+ * see each other's changes. A mapping without a file (INVALID_HANDLE_VALUE) is zeroed memory. */
+#define NVIEWS 64
+static struct { uint64_t addr, size, off; int fd, writable; } g_view[NVIEWS];
+/* read or write n bytes at off without moving the descriptor's position (a dup shares it with the program's handle); the bytes moved */
+static uint64_t at_offset(int fd, void *buf, uint64_t n, uint64_t off, int writing) {
+    long cur = lseek(fd, 0, SEEK_CUR);
+    uint64_t done = 0;
+    if (lseek(fd, (long)off, SEEK_SET) >= 0)
+        while (done < n) {
+            long r = writing ? write(fd, (char *)buf + done, n - done) : read(fd, (char *)buf + done, n - done);
+            if (r <= 0) break;
+            done += (uint64_t)r;
+        }
+    if (cur >= 0) lseek(fd, cur, SEEK_SET);
+    return done;
+}
+static HANDLE create_mapping(HANDLE file, DWORD prot, uint64_t max) {
+    int fd = -1;
+    if (file != INVALID_HANDLE_VALUE) {
+        int f = fd_of(file);
+        struct stat st;
+        if (f < 0 || fstat(f, &st) < 0) { g_last_error = ERROR_INVALID_HANDLE; return NULL; }
+        if (!max) max = (uint64_t)st.st_size;
+        if (!max) { g_last_error = 1006; return NULL; }           /* ERROR_FILE_INVALID: an empty file cannot be mapped */
+        if (max > (uint64_t)st.st_size && (prot & 0xFF) != 0x02 && ftruncate(f, (long)max) < 0) { g_last_error = from_errno(errno); return NULL; }
+        fd = dup(f);
+        if (fd < 0) { g_last_error = from_errno(errno); return NULL; }
+    } else if (!max) { g_last_error = ERROR_INVALID_PARAMETER; return NULL; }
+    Obj *o = calloc(1, sizeof *o);
+    if (!o) { if (fd >= 0) close(fd); g_last_error = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+    o->kind = OBJ_MAPPING; o->refs = 1; o->fd = fd; o->map_size = max; o->map_prot = prot;
+    lock();
+    HANDLE h = new_handle_locked(o);
+    unlock();
+    if (!h) { if (fd >= 0) close(fd); free(o); g_last_error = ERROR_TOO_MANY_OPEN_FILES; return NULL; }
+    g_last_error = ERROR_SUCCESS;
+    return h;
+}
+static WINAPI HANDLE CreateFileMappingA(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, const char *name) {
+    return create_mapping(file, prot, (uint64_t)hi << 32 | lo);
+}
+static WINAPI HANDLE CreateFileMappingW(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, const WCHAR *name) {
+    return create_mapping(file, prot, (uint64_t)hi << 32 | lo);
+}
+#define FILE_MAP_WRITE 0x2
+#define FILE_MAP_COPY 0x1
+static WINAPI void *MapViewOfFileEx(HANDLE hm, DWORD access, DWORD offhi, DWORD offlo, size_t size, void *want) {
+    lock();
+    Obj *o = obj_locked(hm);
+    if (!o || o->kind != OBJ_MAPPING) { unlock(); g_last_error = ERROR_INVALID_HANDLE; return NULL; }
+    uint64_t off = (uint64_t)offhi << 32 | offlo, total = o->map_size;
+    int fd = o->fd >= 0 ? dup(o->fd) : -1;
+    unlock();
+    if (off > total || (size && off + size > total)) { if (fd >= 0) close(fd); g_last_error = ERROR_INVALID_PARAMETER; return NULL; }
+    if (!size) size = total - off;
+    int slot = -1;
+    for (int i = 0; i < NVIEWS && slot < 0; i++) if (!g_view[i].size) slot = i;
+    void *p = slot < 0 ? MAP_FAILED : map_aligned(size, PROT_READ | PROT_WRITE);
+    if (p == MAP_FAILED) { if (fd >= 0) close(fd); g_last_error = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+    if (fd >= 0) at_offset(fd, p, size, off, 0);
+    int writable = (access & FILE_MAP_WRITE) && !(access & FILE_MAP_COPY);
+    g_view[slot].addr = (uint64_t)p; g_view[slot].size = size; g_view[slot].off = off; g_view[slot].fd = fd; g_view[slot].writable = writable && fd >= 0;
+    if (!(access & (FILE_MAP_WRITE | FILE_MAP_COPY))) mprotect(p, size, PROT_READ);
+    return p;
+}
+static WINAPI void *MapViewOfFile(HANDLE hm, DWORD access, DWORD offhi, DWORD offlo, size_t size) { return MapViewOfFileEx(hm, access, offhi, offlo, size, NULL); }
+static int view_of(const void *p) {
+    for (int i = 0; i < NVIEWS; i++) if (g_view[i].size && (uint64_t)p >= g_view[i].addr && (uint64_t)p < g_view[i].addr + g_view[i].size) return i;
+    return -1;
+}
+static void view_write_back(int i) {
+    if (g_view[i].writable) at_offset(g_view[i].fd, (void *)g_view[i].addr, g_view[i].size, g_view[i].off, 1);
+}
+static WINAPI BOOL FlushViewOfFile(const void *p, size_t n) {
+    int i = view_of(p);
+    if (i < 0) { g_last_error = ERROR_INVALID_ADDRESS; return FALSE; }
+    view_write_back(i);
+    return TRUE;
+}
+static WINAPI BOOL UnmapViewOfFile(const void *p) {
+    int i = view_of(p);
+    if (i < 0 || (uint64_t)p != g_view[i].addr) { g_last_error = ERROR_INVALID_ADDRESS; return FALSE; }
+    view_write_back(i);
+    munmap((void *)g_view[i].addr, g_view[i].size);
+    if (g_view[i].fd >= 0) close(g_view[i].fd);
+    g_view[i].size = 0;
+    return TRUE;
+}
+
+/* SearchPath: a file in the directories of path (';' between them) or, without one, the program's directory, the current one, the system directories and
+ * PATH; ext is added to a name that has no extension. The result is a full Windows path. */
+static WINAPI DWORD SearchPathA(const char *path, const char *file, const char *ext, DWORD n, char *buf, char **part) {
+    if (!file || !*file) { g_last_error = ERROR_INVALID_PARAMETER; return 0; }
+    char name[300];
+    const char *base = file;
+    for (const char *p = file; *p; p++) if (*p == '\\' || *p == '/') base = p + 1;
+    snprintf(name, sizeof name, "%s%s", file, ext && !strchr(base, '.') ? ext : "");
+    char dirs[4096];
+    if (path) snprintf(dirs, sizeof dirs, "%s", path);
+    else {
+        char prog[1024];
+        native_to_win(g_image_path, prog, sizeof prog);
+        char *s = strrchr(prog, '\\');
+        if (s) *s = 0;
+        const char *pe = env_lookup("PATH");
+        snprintf(dirs, sizeof dirs, "%s;.;C:\\Windows\\system32;C:\\Windows;%s", prog, pe ? pe : "");
+    }
+    int direct = base != file || (file[0] && file[1] == ':');
+    for (char *d = dirs, *next; d; d = next) {
+        next = strchr(d, ';');
+        if (next) *next++ = 0;
+        if (!direct && !*d) continue;
+        char cand[1400], full[1400], nat[1024];
+        snprintf(cand, sizeof cand, direct ? "%s" : "%s\\%s", direct ? name : d, name);
+        int dev;
+        struct stat st;
+        if (win_to_native(cand, nat, sizeof nat, &dev) || dev || stat(nat, &st) < 0 || S_ISDIR(st.st_mode)) { if (direct) break; continue; }
+        char *fp;
+        if (win_full_path(cand, full, sizeof full, &fp, &dev)) { if (direct) break; continue; }
+        DWORD len = (DWORD)strlen(full);
+        if (!buf || n <= len) return len + 1;
+        memcpy(buf, full, len + 1);
+        if (part) { char *s = strrchr(buf, '\\'); *part = s ? s + 1 : buf; }
+        return len;
+        if (direct) break;
+    }
+    g_last_error = ERROR_FILE_NOT_FOUND;
+    return 0;
+}
+static WINAPI DWORD SearchPathW(const WCHAR *path, const WCHAR *file, const WCHAR *ext, DWORD n, WCHAR *buf, WCHAR **part) {
+    char *p = path ? utf8_of(path) : NULL, *f = file ? utf8_of(file) : NULL, *e = ext ? utf8_of(ext) : NULL, out[1400];
+    DWORD r = f ? SearchPathA(p, f, e, sizeof out, out, NULL) : 0;
+    free(p); free(f); free(e);
+    if (!r) { if (!file) g_last_error = ERROR_INVALID_PARAMETER; return 0; }
+    WCHAR w[1400];
+    DWORD len = (DWORD)MultiByteToWideChar(65001, 0, out, -1, w, 1400) - 1;
+    if (!buf || n <= len) return len + 1;
+    memcpy(buf, w, (len + 1) * 2);
+    if (part) { WCHAR *s = buf; for (WCHAR *q = buf; *q; q++) if (*q == '\\') s = q + 1; *part = s; }
+    return len;
 }
 
 /* ---------------------------------------------------------------- W3: process start-up information, environment block, system queries, time */
@@ -1489,18 +2176,43 @@ static const Win32Export kernel32[] = {
     E(GetFullPathNameA), E(GetFullPathNameW), E(GetTempPathA), E(GetTempPathW), E(GetCurrentDirectoryW), E(FindFirstFileA), E(FindFirstFileW),
     E(FindNextFileA), E(FindNextFileW), E(FindClose), E(GetStartupInfoA), E(GetStartupInfoW), E(GetEnvironmentStringsW), E(FreeEnvironmentStringsW),
     E(GetSystemInfo), E(GetNativeSystemInfo), E(GlobalMemoryStatusEx), E(GetSystemTime), E(GetLocalTime),
+    /* phase 2 of the unified root: the Windows view */
+    E(SetCurrentDirectoryA), E(SetCurrentDirectoryW), E(GetWindowsDirectoryA), E(GetWindowsDirectoryW), E(GetSystemDirectoryA), E(GetSystemDirectoryW),
+    E(GetEnvironmentVariableW), E(MoveFileA), E(MoveFileW), E(MoveFileExA), E(MoveFileExW),
+    /* windows-console: programs built by someone else */
+    E(SetStdHandle), E(FindFirstFileExA), E(FindFirstFileExW), E(GetFileSizeEx), E(SetEndOfFile), E(GetFileInformationByHandle),
+    E(GetFileAttributesExA), E(GetFileAttributesExW), E(GetFinalPathNameByHandleA), E(GetFinalPathNameByHandleW), E(SetFileTime),
+    E(GetTempFileNameA), E(GetTempFileNameW), E(ReadConsoleA), E(ReadConsoleW), E(GetConsoleScreenBufferInfo), E(SetConsoleTextAttribute),
+    E(VirtualProtect), E(VirtualQuery), E(CreateFileMappingA), E(CreateFileMappingW), E(MapViewOfFile), E(MapViewOfFileEx), E(FlushViewOfFile),
+    E(UnmapViewOfFile), E(SearchPathA), E(SearchPathW), E(SetFileInformationByHandle), E(SetFileAttributesA), E(SetFileAttributesW), E(FlushInstructionCache),
+    { "GetSystemTimePreciseAsFileTime", (void *)GetSystemTimeAsFileTime }, { "GetTempPath2A", (void *)GetTempPathA },
+    { "GetTempPath2W", (void *)GetTempPathW },
     { NULL, NULL },
 };
 
 const Win32Dll win32_dlls[] = {
-    { "kernel32.dll", kernel32, seh_kernel32, modules_kernel32 },     /* W4: exception handling (seh.c), modules and DLLs (modules.c) */
-    { "ntdll.dll", seh_ntdll, NULL, NULL },     /* W4: the exception-handling calls, __C_specific_handler */
-    { NULL, NULL, NULL, NULL },
+    { "kernel32.dll", kernel32, seh_kernel32, modules_kernel32, crt_kernel32 },  /* W4: exceptions (seh.c), modules (modules.c); the C runtime's calls (crt.c) */
+    { "ntdll.dll", seh_ntdll, ntdll_more, NULL, NULL },         /* W4: the exception-handling calls, __C_specific_handler */
+    { "shell32.dll", shell32_exports, NULL, NULL, NULL },       /* phase 2: the known folders (paths.c) */
+    { "ole32.dll", ole32_exports, NULL, NULL, NULL },           /* phase 2: the memory SHGetKnownFolderPath hands out */
+    { "advapi32.dll", advapi32_exports, NULL, NULL, NULL },     /* windows-console: what the LLVM tools ask of it (crt.c) */
+    { NULL, NULL, NULL, NULL, NULL },
 };
 
+/* windows-console: the API sets. A name like api-ms-win-core-synch-l1-2-0.dll is a contract that Windows resolves to the DLL implementing it, kernel32's
+ * functions here (api-ms-win-security-*: advapi32's). The C runtime's own sets (api-ms-win-crt-*) are not built in. */
+const Win32Dll *win32_dll_named(const char *name) {
+    for (const Win32Dll *d = win32_dlls; d->dll; d++) if (!strcasecmp(d->dll, name)) return d;
+    if (!strncasecmp(name, "api-ms-win-core-", 16)) return &win32_dlls[0];
+    if (!strncasecmp(name, "api-ms-win-security-", 20)) {
+        for (const Win32Dll *d = win32_dlls; d->dll; d++) if (!strcasecmp(d->dll, "advapi32.dll")) return d;
+    }
+    return NULL;
+}
+
 void *win32_builtin(const Win32Dll *dll, const char *name) {
-    const Win32Export *lists[3] = { dll->exports, dll->more, dll->more2 };
-    for (int i = 0; i < 3; i++)
+    const Win32Export *lists[4] = { dll->exports, dll->more, dll->more2, dll->more3 };
+    for (int i = 0; i < 4; i++)
         for (const Win32Export *e = lists[i]; e && e->name; e++) if (!strcmp(e->name, name)) return e->fn;
     return NULL;
 }

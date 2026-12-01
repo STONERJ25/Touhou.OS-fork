@@ -30,6 +30,28 @@ static int src_read(void *ctx, u64 off, void *buf, size_t len) {
     return fread(buf, 1, len, s->f) == len ? 0 : -EIO;
 }
 
+/* --rw: the writer's callbacks (ext4_write.c); counted, and the test of read-only opens checks that the count stays 0. --cut N: the power goes at the N-th write
+ * (it does not happen; the process ends there, the stream unbuffered so that every write before it is in the file). */
+static u64 g_dev_writes, g_cut;
+static int src_write(void *ctx, u64 off, const void *buf, size_t len) {
+    Src *s = ctx;
+    if (off > s->size || len > s->size - off) return -EIO;
+    g_dev_writes++;
+    if (s->mem) { memcpy(s->mem + s->base + off, buf, len); return 0; }        /* wfuzz: the damaged copy in memory */
+    if (g_cut && g_dev_writes >= g_cut) {
+        printf("cut at write %llu\n", (unsigned long long)g_dev_writes);
+        fflush(stdout);
+        _exit(0);
+    }
+    if (fseeko(s->f, (off_t)(s->base + off), SEEK_SET)) return -EIO;
+    return fwrite(buf, 1, len, s->f) == len ? 0 : -EIO;
+}
+static int src_flush(void *ctx) {
+    Src *s = ctx;
+    if (!s->f) return 0;
+    return fflush(s->f) == 0 && fsync(fileno(s->f)) == 0 ? 0 : -EIO;
+}
+
 /* the fuzz needs to know which blocks of the volume the parser treats as metadata: bget() calls this for every block it reads (ext4_core.c, host build only) */
 void (*ext4_meta_hook)(u64 blk, u32 bsize);
 
@@ -246,6 +268,237 @@ static int load_all(const char *path, u8 **mem, u64 *size) {
     return 0;
 }
 
+/* ---------------------------------------------------------------------------------------------- ops: the writer driven by a script (tests/host/test_ext4.py, Write) */
+
+/* The path's last directory and name, walking the names without following links (the scripts name real directories on the way). -ENOENT / -ENOTDIR as Linux. */
+static int ops_parent(Ext4Vol *v, const char *path, Ext4File **dir, char *name) {
+    char buf[4200];
+    snprintf(buf, sizeof buf, "%s", path);
+    char *slash = strrchr(buf, '/');
+    if (!slash || !slash[1]) return -EINVAL;
+    if (strlen(slash + 1) > E4_NAME_MAX) return -ENAMETOOLONG;
+    snprintf(name, 256, "%s", slash + 1);
+    *slash = 0;
+    Ext4File *cur;
+    int rc = ext4_file_open(v, E4_ROOT_INO, &cur);
+    if (rc) return rc;
+    for (char *p = strtok(buf, "/"); p; p = strtok(NULL, "/")) {
+        if ((cur->mode & E4_S_IFMT) != E4_S_IFDIR) { ext4_file_close(cur); return -ENOTDIR; }
+        u32 ino;
+        rc = ext4_dir_lookup(cur, p, &ino);
+        ext4_file_close(cur);
+        if (rc) return rc;
+        rc = ext4_file_open(v, ino, &cur);
+        if (rc) return rc;
+    }
+    if ((cur->mode & E4_S_IFMT) != E4_S_IFDIR) { ext4_file_close(cur); return -ENOTDIR; }
+    *dir = cur;
+    return 0;
+}
+
+static int ops_open(Ext4Vol *v, const char *path, Ext4File **out) {
+    Ext4File *d;
+    char name[256];
+    int rc = ops_parent(v, path, &d, name);
+    if (rc) return rc;
+    u32 ino;
+    rc = ext4_dir_lookup(d, name, &ino);
+    ext4_file_close(d);
+    if (rc) return rc;
+    return ext4_file_open(v, ino, out);
+}
+
+/* One operation per line, fields separated by tabs; the answer of each is printed as "N RC" (0, a count, or -errno):
+ *   create PATH MODE | mkdir PATH MODE | symlink TARGET PATH | link OLD NEW | unlink PATH | rmdir PATH | rename OLD NEW
+ *   write PATH OFF LEN POOLOFF (LEN bytes of the pool file from POOLOFF) | truncate PATH SIZE | chmod PATH MODE | chown PATH UID GID | utime PATH ATIME MTIME
+ *   open H PATH | writeh H OFF LEN POOLOFF | close H | sync | remount
+ * The clock is the operation's number (seconds since 2026-01-01) and a few nanoseconds: deterministic. */
+static bool g_ops_quiet;                                        /* wfuzz: no line per operation */
+static u64 g_ops_errors;
+
+static int cmd_ops(Ctx *c, const char *script, const char *poolpath) {
+    u8 *pool = NULL;
+    u64 poolsz = 0;
+    if (poolpath && load_all(poolpath, &pool, &poolsz)) { fprintf(stderr, "cannot read the pool %s\n", poolpath); return 1; }
+    FILE *in = fopen(script, "r");
+    if (!in) { perror(script); free(pool); return 1; }
+    Ext4File *h[64] = { 0 };
+    char *line = NULL;
+    size_t cap = 0;
+    u64 lineno = 0;
+    int ret = 0;
+    while (getline(&line, &cap, in) > 0) {
+        lineno++;
+        line[strcspn(line, "\r\n")] = 0;
+        char *f[8] = { 0 };
+        int nf = 0;
+        for (char *p = line; p && nf < 8;) {
+            f[nf++] = p;
+            char *t = strchr(p, '\t');
+            if (t) { *t = 0; p = t + 1; } else p = NULL;
+        }
+        if (!nf || !f[0][0] || f[0][0] == '#') continue;
+        Ext4Vol *v = c->v;
+        u64 tr_w0 = g_dev_writes, tr_k0 = v->n_commits;                /* EXT4TOOL_TRACE: the device writes and the commits each operation made */
+        v->now_sec = 1767225600ull + lineno;
+        v->now_ns = (u32)((lineno * 7919u) % 1000000000u);
+        const char *op = f[0];
+        long rc = -EINVAL;
+        #define NEED(k) if (nf < (k)) { rc = -EINVAL; goto done; }
+        if (!strcmp(op, "create") || !strcmp(op, "mkdir")) {
+            NEED(3);
+            Ext4File *d, *n;
+            char name[256];
+            rc = ops_parent(v, f[1], &d, name);
+            if (!rc) {
+                u32 mode = (u32)strtoul(f[2], NULL, 8);
+                rc = op[0] == 'c' ? ext4_create(d, name, E4_S_IFREG | (mode & 07777), 0, 0, &n) : ext4_mkdir(d, name, mode & 07777, 0, 0, &n);
+                if (!rc) ext4_file_close(n);
+                ext4_file_close(d);
+            }
+        } else if (!strcmp(op, "symlink")) {
+            NEED(3);
+            Ext4File *d, *n;
+            char name[256];
+            rc = ops_parent(v, f[2], &d, name);
+            if (!rc) {
+                rc = ext4_symlink(d, name, f[1], 0, 0, &n);
+                if (!rc) ext4_file_close(n);
+                ext4_file_close(d);
+            }
+        } else if (!strcmp(op, "link")) {
+            NEED(3);
+            Ext4File *src, *d;
+            char name[256];
+            rc = ops_open(v, f[1], &src);
+            if (!rc) {
+                rc = ops_parent(v, f[2], &d, name);
+                if (!rc) {
+                    rc = ext4_link(d, name, src);
+                    ext4_file_close(d);
+                }
+                ext4_file_close(src);
+            }
+        } else if (!strcmp(op, "unlink") || !strcmp(op, "rmdir")) {
+            NEED(2);
+            Ext4File *d;
+            char name[256];
+            rc = ops_parent(v, f[1], &d, name);
+            if (!rc) {
+                rc = op[0] == 'u' ? ext4_unlink(d, name) : ext4_rmdir(d, name);
+                ext4_file_close(d);
+            }
+        } else if (!strcmp(op, "rename")) {
+            NEED(3);
+            Ext4File *od, *nd;
+            char on[256], nn[256];
+            rc = ops_parent(v, f[1], &od, on);
+            if (!rc) {
+                rc = ops_parent(v, f[2], &nd, nn);
+                if (!rc) {
+                    rc = ext4_rename(od, on, nd, nn);
+                    ext4_file_close(nd);
+                }
+                ext4_file_close(od);
+            }
+        } else if (!strcmp(op, "write") || !strcmp(op, "writeh")) {
+            NEED(5);
+            Ext4File *t = NULL;
+            if (op[5] == 'h') { int k = atoi(f[1]); t = (k >= 0 && k < 64) ? h[k] : NULL; rc = t ? 0 : -EBADF; if (t) t->refs++; }
+            else rc = ops_open(v, f[1], &t);
+            if (!rc) {
+                u64 off = strtoull(f[2], NULL, 0), len = strtoull(f[3], NULL, 0), po = strtoull(f[4], NULL, 0);
+                if (po > poolsz || len > poolsz - po) rc = -EINVAL;
+                else {
+                    u8 *b = malloc(len ? len : 1);
+                    memcpy(b, pool + po, len);
+                    rc = ext4_write(t, off, b, len);
+                    free(b);
+                }
+                ext4_file_close(t);
+            }
+        } else if (!strcmp(op, "fill")) {                      /* fill PATH OFF LEN BYTE: one write of LEN bytes of one value (bigger than the pool, in one call) */
+            NEED(5);
+            Ext4File *t;
+            rc = ops_open(v, f[1], &t);
+            if (!rc) {
+                u64 off = strtoull(f[2], NULL, 0), len = strtoull(f[3], NULL, 0);
+                u8 *b = malloc(len ? len : 1);
+                if (!b) rc = -ENOMEM;
+                else {
+                    memset(b, (int)strtoul(f[4], NULL, 0), len);
+                    rc = ext4_write(t, off, b, len);
+                    free(b);
+                }
+                ext4_file_close(t);
+            }
+        } else if (!strcmp(op, "truncate")) {
+            NEED(3);
+            Ext4File *t;
+            rc = ops_open(v, f[1], &t);
+            if (!rc) {
+                rc = ext4_truncate(t, strtoull(f[2], NULL, 0));
+                ext4_file_close(t);
+            }
+        } else if (!strcmp(op, "chmod") || !strcmp(op, "chown")) {
+            NEED(3);
+            Ext4File *t;
+            rc = ops_open(v, f[1], &t);
+            if (!rc) {
+                if (!strcmp(op, "chmod")) rc = ext4_setattr(t, (u32)strtoul(f[2], NULL, 8), t->uid, t->gid);
+                else if (nf >= 4) rc = ext4_setattr(t, t->mode, (u32)strtoul(f[2], NULL, 0), (u32)strtoul(f[3], NULL, 0));
+                else rc = -EINVAL;
+                ext4_file_close(t);
+            }
+        } else if (!strcmp(op, "utime")) {
+            NEED(4);
+            Ext4File *t;
+            rc = ops_open(v, f[1], &t);
+            if (!rc) {
+                rc = ext4_settimes(t, strtoll(f[2], NULL, 0), nf > 4 ? (u32)strtoul(f[4], NULL, 0) : 0, strtoll(f[3], NULL, 0), nf > 5 ? (u32)strtoul(f[5], NULL, 0) : 0);
+                ext4_file_close(t);
+            }
+        } else if (!strcmp(op, "open")) {
+            NEED(3);
+            int k = atoi(f[1]);
+            if (k < 0 || k >= 64 || h[k]) rc = -EBADF;
+            else rc = ops_open(v, f[2], &h[k]);
+        } else if (!strcmp(op, "close")) {
+            NEED(2);
+            int k = atoi(f[1]);
+            if (k < 0 || k >= 64 || !h[k]) rc = -EBADF;
+            else { ext4_file_close(h[k]); h[k] = NULL; rc = 0; }
+        } else if (!strcmp(op, "sync")) {
+            rc = ext4_sync(v);
+        } else if (!strcmp(op, "crash")) {                     /* the power goes: no sync, no unmount; what the stream had not handed to the file is lost too */
+            printf("%llu 0\n", (unsigned long long)lineno);
+            fflush(stdout);
+            _exit(0);
+        } else if (!strcmp(op, "remount")) {                   /* the clean unmount and a new mount: what was written must be on the disk */
+            for (int k = 0; k < 64; k++) if (h[k]) { ext4_file_close(h[k]); h[k] = NULL; }
+            rc = ext4_rw_end(v);
+            ext4_vol_close(v);
+            c->v = NULL;
+            char why[256];
+            int r2 = ext4_vol_open(&c->v, &c->dev, 0, why, sizeof why);
+            if (!r2) { c->v->now_sec = 1767225600ull + lineno; r2 = ext4_rw_begin(c->v); }
+            if (r2) { printf("%llu remount failed %d %s\n", (unsigned long long)lineno, r2, why); ret = 1; break; }
+        }
+    done:
+        #undef NEED
+        if (rc < 0) g_ops_errors++;
+        if (!g_ops_quiet) printf("%llu %ld\n", (unsigned long long)lineno, rc);
+        if (getenv("EXT4TOOL_TRACE") && c->v)
+            fprintf(stderr, "trace %llu %llu %llu %llu %llu\n", (unsigned long long)lineno, (unsigned long long)tr_w0, (unsigned long long)g_dev_writes,
+                    (unsigned long long)tr_k0, (unsigned long long)c->v->n_commits);
+    }
+    for (int k = 0; k < 64; k++) if (h[k]) ext4_file_close(h[k]);
+    free(line);
+    fclose(in);
+    free(pool);
+    return ret;
+}
+
 static u8 *g_work;                                              /* the damaged image of the iteration that is running: kept when it hangs, for the next look */
 static u64 g_work_size;
 
@@ -285,9 +538,40 @@ static void meta_note(u64 blk, u32 bsize) {
     meta_list[meta_n++] = blk;
 }
 
-/* Damage a copy of the image in memory in ways that matter for a parser: bit flips, bytes and whole fields set to extremes, copies of one place over another, and (rarely)
- * truncation. Three quarters of the damage lands in the volume's metadata: the superblock, the group descriptors and the blocks the walk of the intact volume read as
- * inode tables, directories, extent trees and indirect blocks. Then the damaged volume is opened and walked, every file read, every name looked up, with a time limit. */
+/* nmut changes to a copy of the image: bit flips, bytes and whole fields set to extremes, copies of one place over another, and (with `cut`, rarely) truncation. Three
+ * quarters of them land in the volume's metadata: the superblock, the group descriptors and the blocks the walk of the intact volume read. Returns the size left. */
+static u64 mutate_image(u8 *work, u64 size, u64 last, u32 bsize, u32 nmut, bool cut) {
+    u64 cur_size = size;
+    for (u32 m = 0; m < nmut; m++) {
+        u64 where, r = rnd() % 100;
+        if (r < 12) where = 1024 + rnd() % 1024;                                          /* the superblock */
+        else if (r < 75 && meta_n) { size_t k = rnd() % meta_n; where = meta_list[k] * bsize + rnd() % meta_live[k]; }     /* the used part of a metadata block the walk read */
+        else where = rnd() % last;
+        if (where >= cur_size) where = rnd() % cur_size;
+        switch (rnd() % 6) {
+        case 0: work[where] ^= (u8)(1u << (rnd() % 8)); break;
+        case 1: work[where] = (u8)rnd(); break;
+        case 2: {                                               /* a 2, 4 or 8 byte field set to an extreme */
+            static const u64 ext[] = { 0, 1, 0x7FFFFFFFull, 0xFFFFFFFFull, 0x7FFFFFFFFFFFFFFFull, 0xFFFFFFFFFFFFFFFFull, 0x8000000000000000ull, 0x10000, 0xFFFF, 0xF30A, 0xEF53 };
+            u64 val = ext[rnd() % (sizeof ext / sizeof *ext)];
+            u32 w = 1u << (1 + rnd() % 3);
+            for (u32 i = 0; i < w && where + i < cur_size; i++) work[where + i] = (u8)(val >> (8 * i));
+            break;
+        }
+        case 3: {                                               /* copy a block over another place */
+            u64 from = rnd() % last, n = 1 + rnd() % 256;
+            if (from + n <= cur_size && where + n <= cur_size) memmove(work + where, work + from, n);
+            break;
+        }
+        case 4: if (where + 8 <= cur_size) { u64 v = rnd(); memcpy(work + where, &v, 8); } break;
+        default: if (cut && rnd() % 16 == 0 && cur_size > 65536) cur_size = cur_size - (rnd() % (cur_size / 4)) / 512 * 512; break;
+        }
+    }
+    return cur_size;
+}
+
+/* Damage a copy of the image in memory in ways that matter for a parser (mutate_image). Then the damaged volume is opened and walked, every file read, every name looked
+ * up, with a time limit. */
 static int cmd_fuzz(const char *imgpath, u64 offset, u64 seed, u64 count, u32 nmut) {
     u8 *orig;
     u64 size;
@@ -334,32 +618,7 @@ static int cmd_fuzz(const char *imgpath, u64 offset, u64 seed, u64 count, u32 nm
     }
     for (u64 it = 0; it < count; it++) {
         memcpy(work, orig + offset, size);
-        u64 cur_size = size;
-        for (u32 m = 0; m < nmut; m++) {
-            u64 where, r = rnd() % 100;
-            if (r < 12) where = 1024 + rnd() % 1024;                                          /* the superblock */
-            else if (r < 75 && meta_n) { size_t k = rnd() % meta_n; where = meta_list[k] * bsize + rnd() % meta_live[k]; }     /* the used part of a metadata block the walk read */
-            else where = rnd() % last;
-            if (where >= cur_size) where = rnd() % cur_size;
-            switch (rnd() % 6) {
-            case 0: work[where] ^= (u8)(1u << (rnd() % 8)); break;
-            case 1: work[where] = (u8)rnd(); break;
-            case 2: {                                               /* a 2, 4 or 8 byte field set to an extreme */
-                static const u64 ext[] = { 0, 1, 0x7FFFFFFFull, 0xFFFFFFFFull, 0x7FFFFFFFFFFFFFFFull, 0xFFFFFFFFFFFFFFFFull, 0x8000000000000000ull, 0x10000, 0xFFFF, 0xF30A, 0xEF53 };
-                u64 val = ext[rnd() % (sizeof ext / sizeof *ext)];
-                u32 w = 1u << (1 + rnd() % 3);
-                for (u32 i = 0; i < w && where + i < cur_size; i++) work[where + i] = (u8)(val >> (8 * i));
-                break;
-            }
-            case 3: {                                               /* copy a block over another place */
-                u64 from = rnd() % last, n = 1 + rnd() % 256;
-                if (from + n <= cur_size && where + n <= cur_size) memmove(work + where, work + from, n);
-                break;
-            }
-            case 4: if (where + 8 <= cur_size) { u64 v = rnd(); memcpy(work + where, &v, 8); } break;
-            default: if (rnd() % 16 == 0 && cur_size > 65536) cur_size = cur_size - (rnd() % (cur_size / 4)) / 512 * 512; break;
-            }
-        }
+        u64 cur_size = mutate_image(work, size, last, bsize, nmut, true);
         alarm(20);
         struct timespec t0, t1;
         clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -412,17 +671,121 @@ static int cmd_fuzz(const char *imgpath, u64 offset, u64 seed, u64 count, u32 nm
     return 0;
 }
 
+/* wfuzz SEED COUNT MUTATIONS SCRIPT POOL: the writer on damaged volumes. Each iteration damages a copy of the image in memory as `fuzz` does, opens it read-write (the
+ * writes go to the copy), and runs the operation script on it: the writer must refuse, or fail operations with an error, and never crash, overrun or hang (the
+ * sanitizers and a time limit of 20 s per iteration watch). The damage that it cannot see (a bitmap that lies about a block in use) it may make worse: that is what
+ * e2fsck is for, and why a volume marked with errors or not clean is refused. */
+static int cmd_wfuzz(const char *imgpath, u64 seed, u64 count, u32 nmut, const char *script, const char *pool) {
+    u8 *orig;
+    u64 size;
+    if (load_all(imgpath, &orig, &size)) { fprintf(stderr, "cannot read %s\n", imgpath); return 2; }
+    u8 *work = malloc(size + 64);
+    u32 bsize = 1024;
+    {
+        Ctx c;
+        memset(&c, 0, sizeof c);
+        c.src.mem = orig;
+        c.src.size = size;
+        c.dev.read = src_read;
+        c.dev.ctx = &c.src;
+        c.dev.size = size;
+        c.dev.sector = 512;
+        c.chunk = 65536;
+        char why[200];
+        ext4_meta_hook = meta_note;
+        if (ext4_vol_open(&c.v, &c.dev, 0, why, sizeof why)) { fprintf(stderr, "the image to fuzz does not open: %s\n", why); return 2; }
+        bsize = c.v->bsize;
+        u64 n;
+        cmd_walk(&c, "/", 1 << 20, true, &n);
+        ext4_vol_close(c.v);
+        ext4_meta_hook = NULL;
+    }
+    meta_live = malloc((meta_n ? meta_n : 1) * sizeof *meta_live);
+    for (size_t k = 0; k < meta_n; k++) {
+        u32 live = bsize;
+        while (live > 1 && orig[meta_list[k] * bsize + live - 1] == 0) live--;
+        meta_live[k] = live;
+    }
+    u64 last = size;
+    while (last > 4096) {
+        bool zero = true;
+        for (u64 i = 0; i < 4096 && zero; i++) zero = orig[last - 4096 + i] == 0;
+        if (!zero) break;
+        last -= 4096;
+    }
+    signal(SIGALRM, on_alarm);
+    rng_state = seed * 0x9E3779B97F4A7C15ull + 1;
+    g_ops_quiet = true;
+    u64 opened = 0, refused = 0, written = 0, maxms = 0;
+    for (u64 it = 0; it < count; it++) {
+        memcpy(work, orig, size);
+        mutate_image(work, size, last, bsize, nmut, false);
+        g_work = work;
+        g_work_size = size;
+        alarm(20);
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        Ctx c;
+        memset(&c, 0, sizeof c);
+        c.src.mem = work;
+        c.src.size = size;
+        c.dev.read = src_read;
+        c.dev.write = src_write;
+        c.dev.flush = src_flush;
+        c.dev.ctx = &c.src;
+        c.dev.size = size;
+        c.dev.sector = 512;
+        c.chunk = 65536;
+        char why[200];
+        int rc = ext4_vol_open(&c.v, &c.dev, 0, why, sizeof why);
+        if (rc == 0) {
+            opened++;
+            c.v->now_sec = 1767225600ull;
+            if (ext4_rw_check(c.v, why, sizeof why) == 0 && ext4_rw_begin(c.v) == 0) {
+                written++;
+                cmd_ops(&c, script, pool);
+                if (c.v) {
+                    ext4_rw_end(c.v);
+                    u64 n = 0;
+                    cmd_walk(&c, "/", 1 << 20, true, &n);               /* and what it left is read again */
+                }
+            } else {
+                refused++;
+            }
+            if (c.v) ext4_vol_close(c.v);
+        } else {
+            refused++;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        alarm(0);
+        u64 ms = (u64)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
+        if (ms > maxms) maxms = ms;
+    }
+    printf("wfuzz: %llu iterations, %llu opened, %llu written (%llu operations failed with an error), %llu refused, slowest %llu ms\n", (unsigned long long)count,
+           (unsigned long long)opened, (unsigned long long)written, (unsigned long long)g_ops_errors, (unsigned long long)refused, (unsigned long long)maxms);
+    free(work);
+    free(meta_live);
+    free(orig);
+    return 0;
+}
+
+extern u32 e4j_test_cap;                                        /* (ext4_journal.c, host build: the journal taken as this many blocks long) */
+
 int main(int argc, char **argv) {
     crc_init();
+    if (getenv("EXT4TOOL_JCAP")) e4j_test_cap = (u32)strtoul(getenv("EXT4TOOL_JCAP"), NULL, 0);
     if (argc < 3) { fprintf(stderr, "usage: see the header of tests/host/ext4tool.c\n"); return 2; }
     const char *image = argv[1];
     u64 offset = 0;
     u32 chunk = 65536, oflags = 0;
+    bool rw = false;
     int i = 2;
     for (; i < argc && argv[i][0] == '-' && argv[i][1] == '-'; i++) {
         if (!strcmp(argv[i], "--offset") && i + 1 < argc) offset = strtoull(argv[++i], NULL, 0);
         else if (!strcmp(argv[i], "--chunk") && i + 1 < argc) chunk = (u32)strtoul(argv[++i], NULL, 0);
         else if (!strcmp(argv[i], "--noreplay")) oflags |= E4_OPEN_NOREPLAY;
+        else if (!strcmp(argv[i], "--rw")) rw = true;
+        else if (!strcmp(argv[i], "--cut") && i + 1 < argc) g_cut = strtoull(argv[++i], NULL, 0);
         else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
     }
     if (i >= argc) return 2;
@@ -430,6 +793,10 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "fuzz")) {
         if (i + 1 >= argc) return 2;
         return cmd_fuzz(image, offset, strtoull(argv[i], NULL, 0), strtoull(argv[i + 1], NULL, 0), i + 2 < argc ? (u32)strtoul(argv[i + 2], NULL, 0) : 4);
+    }
+    if (!strcmp(cmd, "wfuzz")) {                                /* wfuzz SEED COUNT MUTATIONS SCRIPT POOL */
+        if (i + 4 >= argc) return 2;
+        return cmd_wfuzz(image, strtoull(argv[i], NULL, 0), strtoull(argv[i + 1], NULL, 0), (u32)strtoul(argv[i + 2], NULL, 0), argv[i + 3], argv[i + 4]);
     }
     if (!strcmp(cmd, "dxhash")) {                               /* dxhash VERSION SEED-UUID NAME...: the directory hash of each name, as `debugfs dx_hash` prints it (no image is read) */
         if (i + 1 >= argc) return 2;
@@ -454,8 +821,9 @@ int main(int argc, char **argv) {
     }
     Ctx c;
     memset(&c, 0, sizeof c);
-    c.src.f = fopen(image, "rb");
+    c.src.f = fopen(image, rw ? "r+b" : "rb");
     if (!c.src.f) { perror(image); return 2; }
+    if (g_cut) setvbuf(c.src.f, NULL, _IONBF, 0);
     fseeko(c.src.f, 0, SEEK_END);
     c.src.size = (u64)ftello(c.src.f) - offset;
     c.src.base = offset;
@@ -463,6 +831,10 @@ int main(int argc, char **argv) {
     c.dev.ctx = &c.src;
     c.dev.size = c.src.size;
     c.dev.sector = 512;
+    if (rw) {
+        c.dev.write = src_write;
+        c.dev.flush = src_flush;
+    }
     c.chunk = chunk;
     char why[256];
     int rc = ext4_vol_open(&c.v, &c.dev, oflags, why, sizeof why);
@@ -472,6 +844,16 @@ int main(int argc, char **argv) {
     }
     Ext4Vol *v = c.v;
     int ret = 0;
+    if (rw && !strcmp(cmd, "ops")) {                                   /* the read-write mount */
+        rc = ext4_rw_check(v, why, sizeof why);
+        v->now_sec = 1767225600ull;
+        if (!rc) rc = ext4_rw_begin(v);
+        if (rc) {
+            printf("rw refused: %d %s\n", rc, why);
+            ext4_vol_close(v);
+            return 3;
+        }
+    }
     if (!strcmp(cmd, "journal")) {                                     /* what the replay of the journal did at the open */
         printf("needs_recovery=%d replayed=%d transactions=%u blocks=%u revoked=%u badsum=%u why=%s\n", (v->incompat & E4_INCOMPAT_RECOVER) ? 1 : 0, v->jr_done ? 1 : 0,
                v->jr_trans, v->jr_blocks, v->jr_revoked, v->jr_badsum, v->jr_why);
@@ -667,10 +1049,29 @@ int main(int argc, char **argv) {
         if (rc) { printf("error %d\n", rc); ret = 1; }
         else printf("bsize=%llu blocks=%llu bfree=%llu bavail=%llu files=%llu ffree=%llu\n", (unsigned long long)st.bsize, (unsigned long long)st.blocks, (unsigned long long)st.bfree,
                     (unsigned long long)st.bavail, (unsigned long long)st.files, (unsigned long long)st.ffree);
+    } else if (!strcmp(cmd, "ops")) {                                 /* ops SCRIPT [POOL]: the writer (needs --rw) */
+        if (!rw || i >= argc) { fprintf(stderr, "ops needs --rw and a script\n"); ret = 2; }
+        else ret = cmd_ops(&c, argv[i], i + 1 < argc ? argv[i + 1] : NULL);
+        v = c.v;
+    } else if (!strcmp(cmd, "rwcheck")) {                             /* can the writer take this volume: 0, or the reason */
+        char why[256];
+        rc = ext4_rw_check(v, why, sizeof why);
+        printf("rw=%d why=%s\n", rc, why);
     } else {
         fprintf(stderr, "unknown command %s\n", cmd);
         ret = 2;
     }
+    if (v && v->rw) {
+        v->now_sec = 1767225600ull + 999999;
+        u64 tr_w0 = g_dev_writes, tr_k0 = v->n_commits;
+        rc = ext4_rw_end(v);
+        if (rc) { printf("unmount: error %d\n", rc); ret = 1; }
+        if (getenv("EXT4TOOL_TRACE"))
+            fprintf(stderr, "trace end %llu %llu %llu %llu\n", (unsigned long long)tr_w0, (unsigned long long)g_dev_writes, (unsigned long long)tr_k0,
+                    (unsigned long long)v->n_commits);
+    }
+    fprintf(stderr, "device_writes=%llu\n", (unsigned long long)g_dev_writes);
     ext4_vol_close(v);
+    if (c.src.f) fclose(c.src.f);
     return ret;
 }

@@ -1,0 +1,19 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Throws</title></head>
+<body style="margin:0;background:#fff">
+<p id="before">before</p>
+<script>
+document.getElementById("before").textContent = "first script ran";
+function deeper() { throw new Error("boom from the page"); }
+deeper();
+document.getElementById("before").textContent = "not reached";
+</script>
+<p id="after">after</p>
+<script>
+document.getElementById("after").textContent = "second script ran";
+document.getElementById("after").addEventListener("click", function () { null.x = 1; });
+setTimeout(function () { undefinedFunction(); }, 10);
+Promise.reject(new TypeError("nobody catches this"));
+</script>
+<div id="green" style="position:absolute;left:300px;top:20px;width:100px;height:100px;background:#00aa00"></div>
+</body></html>

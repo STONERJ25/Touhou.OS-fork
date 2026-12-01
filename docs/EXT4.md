@@ -1,15 +1,19 @@
-# ext2, ext3 and ext4 (read only), and a Linux root on a disk
+# ext2, ext3 and ext4 (all read, ext4 written, with its journal), and a Linux root on a disk
 
 Linux disks and Linux-formatted sticks are ext4. TouhouOS read FAT (its own volume) and NTFS (the Windows partition of the Dell, [NTFS.md](NTFS.md)) and nothing else, so a Linux disk was a closed box, and the Linux root of the
 compatibility work ([COMPAT.md](COMPAT.md), "The Linux root") lived in RAM, where Python's library and gcc with its headers (a few hundred MB) do not fit. This page describes the driver that reads **ext2, ext3 and ext4**
-volumes: what exists, how it is built, what was checked against what. It never writes: there is no write path of any kind in the code, and none will be added.
+volumes, since 2026-11-30 (phase 3a of [UNIFIED_ROOT.md](UNIFIED_ROOT.md)) **writes ext4 volumes that have no journal**, and since 2026-12-01 (phase 3b) **journaled ones through their journal**, when root asks for it:
+what exists, how it is built, what was checked against what. Writing is a choice, never a default: see "Writing" below for the rule, the feature sets that are written, the refusals and what a crash costs, and
+"The journal, written" for phase 3b.
 
 ```
- user space    mount -t ext4 -o ro /dev/vdb1 /linux        linux /bin/ls /     ls  cat  cp  sha256sum  lsblk (FSTYPE)
+ user space    mount -t ext4 -o ro /dev/vdb1 /linux        mount -t ext4 -o rw /dev/vdc /mnt/w     ls  cat  cp  mv  rm  ln  dd  lsblk (FSTYPE)
  --------------------------------------------------------------------------------------------------------------------------
  VFS           kernel/fs/ext4.c       types "ext2", "ext3", "ext4" (one driver, three names): mount options, one vnode per inode, lookup/readdir/read/readlink,
-                                      statfs; every operation that would write answers EROFS
+                                      statfs; on a read-write mount create/mkdir/symlink/link/unlink/rmdir/rename/write/truncate/chmod/chown/utimes/sync, else EROFS
  parser        kernel/fs/ext4_core.c  superblock, group descriptors, inodes, extent trees and block maps, directories, inline data, symbolic links;  ext4_priv.h  ceilings
+ writer        kernel/fs/ext4_write.c allocation, inodes, extent trees, linear and hash-tree directories, the namespace operations, the orphan list
+ journal       kernel/fs/ext4_journal.c  jbd2 transactions: the running transaction's blocks, commit and checkpoint, the busy list, the replay written to the disk
  block layer   kernel/drivers/blk.c   (a few lines added) partitions, /dev nodes, and the filesystem name of a Linux-typed partition for lsblk
 ```
 
@@ -34,9 +38,10 @@ ls -l /mnt/linux ; umount /mnt/linux
 
 | Option | Meaning |
 |--------|---------|
-| `ro` | accepted (the mount is read only whatever is given); **`rw` is refused** with `EROFS` and a log line |
+| `ro` | read only (the default: a mount without `rw` never writes, and has no way to) |
+| `rw` | read-write, **only** for a volume the writer takes (see "Writing"); anything else is refused with `EROFS` and a log line that says why (`ext4: refusing a read-write mount of vdc: its journal uses asynchronous commits ...`) |
 | `nosuid` | really honoured here: the set-user-id and set-group-id bits of every file read as 0 (a stick from somewhere else need not be trusted with them) |
-| `noload`, `norecovery` | the journal of a volume that needs recovery is not replayed: the disk is shown as it is |
+| `noload`, `norecovery` | the journal of a volume that needs recovery is not replayed: the disk is shown as it is (read only: a read-write mount of a volume that needs recovery replays it on the disk, and is refused with these) |
 | `defaults noatime relatime nodev noexec exec suid dev auto noauto user async quiet utf8 errors=* data=* barrier nobarrier discard nodiscard user_xattr nouser_xattr acl noacl commit=* nodelalloc delalloc lazytime i_version init_itable=*` ... | accepted and ignored (the words real Linux systems put in `fstab`) |
 
 The mount applet's `-t` defaults to `fat32` for `/dev/...` sources, so `-t ext4` (or `ext2`, `ext3`) is needed. Owners and permissions are the **real ones** of each inode: the VFS checks uid, gid and mode as for any filesystem
@@ -52,7 +57,8 @@ The mount applet's `-t` defaults to `fat32` for `/dev/...` sources, so `-t ext4`
   * directories in the linear format with or without `filetype`; **hashed directories** (`dir_index`): a lookup goes through the volume's own hash tree (the root, one or two interior levels, a leaf, and the next leaves while a hash continues there;
     all six hash functions: legacy, half MD4, TEA and their unsigned forms, with the superblock's seed), so it reads a few blocks instead of the whole directory; a listing still reads the blocks in order (every leaf is an ordinary directory block and an index
     block looks like one empty entry); a damaged tree is given up with one log line and the directory is searched block by block; names up to 255 bytes; `large_dir` (three levels);
-  * a volume that **needs recovery**: the committed transactions of its journal are **replayed in memory** (see "The journal"), the disk untouched; `-o noload` shows the disk as it is;
+  * a volume that **needs recovery**: the committed transactions of its journal are **replayed in memory** by a read-only mount (see "The journal, replayed in memory"), the disk untouched; `-o noload` shows the disk as it is;
+    a read-write mount writes the replay to the disk (phase 3b, "The journal, written");
   * **extended attributes** (in the inode and in an attribute block, shared or not; values in their own inode with `ea_inode`) and **POSIX ACLs**, for the Linux personality's `getxattr`, `lgetxattr`, `fgetxattr`, `listxattr`, `llistxattr`, `flistxattr`
     (see "Extended attributes and ACLs"; the ACLs are shown, not enforced);
   * symbolic links (fast, in the inode; slow, in a block or by extents; inline), device, fifo and socket inodes (listed with the right mode and `st_rdev`, content operations answer `ENXIO`), hard links (one vnode per inode),
@@ -64,8 +70,8 @@ The mount applet's `-t` defaults to `fat32` for `/dev/...` sources, so `-t ext4`
 * **Refused with an error, never a crash:** an *incompat* feature this driver does not know (`compression`, `dirdata`, an external journal device `journal_dev`, bits that did not exist when this was written: the mount fails with `EINVAL` and the log names them);
   a volume whose geometry does not add up (see below); an **encrypted** inode (`encrypt`: the file, directory or link answers `ENOKEY` for its content; it can be `stat`ed and named by its (encrypted) entry, nothing more);
   a name that contains `/` or a NUL (not listed; the first is logged); an inode of a reserved number (3 to 10 and 1: the journal, the resize inode, ...) reached through a directory entry (`EIO`, as for any corrupt volume).
-* **Not done, and out of scope:** writing of any kind (the journal replay is in memory only), verifying the checksums of the volume's metadata, enforcing ACLs in permission checks (see "Extended attributes and ACLs"), changing attributes (`setxattr`
-  and `removexattr` answer "not supported"), fast-commit replay, the hash of `casefold` directories (they are searched block by block), quotas, encryption, compression, external journals, `sb=` (a backup superblock), `-o rw`, mounting at boot, `fsck`.
+* **Not done, and out of scope:** writing a volume with a journal (phase 3b; the journal replay is in memory only) or with the features "Writing" lists as refused, verifying the checksums of the volume's metadata when reading, enforcing ACLs in permission checks (see "Extended attributes and ACLs"), changing attributes (`setxattr`
+  and `removexattr` answer "not supported"), fast-commit replay, the hash of `casefold` directories (they are searched block by block), quotas, encryption, compression, external journals, `sb=` (a backup superblock), mounting at boot, `fsck`.
 
 ## The on-disk structures as implemented
 
@@ -105,7 +111,8 @@ first entry is empty and covers it, followed by the same `limit`/`count`/pairs a
 
 ## The journal, replayed in memory (second round)
 
-A volume whose last user did not unmount it (`needs_recovery`) has committed transactions in its journal that may not have reached their places. The mount now **replays them in memory**: a table of volume block -> the journal block that holds its newest committed copy is built
+A volume whose last user did not unmount it (`needs_recovery`) has committed transactions in its journal that may not have reached their places. A read-only mount **replays them in memory** (a read-write one, since phase 3b,
+writes the same copies to their places: "The journal, written"): a table of volume block -> the journal block that holds its newest committed copy is built
 at the mount, and every read of such a block (metadata through the cache, file data through the direct path) is served from the journal. **The disk is never written**: the volume still needs its recovery afterwards, which the next Linux or `e2fsck` does, and the log says so:
 
 ```
@@ -155,15 +162,256 @@ together (possibly less); a user named in the ACL, or in a named group, gets the
 grants), and in two cases be allowed what Linux would refuse: a named-user or named-group entry that denies, and an owning-group entry narrower than the mask. The volume is read only, so "allowed" means reading. Enforcing them needs an optional permission operation in `VNodeOps`
 (a few lines in vfs.c, which the lead owns) and POSIX.1e's check (owner; named user; owning and named groups, any of them matching; other; all but owner and other masked) on the decoded entries; both are described in the agent's report, neither is done.
 
+## Writing (phase 3a of UNIFIED_ROOT.md, 2026-11-30)
+
+The unified root will live on ext4 ([UNIFIED_ROOT.md](UNIFIED_ROOT.md), phase 3). This round writes volumes **without a journal**: `kernel/fs/ext4_write.c`, built for the host by `tests/host/ext4tool.c` like the reader.
+Sources: the ext4 disk layout document (superblock, group descriptors, bitmaps, inodes, extent trees, linear and hash-tree directories, the checksums of `metadata_csum` and `gdt_csum`) and the manual pages of e2fsprogs; no code of
+Linux or e2fsprogs was read. `e2fsck -fn` and `debugfs` are the oracle of every test.
+
+### The rule: writing is a choice
+
+A volume is written only when **all** of these hold, else `mount -o rw` fails with `EROFS` and one log line with the reason, and `-o ro` mounts it as before:
+
+* root says `mount -t ext4 -o rw` (the mount system call is root's; nothing mounts an ext volume by itself);
+* the block device can be written under the block layer's rules: `blk.ro` (the internal SATA and NVMe disks) without a `blk.rw=` that names the partition, or a write-protected medium, refuse it (`the device is read-only (blk.ro is set and blk.rw= does not name it)`); this driver never loosens what the kernel allows;
+* every feature of the volume is one the writer writes correctly (below), its journal (if it has one) is of the kind "The journal, written" describes, it uses extents (an ext2/ext3 volume of block maps is refused), and it is clean:
+  not marked with errors, unmounted cleanly last time or (with a journal) left with a journal to replay; without a journal, no orphan list (`run e2fsck on it first`).
+
+| Feature sets written | |
+|---|---|
+| compat | `has_journal` (an internal journal, version 2: see "The journal, written"), `ext_attr` (attributes are kept as they are: those in the inode's body survive every rewrite of the inode, an attribute block loses one reference when its inode is freed; new attributes are not written), `resize_inode` (its reserved descriptor blocks are never touched), `dir_index`, `sparse_super2`, `dir_prealloc`, `imagic_inodes`, `stable_inodes` |
+| incompat | `filetype`, `extent` (required), `64bit`, `flex_bg`, `meta_bg`, `metadata_csum_seed`, `large_dir` (a third index level), `needs_recovery` (with a journal: replayed on the disk by the read-write mount, set while it lasts) |
+| ro_compat | `sparse_super`, `large_file`, `huge_file`, `uninit_bg` (the crc16 `gdt_csum`), `dir_nlink`, `extra_isize`, `metadata_csum` |
+
+That is what `mkfs.ext4` makes with the defaults of e2fsprogs 1.47 (`has_journal ext_attr resize_inode dir_index filetype extent 64bit flex_bg sparse_super large_file huge_file dir_nlink extra_isize metadata_csum`), with or without the journal (`-O ^has_journal`), and its variants with
+`^metadata_csum`, `uninit_bg`, `^64bit`, `^flex_bg`, `meta_bg`, 128-byte inodes, 1 KiB, 2 KiB, 4 KiB and 64 KiB blocks, all tested. **Refused** (read only, with the reason): `inline_data`, `encrypt`, `casefold` (phase 3c), `bigalloc`,
+`quota`, `project`, `mmp`, `ea_inode`, `orphan_file`, `fast_commit`, `verity`, `compression`, `dirdata`, `lazy_bg`, snapshots, `replica`, the `read-only` flag, every bit this driver does not know, and the journals "The journal, written" lists.
+Inside a writable volume a few inodes are refused one by one: an ext2/ext3 block map (from a volume converted to extents) can be read, renamed, linked and removed, and is written only once it is truncated to nothing (it becomes an extent file);
+a write into an unwritten (preallocated) extent answers `EOPNOTSUPP`; a directory whose hash tree is damaged, an encrypted or casefold inode, and inline data are not changed (`EIO`).
+
+### What is written, and how
+
+* **The superblock.** At the read-write mount the mount count and the mount time. At the **first change after a sync** the state "not clean" (bit 0 of `s_state` cleared, written and flushed before any changed block can reach the
+  disk: a crash is then seen by the next mount, which refuses `rw`, and by `e2fsck`); at every sync (`sync(2)`, `fsync`, the shutdown's sync, the unmount) everything is written back, the device's cache flushed, and then the state
+  "clean" again with the free block and inode counts (kept exact by every allocation, starting from the sums of the group descriptors) and the write time; not after a failed write (the log says so, the volume keeps asking for
+  e2fsck, and every further change answers the error). The shutdown syncs without unmounting, so a volume left mounted read-write is clean after it, as FAT's volume is ([STORAGE.md](STORAGE.md)). The superblock's checksum with
+  `metadata_csum`. The backup superblocks are not touched (Linux does not either, outside resizing).
+* **Checksums**, each brought up to date when its structure changes: the superblock (crc32c of its first 1020 bytes), group descriptors (crc32c of the group number and the descriptor, its low 16 bits; or the crc16 of `gdt_csum` over
+  the uuid, the group number and the descriptor), block and inode bitmaps (crc32c of the bitmap's bytes, stored in the descriptor), inodes (crc32c of the inode number, its generation and the whole inode), extent blocks (after the
+  `eh_max` entries), directory leaf blocks (the 12-byte tail entry), hash-tree nodes (after `limit` slots: the header and the slots in use and the tail with its checksum zeroed) and an attribute block whose reference count changes.
+  All seeded with the crc32c of the uuid (or `s_checksum_seed`). The one checksum that took a correction was the hash-tree node's, which covers its 8-byte tail with the checksum field as zeros (`e2fsck` said "root node fails checksum").
+* **Allocation.** Block bitmaps and inode bitmaps with their counts and checksums; a bitmap that was never initialised (`BLOCK_UNINIT`, `INODE_UNINIT`) is made at its first use: the inode bitmap empty, the block bitmap with the
+  group's superblock copy, descriptor blocks (old-style table and reserved growth, or the `meta_bg` block), and every group's bitmaps and inode table that lie in it (`flex_bg` puts them together); it must agree with the
+  descriptor's free count, or nothing is allocated in that group (logged once). The padding bits past a group's end are set. `bg_itable_unused` grows as inodes are taken, the lowest free inode of a group first, so that no slot of an
+  uninitialised part of an inode table is exposed without being written. Placement: a file's blocks start in its inode's group and continue after its last allocation (a 100 MB file is one run of extents); a new directory goes to a
+  group with more free inodes and blocks than the average (round robin), anything else to its parent's group. Freed blocks leave the metadata cache, so that an old copy can never be written over what the block becomes next.
+* **Inodes.** A new inode is written whole (zeros, then mode, owner, the four times with nanoseconds and epoch bits, `i_extra_isize` from `s_want_extra_isize`, a generation, the extent root, its checksum). A rewrite changes only
+  the fields the driver keeps (mode, owner, size, links, blocks, flags, `i_block`, times): extended attributes in the inode body, `i_file_acl`, the project id survive. A freed inode gets links 0 and a deletion time (what `e2fsck`
+  expects of a free inode). Link counts stop where the format says: a file's 65 000th name is its last (the next `link` answers `EMLINK`), a directory takes 64 998 subdirectories (65 000 links), and with
+  `dir_nlink` more: its count then says 1 ("not known") for good.
+* **Extent trees.** Writing into a hole allocates the run and records it, merging with the extent before when the blocks continue it (up to 32 768 blocks per extent). A full leaf splits; at the right edge of the tree only its last
+  entry moves (sequential writes leave full nodes behind); a full root moves its entries into a new block and the tree gets a level deeper (up to the format's 5). A split inside the tree and every truncation **pack the tree again**
+  (every node full but the last of its level, no more levels than the entries need: `e2fsck` offers to "narrow" or "shorten" any other tree). Truncation frees the blocks past the end, the nodes that emptied, zeroes the rest of
+  the last block (a file that grows again reads zeros there), and keeps holes holes.
+* **Directories.** Linear blocks: an entry goes into the slack after a live entry or into an unused one; removal merges the record into the one before it (or marks the first entry of a block unused); the checksum tail is kept.
+  A linear directory that needs a second block becomes a **hash tree** (as Linux does it): its entries move to a new leaf, block 0 becomes the root with the superblock's default hash. A full leaf is split by hash at half its bytes
+  (with the continuation bit when one hash spans the cut), a full index node splits, a full root gets one level more (one interior level, two with `large_dir`). Leaves are never merged when they empty (Linux does not either).
+  `mkdir` writes "." and ".." and the links; `rmdir` only of an empty directory; `rename` in one directory, across directories (the moved directory's ".." and both parents' links), over an existing file or empty directory
+  (the replaced inode loses its link and is freed when nobody holds it), never a directory below itself (`EINVAL`) or over a directory above the source (`ENOTEMPTY`), the same answers Linux gives (the randomized tests check every
+  one against Linux). Symbolic links under 60 bytes in the inode, longer ones (up to the block size) in a block by an extent.
+* **Data** goes from `write()` to the device at once, into blocks allocated before their extent is recorded (a failure in between leaves no extent pointing at unwritten blocks); a partial block is read, changed and written. The page
+  cache ([PAGECACHE.md](PAGECACHE.md)) holds no dirty pages of an ext4 file: the VFS copies what `write()` wrote into the pages that mappings share and trims them at a truncation, as for FAT. Metadata goes through the 1 MiB block
+  cache: changed blocks are marked dirty and written back when their slot is needed for another block, at `sync(2)`, at `fsync` (the `sync` vnode operation: the whole volume), at the shutdown's sync, at the unmount, and by the
+  **flusher** (one kernel task, `ext4-flush`, as FAT has one): once a second it syncs a read-write volume whose changes are 5 s old (Linux's ext4 commits every 5 s) or that nobody has used for a second.
+* **The VFS's own changes.** The VFS stamps the creator's ids on a new vnode after `create`, `mkdir` and `symlink` return, and sets the vnode's mode, owner and times itself in chmod, chown, utimes and link; the glue takes those of
+  every live vnode into its inode at the start of every call into the parser (before an operation may touch that inode: `touch f; mv f g` by a user once left root as the owner), at the vnode's release and at the unmount, and gives
+  the vnodes of every inode the parser touched its fields back (link counts after a rename that replaced a file, sizes).
+  `utimes` brings seconds only (the VFS has no nanoseconds to give); the driver's own times (write, create, rename) have nanoseconds from the kernel's clock.
+* **One inode, one copy.** The parser keeps one `Ext4File` per open inode (with references): a rename that drops the last link of a file somebody has open changes the very object that file's vnode holds, and that inode is freed
+  at its last close (its blocks, its attribute block's reference, its bitmap bit). A vnode released while the mount lock is held waits on a list that the next locked call (or the unmount) finishes.
+
+### What a crash costs without a journal (with one: "The journal, written")
+
+From a change to the next sync the volume says it is in use: after a crash (or a pulled disk) in that time `mount -o rw` refuses it (`it was not unmounted cleanly ...: run e2fsck on it first`), `-o ro` still reads it, and `e2fsck -fy`
+repairs it. A volume that was left alone for a second has been synced by the flusher and is clean. What can be lost: the last few seconds (at most 5 while something keeps writing) of metadata changes (new names, sizes, allocations: a
+file can come back shorter or missing, its blocks counted free again) and the data of blocks whose extent was not yet on the disk. The
+block cache writes dirty metadata back in no particular order between syncs, so a crash can leave a bitmap that disagrees with an inode; `e2fsck` fixes exactly that kind of thing. A file that is open and has no name left is not on an
+orphan list (`s_last_orphan` is never written): on the disk it is a free inode that still holds its blocks, so while one exists a sync writes everything but leaves the volume "in use" (after a crash `e2fsck` frees it); the sync after
+its last close makes the volume clean. The promise "clean means consistent" is tested by cutting the device's write stream at random writes (`test_a_crash_at_any_write`): every cut that left the state "clean" passes
+`e2fsck -fn` as it is, every other cut is repaired by `e2fsck -fy`. Phase 3b (the journal) is what makes a crash cost nothing.
+
+### Tests of the writer
+
+Host (`python tools/hosttest.py discover -s tests/host -p "test_ext4.py" -k Write`, 20 tests, about two minutes; `tests/host/ext4ops.py` is the machinery and also a command line for longer runs):
+
+| Test | What it shows |
+|------|---------------|
+| `test_randomized_4k_default_features`, `_1k_blocks`, `_gdt_csum_without_metadata_csum`, `_32_byte_descriptors_no_flex_bg`, `_128_byte_inodes`, `_meta_bg`, `_64k_blocks` | **randomized operation sequences** (create, mkdir, symlink, link, unlink, rmdir, rename over anything, writes of 1 byte to 1 MiB at any offset with holes, truncate up and down, chmod, chown, utime, an open file losing its last name and written to before its close, sync, a remount) in small directories and a big one, names of 1 to 255 bytes with UTF-8; each operation is applied first to a directory of the Linux file system, and the writer (through `ext4tool --rw ops`) **must give the same answer** (the count or the errno); after every round of 500, `e2fsck -fn` must say nothing at all and `debugfs` (`rdump` of the whole tree, `ls -l` and `stat` of every inode) must read the model back: names, kinds, contents, link targets, modes, owners, sizes, link counts, which names share an inode. 2500, 1500, 1000, 1000, 1000, 1000 and 800 operations |
+| `test_a_directory_becomes_a_two_level_hash_tree` | 6000 names in one directory on 1 KiB blocks: linear, a tree, an index of two levels (`dxinfo` says levels=1); a third removed, renames out and in, grown again; every name found through the tree (no fallback); e2fsck and debugfs after each round |
+| `test_large_dir_a_third_index_level` | `large_dir`: 40 000 names of 240 to 248 bytes on 1 KiB blocks, an index of three levels (levels=2), 70 000 operations in three rounds, about a minute |
+| `test_extent_trees_grow_split_and_shrink` | a file of 3000 extents on 1 KiB blocks (depth 2), 750 more written into its holes (splits inside full leaves, the tree packed again), cut back to nothing in six steps; e2fsck has nothing to say (not even "could be narrower") |
+| `test_refusals_with_their_reasons` | a journal, `inline_data`, an ext2 volume, and `bigalloc`, `mmp`, `quota`, `encrypt`, `casefold`, `project`, `ea_inode` each alone on a volume without a journal; a volume not unmounted cleanly, one marked with errors: refused, each with its reason; the writer does not start |
+| `test_a_read_only_open_never_writes` | a walk of a writable volume without `--rw` and with it (the writer not started): 0 device writes, the image unchanged |
+| `test_times_owners_and_an_open_file_without_a_name` | times with nanoseconds as debugfs shows them (`0x499602d2:000001bc`), owners above 16 bits, the creation time; a file written, opened, unlinked, written again and closed: the free counts come back exactly |
+| `test_a_full_volume` | a short write, then `ENOSPC`; the last inode, then `ENOSPC`; e2fsck clean; every block and inode back after the removals |
+| `test_one_write_of_150_mib` | one write call of 150 MiB (more than one extent can hold): several extents, e2fsck clean, debugfs reads the bytes back |
+| `test_link_counts_at_their_limit` | 64 998 subdirectories: 65 000 links; one more: 1 (`dir_nlink`); e2fsck clean with both; a file's 65 000th link, then `EMLINK`, and the same for a directory without `dir_nlink` (counts set just below the limit by `debugfs`). It failed before the fix of 2026-11-30 (the writer stopped one link short) |
+| `test_a_crash_at_any_write` | a run of 400 operations cut at 40 random device writes (and 300 on 1 KiB blocks at 30): "clean" on the disk is clean for `e2fsck -fn`, "not clean" is repaired by `e2fsck -fy` (by hand: 200 cuts of a run of 605 operations, 5 left it clean, 195 were repaired) |
+| `test_the_writer_on_damaged_volumes` | copies of two writable volumes damaged in memory (`ext4tool wfuzz`: four changes each, three quarters in the metadata), opened read-write and given 180 operations: refused or errors, never a crash, an overrun or a hang under the sanitizers (300 per volume; `TOUHOU_EXT4_WFUZZ=N`; by hand 5000 volumes with six changes each: 4553 written, 447 refused, the slowest 894 ms) |
+| `test_clean_after_a_sync_in_use_after_a_change` | a crash right after a sync: clean, taken read-write again; after an unsynced change: "not clean", refused until `e2fsck -fy`; an open file without a name keeps the volume "in use" across a sync until its close |
+| `test_existing_files_keep_their_attributes` | on a volume of `mke2fs -d` with attributes in inodes and blocks and ACLs: renames, chmod, chown, writes and truncations keep every attribute; e2fsck clean |
+
+Longer runs by hand (`python3 tests/host/ext4ops.py build/host-ext4/ext4tool /tmp/w --steps N --block B --mkfs "..."`): see "State" below for the longest.
+
+QEMU (`python tools/qemu-slot.py --slots 2 -- python tests/run_all.py ext4_write`):
+
+| Test | Covers |
+|------|--------|
+| `ext4_write_with_native_tools_and_e2fsck_agrees` | a 320 MiB volume of `mkfs.ext4 -O ^has_journal` (with a tree of `mke2fs -d` on it) mounted `-o rw`: `mkdir -p`, `cp`, `ln -s`, `ln`, `mv` of a file and of a directory, `rm`, `rm -r`, `chmod`, `chown`, `touch`, a user's own files (`su`: created, moved, a directory, a link: the user's ids on the disk), 400 long names in one directory (a hash tree), 100 MB with `dd` from `/dev/zero`, a 100 MB file copied from a read-only ext4 volume; `/proc/mounts` says `rw`; `sync`, `umount` (the log says `clean`), a read-only mount reads it back (md5). Then the host: `e2fsck -fn` says nothing; debugfs reads modes, owners, link counts, the fast link's target, sizes, the moved directory's "..", the hash tree, and the md5 of the three big files. A journaled volume, an `inline_data` one and one with a `ro_compat` bit nobody knows (it mounts read-only as before) are refused `rw` with their reasons and are unchanged |
+| `ext4_write_refused_on_a_read_only_device` | under `blk.ro` an NVMe disk with a writable volume: `-o rw` refused (`the device is read-only (blk.ro ...)`), `-o ro` works, the image is unchanged |
+| `ext4_write_randomized_through_system_calls` | the host's randomized sequences through a running kernel: `tests/host/ext4ops_run.c`, a static Linux program (built by `ext4ops.py --guest-prepare` in WSL and brought on a small ext4 volume with the script, the pool and Linux's answers), does 4000 random operations on a volume mounted `-o rw`: the Linux personality, the VFS, the glue and the writer (4104 in 5 s). Every answer is Linux's but for two errors of the VFS (see "State"), and no path is longer than this kernel's `PATH_MAX` lets it be; then `e2fsck -fn` says nothing and debugfs reads the model back (`--guest-check`). By hand, `TOUHOU_EXT4_GUEST_STEPS=15000 TOUHOU_EXT4_GUEST_SEED=62`: 15 434 operations in 43 s, the same |
+| `ext4_write_open_file_without_a_name_poweroff_and_power_loss` | a file removed while a process reads it keeps its blocks until the process is gone (`df`); `poweroff` without `umount` leaves the volume clean (`dumpe2fs`, `e2fsck -fn`); a volume left alone for a second is clean (the flusher) even when the power then goes; the power going while a process writes leaves it "not clean": the next boot refuses `-o rw` with the reason, `-o ro` reads it, `e2fsck -fy` makes it clean |
+| `ext4_write_by_linux_programs` | the unified root's case: Linux programs (coreutils, dash, bash of the Linux root, itself an ext4 volume mounted read-only on `/linux`) write into a read-write ext4 volume on `/tmp/w`: `mkdir -p`, `seq`, `cp`, `mv`, `ln -s`, `ln`, `chmod`, `touch -d`, `rm`, `cp -r /etc`, 300 files from a shell loop and their removal, `dd` of 20 MB, and the root's whole `/usr` copied by its own `cp -dR`; `e2fsck -fn` clean, debugfs reads modes, the time `touch` set, link counts, the link, sizes and contents, and its dump of the copied `/usr` equals its dump of the original (`diff -r`) |
+
+The read-only tests (`ext4_mount_read_walk_and_refuse_every_write` and the others) still refuse every write of a read-only mount with `Read-only file system` and leave every image unchanged.
+
+### Speed (QEMU TCG, virtio-blk, a quiet PC)
+
+| What | Result |
+|------|--------|
+| `dd if=/dev/zero of=/mnt/w/zeros100 bs=1M count=100` | 0.7 to 1.2 s: 99 to 167 MB/s by dd's own clock, 81 to 136 MB/s by the wall clock (eight runs; the faster ones on a quieter PC) |
+| `cp` of a 100 MB file from another (read-only) ext4 volume | 1.7 to 2.8 s |
+| `sync` after that | 0.1 to 0.6 s on a quiet PC, 2.3 s once while a whole test suite ran beside it |
+| the Linux root's `/usr` (122 names) by its own `cp -dR` | 0.3 to 0.4 s |
+
+### Not done (phase 3a)
+
+**Dirty pages**: file data is written through at `write()`, not kept in the page cache to be written back later (the page cache of this kernel holds no dirty pages for any disk file system, FAT's
+neither, and a `MAP_SHARED` mapping of an ext4 file is private, as one of a FAT file is); write-back of data, and the delayed allocation that comes with it, needs dirty pages in `kernel/mm/pagecache.c` first, a decision
+outside this driver. New extended attributes (`setxattr` answers "not supported"); writing inline data, `casefold` directories (3c), `bigalloc`, quotas, encryption; special files (the writer makes fifos and sockets when
+`create` asks with their mode, but no system call does so on a disk yet: the Linux personality's `mknod` makes fifos on tmpfs only; device numbers cannot be made at all); `fallocate`, unwritten extents and hole punching;
+on a volume without a journal the orphan list (see "What a crash costs"); `fsync` of one file (it syncs the volume); the blocks reserved for root (`s_r_blocks_count`) are not kept back from other users; a directory with the
+set-group-id bit does not hand its group to new files (the VFS stamps the creator's group, as on every file system here); `s_kbytes_written` and `s_last_mounted` are not updated. Nothing of this ran on the Dell. (The journal,
+the orphan list of a journaled volume and the Linux personality's `fsync` came with phase 3b, below.)
+
+## The journal, written (phase 3b of UNIFIED_ROOT.md, 2026-12-01)
+
+A journaled volume (`has_journal`: what `mkfs.ext4` makes by default) is written **through its journal** (jbd2, metadata journaling in ordered mode): `kernel/fs/ext4_journal.c`, beside the writer, built for the host
+too. A crash at any write leaves a volume that replays (here at the next read-write mount, or by `e2fsck`) to the state of the last commit: no `e2fsck -fy`, no "not clean". Sources: the jbd2 part of the ext4
+disk layout document; the formats were checked against transactions that debugfs's own journal writer makes (`jo -c -v 3`, `jw`, `jc`: the journal superblock's checksum is the crc32c of its 1024 bytes from ~0, the
+descriptor's tail, the commit block's and the tags' are seeded with the crc32c of the journal's uuid) and every test lets `e2fsck` replay what this driver wrote.
+
+### How it writes
+
+* **One running transaction.** Every metadata block the writer changes belongs to it: a dirty slot of the block cache, or, when its slot is wanted for another block, an entry of the transaction's own table (the cache takes
+  it back from there on the next miss: the newest copy is always the one read). **Nothing of a transaction reaches its place before the transaction is committed.**
+* **The commit** (at `sync(2)`, at `fsync` and `fdatasync`, at the flusher's sync every 5 s or after a second of quiet, at the unmount, and before an operation when the transaction has grown past a quarter of the journal)
+  is synchronous and ends with the journal empty again: the journal superblock gets the transaction's start and sequence number; the descriptor blocks and the copies are written (escaped when a copy begins with the
+  journal's magic); **flush**; the commit block; **flush** (from here a crash replays the transaction); every block to its place (the checkpoint, adjacent blocks in one write); **flush**; the journal superblock says "empty"
+  with the next sequence number; **flush**. Four flushes per commit, and a commit of nothing (an `fsync` when nothing changed) only flushes the device.
+* **Why no revoke records**: the journal never holds a committed transaction when the next one starts, so a block that was journaled and then freed can never be replayed over what it became. The replay (in memory and
+  on the disk) still honours the revoke records of journals that Linux wrote.
+* **Ordered mode.** File data goes to its blocks at `write()`, before the commit that makes the metadata point at them; the first flush of the commit makes it durable before the commit block. A block freed in the
+  running transaction is **not handed out again before the commit** (the busy list): data written into it would otherwise overwrite what the committed state still says the block holds. An operation that finds the
+  free space taken by such blocks on a nearly full volume commits first, so a deleted file's space comes back for the next write.
+* **The superblock** travels in every transaction (the free counts and the orphan list's head belong to the metadata they describe). `needs_recovery` is set by the read-write mount and cleared at the unmount, as Linux
+  keeps it; the state stays "clean" (`e2fsck -p` replays and is done). The journal gets the features Linux gives it at its mount: checksums v3 (crc32c) on a volume with `metadata_csum`, 64-bit tags on a `64bit` volume.
+* **The replay on the disk.** A read-write mount of a volume that needs recovery writes the copies the in-memory replay found (the newest committed copy of every block, revokes and checksums honoured) to their places,
+  flushes, and empties the journal with the sequence number after the last transaction; the log says how many transactions and blocks. `-o noload` with `rw` is refused (the journal would be written over).
+* **The orphan list.** A file that loses its last name while open (and a directory removed while it is somebody's working directory) goes on the list whose head is the superblock's `s_last_orphan` and whose links are the
+  inodes' `i_dtime`, in the transaction that removes the name; its last close frees it and takes it off the list in one transaction. After a crash, the next read-write mount frees what the list holds (and truncates an
+  inode Linux put there for an unfinished truncation), and so does `e2fsck` ("Clearing orphaned inode"). A sync while such a file is open now leaves a consistent volume (phase 3a had to leave it "not clean").
+* **A transaction larger than the journal** (one operation that changes more metadata blocks than the journal holds; the smallest journal mkfs makes is 1024 blocks) is written without it, between a "not clean" and
+  a "clean" state on the disk as phase 3a writes, with one log line: a crash in that window costs an `e2fsck`. Not met in any test.
+
+| Journals written | |
+|---|---|
+| taken | an internal journal (inode 8), version-2 superblock, the fs block size, `s_maxlen` within its file, features from revoke, 64bit, csum_v2, csum_v3 (crc32c); empty, or with transactions on a volume that says `needs_recovery` |
+| refused, with the reason | version 1's checksums (compat `checksum`), asynchronous commits, fast commits, unknown journal features, a recorded journal error (`s_errno`), a version-1 superblock, transactions on a volume that does not say it needs recovery, an external journal (`journal_dev`, `s_journal_dev`), a journal shared by several filesystems, `-o noload` on a volume that needs recovery |
+
+### Tests of the journal
+
+Host (`python tools/hosttest.py discover -s tests/host -p "test_ext4.py" -k JournalWrite`; `tests/host/ext4ops.py --jcuts N` by hand):
+
+| Test | What it shows |
+|------|---------------|
+| `test_randomized_on_journaled_volumes` | the randomized sequences (Linux's answers, `e2fsck -fn` and debugfs after every round of 500, each ending with an unmount) on mkfs.ext4's own volume (4 KiB, csum v3 journal, 64-bit tags) and on 1 KiB blocks without `metadata_csum` (a journal without checksums); after the unmount the journal is empty and `needs_recovery` gone |
+| `test_a_crash_at_any_write_replays_to_a_committed_state` | **the crash test of phase 3b**: a run of 400 operations (and 300 on 1 KiB) with every operation's device writes and commits traced (`EXT4TOOL_TRACE`), cut at 40 (30) random writes; each cut is replayed twice, by **`e2fsck -y -E journal_only`** (Linux's replay of this journal: the journal and the orphan list, no repair) and by **this driver's read-write mount**; each result must pass `e2fsck -fn` as it is and hold exactly the names, kinds, modes, owners, sizes and link counts of the model at the last commit before the cut (or at the commit the cut fell into; file contents are not compared: in ordered mode an overwrite of a block that is already the file's reaches the disk at once) |
+| `test_a_journal_that_e2fsprogs_wrote_is_replayed_on_the_disk` | debugfs's transactions (an escaped block, a revoked one, an uncommitted one; no checksums, v2, v3): the read-write mount writes them to their places; the volume equals e2fsck's own recovery block for block, `e2fsck -fn` is clean |
+| `test_an_open_file_without_a_name_survives_a_crash` | open, unlink, write, sync, power gone: the superblock names the orphan; `e2fsck -E journal_only` and this driver's mount each free it; `e2fsck -fn` clean, every block and inode back |
+| `test_a_copy_that_starts_with_the_journals_magic_is_escaped` | the escape of this driver's own commits (the test above covers debugfs's): an inode bitmap made to begin with `C0 3B 39 98` (the only kind of metadata block that can on a volume this size), its transaction committed and the power cut at every write of that commit; both replays leave `e2fsck -fn` clean, alike, with the bitmap as before the commit or beginning with the magic again (11 cuts; the 7 after the commit block replayed it, e2fsck accepting the checksum of the escaped copy) |
+| `test_journals_it_does_not_write_are_refused` | each refused journal of the table above, with its reason; the writer does not start, the image is unchanged |
+
+By hand (`ext4ops.py --jcuts`, 2026-12-01): 100 cuts of a run of 617 operations (4 KiB, csum v3), 60 of 407 (1 KiB), 60 of 407 (no checksums), 40 of 417 (`^64bit`), and the smallest journals mkfs makes (1024 blocks:
+commits before operations): every cut replayed by both to a committed state of the model.
+
+QEMU (`python tools/qemu-slot.py --slots 3 -- python tests/run_all.py ext4_journal`):
+
+| Test | Covers |
+|------|--------|
+| `ext4_journal_power_loss_replays` | native tools write a journaled volume, `sync`, then a process renames and writes for seven seconds (the flusher commits) and the power goes; the next boot's `mount -o rw` replays on the disk (the log says how much) and has everything of the sync; `e2fsck -fn` clean after the unmount; a copy of the lost-power image replayed by `e2fsck -E journal_only` is clean too |
+| `ext4_journal_replayed_on_the_disk_by_a_rw_mount` | debugfs's transactions (escaped, revoked, uncommitted; csum v3) on a volume that needs recovery: `mount -o rw` writes three transactions to their places (the log says so); `e2fsck -fn` clean afterwards, every changed file as e2fsck's own recovery has it |
+| `ext4_journal_fsync_by_a_linux_program` | a Linux `dd conv=fsync` on a journaled volume, the power gone right after it returns (inside the flusher's second of quiet): after e2fsck's replay the file is there with its megabyte |
+| `ext4_journal_randomized_through_system_calls` | the guest's randomized run (`ext4ops_run`, Linux's answers) on a volume of mkfs.ext4's defaults: every commit through the journal, `e2fsck -fn` clean, debugfs equals the model |
+
+## Errors in the middle of an operation (the review of 2026-12-01)
+
+An independent review (`docs/reviews/2026-12-01-ext4.md`, `tests/host/test_ext4_review.py`, `tests/host/ext4review.c`) injected one failing allocation, disk read or disk write at every point of
+chosen operations and required the old promise: a volume that says "clean" passes `e2fsck -fn`. It did not, in 190 of the sweeps' cases (and 69 of 1967 single read faults with the kernel's own
+cache on a 2 GiB volume): an operation that failed after its first change left the volume damaged and then called it clean (F1 to F3, F5, F6, F9 to F12). What changed:
+
+* **The writer's error state** (`e4_error`, F10). Damage the writer notices (a block freed that was free, a descriptor that contradicts its bitmap, an inode that cannot be written or freed) and every
+  public call that fails **after its first change** (each call is guarded: a counter of changed metadata blocks before and after; ENOSPC, which every path that can meet it undoes, is the one
+  exception) end there: the first error is kept, the superblock gets the error bit (`s_state` bit 1), and **nothing more is changed or written**: every later call answers `EROFS`, the flusher and
+  the unmount write nothing, the unmount's log says so, the next `mount -o rw` refuses the volume until `e2fsck` has checked it (what Linux's `errors=remount-ro` does). **With a journal** the running
+  transaction is simply dropped (`e4j_abort`): the disk keeps the state of the last commit, which is consistent, plus the error bit, so the operation that failed halfway (and the others since that
+  commit, as after a crash) leaves no trace. **Without one** the superblock also says "not clean": what reached the disk stays for `e2fsck -fy`, as after a crash. This was chosen over reordering
+  every operation so that each reads and allocates everything before its first change: one mechanism covers every path, including ones nobody has found yet, and with the journal it is exactly
+  transactional. Two reorders that also matter without a journal were made: `ext_split` reads the parent before it changes anything (F12, extents lost), and nothing is undone once a new name is in
+  its directory (F2: the inode was freed under its name; F13: a failed `mkdir` kept a reference).
+* **Extent roots are checked before use** (F4): a damaged entry count made truncate and unlink walk past the 60 bytes of `i_block` (AddressSanitizer caught it); `root_ok` now guards every copy of the root.
+* **A hashed directory is listed in hash order** (F8), as Linux lists it: the cookie is the key of the last name (hash, minor hash) plus one, so a leaf that splits during a listing moves no name past
+  the reader (a listing of 400 names returned up to 145 twice and one never while 800 were added). The leaves and the current leaf's sorted keys are kept per directory and dropped when it changes.
+* **A sync with nothing new writes nothing** (F15): a volume without a journal that keeps an open file without a name stays "in use", and the flusher's sync every second rewrote the superblock and
+  flushed twice although nothing had changed; now it writes nothing, and the flusher no longer even looks: it asks the writer whether there is work (`ext4_pending`: a dirty block or inode, a block
+  of the running transaction, a write since the last sync, or a state "not clean" that a sync would make clean), not whether the state says "in use". The release that ends such a file (its last
+  close) is a change of its own and starts the flusher's clocks; a release that finds the mount's lock taken is closed by the flusher within a second. For a journaled volume (always "clean" on the
+  disk) the flusher had never committed by itself; only `sync`, `fsync` and the unmount did. QEMU's `review_ext4_an_idle_volume_is_left_alone` counts the device writes of ten idle seconds (QEMU's
+  own block statistics), plainly and with a removed file held open, without and with a journal: none in all four.
+* **The journal's own allocations** (found by running the review's sweep on a journaled volume, which the review had not: 3 of the first faults): when a dirty block had to leave the cache
+  and there was no memory for its entry in the running transaction's table, the journal wrote that block to its place at once, so half a transaction reached the disk of a volume that
+  still said clean (e2fsck -fn: a name pointing into a group whose inodes were "uninitialised"). Now the transaction is abandoned and the volume marked (`e4_error`), as for any other
+  failure after a first change; the same for the busy list (blocks freed in the running transaction), whose growth failing let a freed block be handed out before the commit. The
+  second run found the unmount's commit: with no memory for its tables it returned early, and the unmount then cleared `needs_recovery` and wrote a superblock whose counts were never
+  committed. A commit now allocates everything before it changes or writes anything (no memory: all stays as it was, a later sync tries again), and a last commit that fails at the
+  unmount marks the volume.
+* **Not this driver's** (told to the lead for vfs-conformance): F7 (two `O_APPEND` writers: the VFS reads the size outside the file system's lock), F14 (`pagecache_wrote` after the lock), F16 (Linux
+  `pread64`/`pwrite64` borrowing the shared file position).
+
+All 15 tests of `test_ext4_review.py` pass now (`python tools/hosttest.py discover -s tests/host -p "test_ext4_review.py"`, about 4 minutes); the review's sweeps are in its file's command line.
+Its sweeps again on the fixed writer (`python3 tests/host/test_ext4_review.py sweep WORKDIR ...` in WSL; "clean" counts the faults after which the volume said clean, the rest marked it):
+
+| Sweep | Faults | Left clean | Clean but failing `e2fsck -fn` |
+|---|---|---|---|
+| `--script bigdir --n 1500 --block 1024 --size 32 --hot 40 --small-cache` (eight slots: a directory growing into a hash tree; run before the allocators' fix, which only marks more) | 1063 | 468 | 0 |
+| `--script fragment --n 1500 --block 1024 --size 32 --hot 20 --small-cache` (extents split, repacked, truncated; 63 minutes) | 9838 | 718 | 0 (before the allocators' fix of the afternoon: a failed free inside the repacking left "clean" with a wrong free count) |
+| `--steps 300 --seed 242 --size 2048 --kind read --sample 4` (random operations, the kernel's cache, 2 GiB: the review's 69 of 1967) | 1164 | 1009 | 0 |
+| `--steps 300 --seed 243 --size 256 --kind alloc,read --sample 3 --mkfs "-t ext4"` (the same on a journaled volume, which the review did not sweep) | 1162 | 667 | 0 (6 before the journal's fixes below: 3 in the table of the running transaction, 3 in the unmount's commit) |
+
 ## Safety rules
 
-* **Read only for ever.** The vnode operations are lookup, readdir, read and readlink; create, mkdir, unlink, rename, write, truncate, chmod, chown and the time setters exist only as stubs that return `EROFS`. The parser's device interface is a read callback and nothing else.
-  `tests/host/test_ext4.py::Source::test_the_source_has_no_way_to_write` fails if the sources mention `blk_write`, `blk_flush`, a write method or `fwrite`, and the QEMU test compares the checksum of the image after the guest has gone.
+* **Read only unless root asks, and the volume and the device allow it.** A mount without `rw` gives the parser no write callback (`Ext4Dev.write` is NULL), and every operation that would change something answers `EROFS` before it reaches the parser; the writer refuses to
+  start without the callback too. The reader (`ext4_core.c`) mentions no function that writes: `tests/host/test_ext4.py::Source::test_the_reader_has_no_way_to_write` checks that, and that the glue writes only in its write callback, which only a read-write mount gets;
+  `Write::test_a_read_only_open_never_writes` counts the device writes of a whole walk (0), and the QEMU tests compare the checksum of every image that was mounted read-only after the guest has gone.
   Files keep their real modes (a file with mode 0644 owned by root cannot be opened for writing by an ordinary user), but **root can open anything**: the VFS does not look at a read-only mount when a file is opened, so root's `echo x > file` opens and every write fails with `Read-only file system`.
 * **The volume is not trusted.** Every length, block number, extent, count and inode number that comes from the disk is checked before it is used: the geometry of the superblock (block size, group sizes, inode size, counts against each other and against the size of the device),
   the place of every descriptor and inode table, every extent and every block pointer (inside the volume), the extent tree (magic, entry counts against the node's size, depth strictly decreasing, at most 5 levels), directory entries (record length, name length, inode number),
   inline data (against the inode), sizes (a file larger than the format can address is `EIO`). Loops end in `EIO`: a directory walk makes progress on every step, an extent tree cannot loop because the depth decreases, an indirect block chain has three levels at most.
   Nothing recurses on volume data. Memory has fixed ceilings (a 1 MiB cache of metadata blocks, a 64 KiB read-ahead window per open file, the inline data of one inode, and for a directory of 128 KiB or more a name index of at most 8 MiB, freed with the vnode). A damaged file or directory gives `EIO` for that object; the volume stays mounted.
+  **The writer keeps the same rule:** every bitmap, descriptor, extent node and directory block it changes is checked as it is read (an extent tree's depth, a node's counts, a record's length, a block inside the volume), a bitmap that
+  contradicts its descriptor puts the group out of use, its loops are bounded (the extent tree's depth, a fixed number of split attempts, the hops of a hash) and its only recursion is down an extent tree of at most 5 levels.
+  `test_the_writer_on_damaged_volumes` gives damaged volumes to it read-write: refused or errors, never a crash. What it cannot see (a bitmap that calls a block free that a file uses) it may make worse: that is why a volume marked with
+  errors or not clean is refused, and what `e2fsck` is for.
 * **The mount policy never mounts it.** `mountpolicy.c` is not touched; nothing mounts `ext4` but root's `mount`. A device cannot be mounted twice, nor can a disk and one of its partitions.
 * **`blk.ro` stays the default for the internal disks.** This driver does not need it lifted. The detection of the filesystem name for `lsblk` only reads two sectors (the superblock's), of partitions that can hold a Linux filesystem (MBR type 0x83; GPT: Linux data, the
   x86-64 root, /home, /srv, /var, and "basic data", which is what some tools put on a partition that they format as ext4 anyway) and of disks without a partition table; an EFI system partition, the Windows reserved and recovery partitions and unknown types are not read.
@@ -244,7 +492,7 @@ QEMU (`python tools/qemu-slot.py --slots 3 -- python tests/run_all.py ext4_`): `
 
 | Test | Covers |
 |------|--------|
-| `ext4_mount_read_walk_and_refuse_every_write` | the mount policy leaves the disk alone; `lsblk` and `/proc/blkfs` name the filesystems; `mount -o rw` and unknown options are refused with a reason in the log; a walk with `find`, `md5sum` and `readlink` equals the source tree (type, mode, owner, size, time, md5, hard links, links); users' permissions are the inodes' (`su`); `df`; thirteen kinds of write fail with `Read-only file system`; busy while inside; `umount`; ext2 (block maps), ext3, inline data and `meta_bg` volumes the same way; after five mounts, walks and unmounts `/proc/kstats` shows no vnode or open file left, the heap no larger than before (the caches are freed with the volume) and no new warning; every image unchanged |
+| `ext4_mount_read_walk_and_refuse_every_write` | the mount policy leaves the disk alone; `lsblk` and `/proc/blkfs` name the filesystems; `mount -o rw` of the ext3 volume (block maps; until phase 3b it was the ext4 one, journaled) and unknown options are refused with a reason in the log; a walk with `find`, `md5sum` and `readlink` equals the source tree (type, mode, owner, size, time, md5, hard links, links); users' permissions are the inodes' (`su`); `df`; thirteen kinds of write fail with `Read-only file system`; busy while inside; `umount`; ext2 (block maps), ext3, inline data and `meta_bg` volumes the same way; after five mounts, walks and unmounts `/proc/kstats` shows no vnode or open file left, the heap no larger than before (the caches are freed with the volume) and no new warning; every image unchanged |
 | `ext4_on_ahci_nvme_and_virtio_with_partition_tables` | SATA, NVMe and virtio; whole disks, an MBR partition of type 83 and a GPT one; an EFI-typed partition and a Linux-typed one full of garbage are not named; a partition cannot be mounted with its disk |
 | `ext4_on_disks_with_4096_byte_sectors` | a virtio-blk disk and an NVMe namespace with 4096-byte sectors (`logical_block_size=4096`; the partition tables are built with 4096-byte sectors too): a whole disk with a volume of 4 KiB blocks, a GPT partition with a volume of 1 KiB blocks (a Linux kernel would not mount that, but every metadata read of this reader is then ragged against the sectors), an ext3 volume in an NVMe partition; `/proc/partitions` says 4096, `lsblk` names the volumes, each is walked and compared with its source tree, no warning, nothing left behind, images unchanged |
 | `ext4_a_directory_of_twenty_thousand_files_and_a_big_file` | `ls` and `ls -l` of 20 000 entries, every name compared with the source tree (sorted, md5), the files with content read back, a name that is not there is not found, `stat`; a file of 100 MB read with `dd`, `cat` and `md5sum`; the numbers are printed (the volume is unchanged afterwards) |
@@ -327,3 +575,61 @@ point to the new calls instead of `lnx_noxattr`) and `kernel/linux/calls.h` (the
 
 **Not done:** ACLs in permission checks (see the decision above; needs a `VNodeOps` operation in vfs.c); `setxattr`/`removexattr` (`ENOTSUP`; a read-only volume would answer `EROFS` on Linux); fast commits; a wrapped log and async commits were not tested; the replay's superblock is the disk's;
 a journal left by a real kernel was not read; the hash of `casefold` directories; native attribute calls (numbers 86 and 87 stay free).
+
+## State (2026-11-30, branch `agent/ext4-write`, phase 3a: writing without a journal)
+
+**Done and tested:** see "Writing". The writer (`ext4_write.c`), read-write mounts in the glue (with the flusher), and in the reader: one `Ext4File` per inode (a registry with references), a cache that writes its dirty blocks back, and
+the lookup of ".." in a hashed directory (it went through the tree, which does not index "." and "..", and was not found: `cd ..` inside a hashed directory of a mounted volume failed; it now reads block 0). Host: the `Write` group
+(20 tests) and `Source`; QEMU: the five `ext4_write_*` tests; the earlier host groups and QEMU tests still pass: every test of `test_ext4.py` (54, 410 s) on the final code, all 13 `ext4_` QEMU tests together on the final
+kernel (16:38), and the whole host suite (46 files) at 14:22 (later changes touched only the ext4 driver and its tests; of the host tests only `test_ext4.py`
+builds the driver).
+
+**The longest randomized runs** (by hand, `python3 tests/host/ext4ops.py build/host-ext4/ext4tool DIR --steps N --seed S --block B --round R --size MB`): **100 063 operations** on 4 KiB blocks
+(seed 103, a 2 GiB volume, 20 rounds of 5000; at the end 10 818 names of files, 5529 directories, 2336 symbolic links; 650 s), 30 060 on 4 KiB blocks (seed 101, 12 rounds of 2500, 116 s; the code before the link-count fix, the others
+the final code) and 20 039 on 1 KiB blocks (seed 102, 10 rounds
+of 2000, 60 s): every answer the one Linux gave, and after every round `e2fsck -fn` silent and debugfs equal to the model. Besides: 70 000 operations in the `large_dir` run, 200 crash cuts, 5000 damaged volumes.
+
+**Files:** `kernel/fs/ext4_write.c` (new), `ext4_core.c`, `ext4_priv.h`, `ext4.c`; `tests/host/ext4ops.py` (new), `ext4ops_run.c` (new), `ext4tool.c` (`--rw`, `ops`, `rwcheck`, `--cut`, `wfuzz`), `ext4img.py` (the profile
+`w_ext4`), `test_ext4.py`; `tests/case_ext4.py`; this page and the last section of UNIFIED_ROOT.md. Nothing outside them.
+
+**For the lead:** the manual page `initrd/ScarletDevilMansion/share/patchouli/8/mount.pw` still says the ext4 driver never writes and refuses `rw`. A proposal for its line 10, in place of "and never writes ... "Read-only file
+system"": "`mount -t ext4 -o ro /dev/sdb1 /mnt` mounts one read-only (also the default); root's `-o rw` writes a volume without a journal whose every feature the driver writes (what `mkfs.ext4 -O ^has_journal` makes) on a
+device the kernel lets write, and refuses any other with the reason in the kernel log. Without a journal a crash costs a check: from a change to the next sync (`sync`, `umount`, the shutdown, or the driver itself a few seconds
+later) the volume says it is in use, and after a crash it mounts only read-only until `e2fsck -fy` has repaired it." For line 22: "`ro` (the default), `rw` (see above), ...", and "the journal is never replayed anyway" is
+stale since the second round (`noload` now skips the replay in memory). The Linux personality's `fsync` and `fdatasync` answer 0 without calling the file system (`kernel/linux/syscall.c`: `lnx_zero`): a few lines would call
+`VNodeOps.sync` (ext4's syncs the volume, FAT's its file).
+
+**Answers of the VFS that differ from Linux** (`kernel/fs/vfs.c`, not the driver; found by the first run of `ext4_write_randomized_through_system_calls`, where 4089 of 4104 answers were Linux's and these
+were the other 15; the test accepts exactly these two, `ext4ops.vfs_difference`): `open` with `O_CREAT|O_EXCL` of a name that is a symbolic link follows the link (`vfs_open_root` looks the path up following a final link;
+Linux answers `EEXIST` without following it, so here a link whose target cannot be looked up gives that lookup's error: `ENAMETOOLONG` for a link to a 497-byte name); and `link` with a directory as the source answers `EPERM`
+before it looks at the new name (`vfs_link`; Linux says `EEXIST` or `ENOENT` first where they apply). Two small changes: look up without following the last link when `O_CREAT` and `O_EXCL` are both set, and do the
+`exists_check` of the new name before the directory test in `vfs_link`; then `vfs_difference` can go. A third difference came with a longer run (15 000 operations): `PATH_MAX` is 1024 bytes here
+(`kernel/include/vfs.h`), 4096 on Linux, so a path between the two answers `ENAMETOOLONG` (the run had moved a deep tree under a long name, and every later operation inside it failed where Linux's worked). The
+guest's operations now keep their paths under 1000 bytes (`Gen(max_path=...)`, `GUEST_MAX_PATH`); a Linux program with deep trees (a `cp -a` of a source tree with long names) can meet the limit, a decision for the lead.
+
+## State (2026-12-01, branch `agent/ext4-journal`, phase 3b: the journal)
+
+**Done and tested:** see "The journal, written". `kernel/fs/ext4_journal.c` (new): the journal's checks, the running transaction's table, the busy list, the commit with its checkpoint, the replay written to
+the disk; `ext4_write.c`: journaled volumes accepted (`has_journal`, `needs_recovery`), dirty slots handed to the transaction instead of the disk, freed blocks kept back until the commit, the orphan list (added
+at the loss of the last name of an open inode, removed at its release, processed at the read-write mount), `needs_recovery` set at the mount and cleared at the unmount, the superblock in every transaction;
+`ext4_core.c`: the cache takes a block back from the transaction, the replay's last sequence number; `ext4.c`: the mount's log of a replay, the commits in the unmount's line, `fsync` through the flusher's
+own sync; **the Linux personality's `fsync` and `fdatasync`** (`kernel/linux/fsops.c`: `lnx_fsync`, declared in `calls.h`, the two entries of `syscall.c`'s table).
+
+**Files:** `kernel/fs/ext4_journal.c` (new), `ext4_write.c`, `ext4_core.c`, `ext4_priv.h`, `ext4.c`; `kernel/linux/fsops.c`, `calls.h`, `syscall.c` (the fsync and fdatasync entries only); `tests/host/ext4ops.py`
+(`journal_cuts`, `--jcuts`, `--mkfs` for the guest), `ext4tool.c` (`EXT4TOOL_TRACE`, `EXT4TOOL_JCAP`), `test_ext4.py` (`JournalWrite`; the refusal test takes journaled volumes now); `tests/case_ext4.py` (three
+`ext4_journal_*` tests; the native-tools test's refused journal is one with asynchronous commits); this page and UNIFIED_ROOT.md's "State: phase 3b".
+
+**For the lead:** `kernel/linux/syscall.c`'s line with the fsync entries also holds `[LNX_flock]` (apt-recon's): only the two fsync entries changed. The mount manual page (`mount.pw`) still says ext4 never
+writes (see phase 3a's State for the proposed text; journaled volumes are written too now). The three VFS differences of phase 3a's State are unchanged (not this agent's files).
+
+**The review's findings** (merged from `agent/review-ext4` at the lead's request: `docs/reviews/2026-12-01-ext4.md`, `tests/host/ext4review.c`, `tests/host/test_ext4_review.py`,
+`tests/case_ext4_review.py`): fixed as "Errors in the middle of an operation" says (F1 to F6, F8 to F13, F15); the review's tool now builds `ext4_journal.c` too (a fourth part); its 15 host tests
+pass. F7, F14 and F16 are the VFS's and the Linux personality's: `review_ext4_two_appenders_keep_every_line` (QEMU) still fails until vfs-conformance changes `vfs_write`.
+`review_ext4_an_idle_volume_is_left_alone` now counts the device writes of the idle window itself (QEMU's block statistics) instead of comparing the unmount totals, which also count the rounds of
+changes a removed file held open brings (10 writes plainly, 20 held open, none of them while idle); it passes.
+
+**Run on the final code (2026-12-01, the kernel of 15:09):** QEMU: all 17 `ext4_` tests and `review_ext4_an_idle_volume_is_left_alone`, 18 tests, 0 failed (`python tools/qemu-slot.py --slots 3 -- python tests/run_all.py
+"ext4_,=review_ext4_an_idle_volume_is_left_alone"`; at 13:50, before the journal's last fixes, the same 18 passed too). `ext4_mount_read_walk_and_refuse_every_write` had failed since the journal came:
+it required `mount -o rw` of its journaled volume to be refused, and a failed run then left that cached image with `needs_recovery` set; it now asks the refusal of the ext3 volume, and the
+image is made anew. Host, after the journal's last fixes (15:10): `test_ext4_review.py` 15 of 15; `test_ext4.py` 61 of 61 (1052 s); the review's sweeps as in the table of "Errors in
+the middle of an operation" (the journaled one on this code, the others on volumes without a journal, which the journal's fixes do not reach).

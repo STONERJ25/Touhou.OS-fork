@@ -1,7 +1,7 @@
 /* forkbench: what a fork costs (docs/COW.md, "Measurements"). Run it once on a kernel started with "cow=off" and once without, and compare.
  *
  *   forkbench            fork+wait of a process with 1, 16 and 64 MiB of touched private memory (the time of one fork+wait, and the free memory a living child costs),
- *                        then 200 fork+exec of /bin/true
+ *                        then 200 fork+exec of /ScarletDevilMansion/bin/true
  *
  * One line per number: "FORKBENCH name=value". */
 #include <stdio.h>
@@ -69,7 +69,7 @@ int main(void) {
     int bad = 0;
     for (int i = 0; i < 200; i++) {
         pid_t p = fork();
-        if (p == 0) { execl("/bin/true", "true", (char *)NULL); _exit(99); }
+        if (p == 0) { execl("/ScarletDevilMansion/bin/true", "true", (char *)NULL); _exit(99); }
         int st = 0;
         if (p < 0 || waitpid(p, &st, 0) != p || st != 0) bad++;
     }

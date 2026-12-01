@@ -1,7 +1,7 @@
 """Mending at boot: the opt-in kernel word hvfsck=safe (docs/STORAGE.md, "Mending at boot").
 
 A HUMANVILLAGE volume that was not shut down cleanly is gone through before it is mounted (tests/case_fsck.py, fsck_kernel_*). With `hvfsck=safe` on
-the kernel command line, a check that finds damage is followed by the repairs of `fsck -a` on the still unmounted volume (the engine of /bin/fsck,
+the kernel command line, a check that finds damage is followed by the repairs of `fsck -a` on the still unmounted volume (the engine of /ScarletDevilMansion/bin/fsck,
 shared/fatfix.c, in the kernel) and by a second check that reads the volume from the device again; the volume is mounted read-write only if that comes
 out clean (or with harmless leftovers), else read-only as before. These tests boot the kernel on damaged images and look at what it did with them. The
 judges are the host's own run of the same engine (tools/fatck_host.py: the oracle for what a volume should look like afterwards), the independent Python

@@ -6,7 +6,7 @@
 _APPLET_ [_ARGUMENT_...]
 
 # DESCRIPTION
-`kappabox` is a single program that contains most of the everyday commands. Each of them is an applet; the file `/bin/APPLET` is a symbolic link to `kappabox`, and the program looks at the name it was started under to decide which applet to run. That keeps the initrd small and means every tool shares the same option parsing and error messages.
+`kappabox` is a single program that contains most of the everyday commands. Each of them is an applet; the file `/ScarletDevilMansion/bin/APPLET` is a symbolic link to `kappabox`, and the program looks at the name it was started under to decide which applet to run. That keeps the initrd small and means every tool shares the same option parsing and error messages.
 
 `kappabox --list` (or `kappabox` alone) prints the names of all applets. `kappabox ls -l` runs an applet without going through its link.
 

@@ -4,7 +4,10 @@ downloaded into the guest and run with `winrun PROGRAM.EXE`. One boot runs them 
     python tools/qemu-slot.py -- python tests/run_all.py windows
 """
 import functools
+import hashlib
 import http.server
+import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -113,7 +116,7 @@ def windows_gs_base_per_thread():
     inherits it, execve clears it (user/test/gstest.c)"""
     with Qemu(cmdline="text", name="t-windows-gs") as vm:
         vm.expect(test_shell.PROMPT, timeout=300)
-        out, rc = run(vm, "/usr/lib/kernel-tests/gstest", timeout=180)
+        out, rc = run(vm, "/ScarletDevilMansion/lib/kernel-tests/gstest", timeout=180)
         assert rc == 0 and out.rstrip().endswith("gstest: ok") and "FAILED" not in out, f"{rc}\n{out}"
         assert "execve clears the base: ok" in out, out
 
@@ -152,7 +155,8 @@ def windows_c_runtime_programs():
         want = f"/tmp/win/hello.exe: {len((PROGS / 'hello.exe').read_bytes())} bytes, fnv1a64 {fnv1a64((PROGS / 'hello.exe').read_bytes()):016x}\n"
         assert out == want and rc == 0, f"{rc}\n{out}"
         out, rc = run(vm, "winrun /tmp/win/teb.exe")
-        assert rc == 0 and "FAILED" not in out and out.count(": ok\n") == 15 and out.endswith("module: /tmp/win/teb.exe\n"), f"{rc}\n{out}"
+        # (GetModuleFileName gives the Windows path since phase 2 of docs/UNIFIED_ROOT.md: drive C: is /)
+        assert rc == 0 and "FAILED" not in out and out.count(": ok\n") == 15 and out.endswith("module: C:\\tmp\\win\\teb.exe\n"), f"{rc}\n{out}"
         # W2 kernel32 by name: directories, attributes, file positions, the UTF-8 conversions; the expected text is what fsops.exe prints on Windows 11
         out, rc = run(vm, "cd /tmp/win && winrun fsops.exe fsdir")
         assert out == FSOPS and rc == 0, f"{rc}\n{out}"
@@ -228,11 +232,11 @@ def windows_seh_dispatch():
     .pdata/.xdata to __C_specific_handler (filters, __finally on the way, RtlUnwindEx), vectored handlers, a repaired context continued, xmm6 unwound, a
     stack walk; unhandled ones end with the exception code; the expected text is what seh.exe prints on Windows 11"""
     with W4Guest("t-windows-seh", ["seh.exe"]) as vm:
-        # the same lines as on Windows 11 (the kernel logs each of the 15 hardware faults on the console as well)
+        # the same lines as on Windows 11; windows-console: the kernel no longer logs the 15 hardware faults, the program handles them itself
         out, rc = run(vm, "winrun /tmp/win/seh.exe", timeout=120)
         out, faults = without_kernel_log(out)
         assert out == SEH and rc == 0, f"{rc}\n{out}"
-        assert faults == 15, f"{faults} faults logged"
+        assert faults == 0, f"{faults} handled faults logged by the kernel"
         # unhandled: Windows 11 ends the process with the exception code (0xC0000005, 0xC0000005, 0xE0000042, 0); a native parent sees its low 8 bits,
         # and winrun says on standard error what happened
         for arg, text, code in (("unhandled", "before\nunhandled filter: code c0000005\n", 0xC0000005), ("crash", "before\n", 0xC0000005),
@@ -258,6 +262,389 @@ def windows_dll_loading():
         out, rc = run(vm, "cd / && winrun -v /tmp/win/dlltest.exe 2>&1 | grep -c 'not used (taken by another image)'", timeout=120)
         assert out.strip() == "3", f"dynamic.dll (loaded twice) and fail.dll relocated: {out!r}"
 
+
+@test
+def windows_view_paths():
+    """Phase 2 of docs/UNIFIED_ROOT.md, the part Windows 11 can be compared with: GetFullPathName's rules (relative, rooted and drive-relative paths, "." and
+    "..", forward slashes, trailing dots and spaces, the bare reserved names as devices), NUL, CONOUT$ and the missing ports, the profile's environment, the
+    known folders and CSIDLs, what C:\\ and C:\\Users list, the current directory; the expected text is what paths.exe prints on Windows 11 (run from a
+    directory called pathsrun there and here, its output in a file: CONOUT$ writes to the terminal on both)"""
+    with W4Guest("t-windows-view", ["paths.exe", "moves.exe"]) as vm:
+        # C:\Program Files and C:\Program Files (x86) are /opt/program-files and /opt/program-files-x86 once they exist (the kernel's layout leaves /opt to a
+        # distribution): root makes them here, through marisa, who may sudo
+        out, rc = run(vm, "su marisa -c 'sudo mkdir -p /opt/program-files /opt/program-files-x86' && echo made")
+        assert out.strip().endswith("made"), out
+        out, rc = run(vm, "mkdir -p /tmp/pathsrun && cd /tmp/pathsrun && winrun /tmp/win/paths.exe > /tmp/paths.out; echo status $?", timeout=120)
+        assert out.strip().endswith("status 0"), out
+        out, rc = run(vm, "cat /tmp/paths.out; cd /")
+        diff = [f"winrun:  {a}\nWindows: {b}" for a, b in zip(out.splitlines(), PATHS.splitlines()) if a != b]
+        assert out == PATHS, "\n".join(diff) or f"{rc}\n{out}"
+        # MoveFile and MoveFileEx, renames that change only the case, names in another case (moves.exe in an empty directory, as on Windows 11)
+        out, rc = run(vm, "mkdir -p /tmp/movesrun && winrun /tmp/win/moves.exe 'C:\\tmp\\movesrun'", timeout=120)
+        diff = [f"winrun:  {a}\nWindows: {b}" for a, b in zip(out.splitlines(), MOVES.splitlines()) if a != b]
+        assert out == MOVES and rc == 0, "\n".join(diff) or f"{rc}\n{out}"
+
+
+@test
+def windows_view_one_tree():
+    """Phase 2 of docs/UNIFIED_ROOT.md, the plan's "done when" and what only TouhouOS has: a Windows program writes C:\\Users\\NAME\\x.txt and the native cat
+    reads ~/x.txt; CreateFile finds readme.TXT as README.TXT only where it is the one candidate (two are an error, never a guess; an exact name wins), and the
+    other calls fold case the same way, while native programs keep exact names; names native programs made that Windows cannot write come in the private-use
+    form and lead back to their files; dot names are hidden; C:\\Windows, C:\\ProgramData and native paths in Windows calls"""
+    with W4Guest("t-windows-tree", ["view.exe"]) as vm:
+        out, rc = run(vm, "winrun /tmp/win/view.exe write && cat ~/x.txt")
+        assert out == ("USERPROFILE is under C:\\Users 1\nwrote [C:\\Users\\reimu\\x.txt]\n"
+                       "written by a Windows program as C:\\Users\\NAME\\x.txt\n"), f"{rc}\n{out}"
+        run(vm, "mkdir -p /tmp/names && cd /tmp/names && printf 'colon\\n' > 'a:b' && printf 'question\\n' > 'q?' && printf 'dot\\n' > 'trail.' && "
+                "printf 'space\\n' > 'trail ' && printf 'hidden\\n' > .dot && printf 'plain\\n' > plain.txt && printf 'pipe\\n' > 'x|y'; cd /")
+        out, rc = run(vm, "winrun /tmp/win/view.exe names 'C:\\tmp\\names'")
+        assert out == ("[.dot] hidden 1, reads [hidden]\n[a\\xef\\x80\\xbab] hidden 0, reads [colon]\n[plain.txt] hidden 0, reads [plain]\n"
+                       "[q\\xef\\x80\\xbf] hidden 0, reads [question]\n[trail\\xef\\x80\\xa0] hidden 0, reads [space]\n"
+                       "[trail\\xef\\x80\\xae] hidden 0, reads [dot]\n[x\\xef\\x81\\xbcy] hidden 0, reads [pipe]\n"), f"{rc}\n{out}"
+        run(vm, "mkdir -p /tmp/ci/one /tmp/ci/two /tmp/ci/three /tmp/ci/sub-dir && printf 'only one\\n' > /tmp/ci/one/readme.TXT && "
+                "printf 'lower\\n' > /tmp/ci/two/readme.TXT && printf 'capital\\n' > /tmp/ci/two/Readme.txt && "
+                "printf 'exact\\n' > /tmp/ci/three/README.TXT && printf 'other\\n' > /tmp/ci/three/readme.TXT")
+        out, rc = run(vm, "winrun /tmp/win/view.exe case 'C:\\tmp\\ci'")
+        assert out == ("one candidate: [only one]\ntwo candidates: [error 2]\nan exact one: [exact]\nfolded directory and name: [only one]\n"
+                       "two candidates, one of them exact: [capital]\nattributes through another case: 20\n"
+                       "mkdir over sub-dir in another case: 0 error 183\ndelete through another case: 1, then: [error 2]\n"), f"{rc}\n{out}"
+        out, rc = run(vm, "ls -1A /tmp/ci/one /tmp/ci/three; cat /tmp/ci/three/readme.TXT; cat /tmp/ci/two/README.TXT 2>&1; echo end")
+        assert out.startswith("/tmp/ci/one:\n\n/tmp/ci/three:\nREADME.TXT\nreadme.TXT\nother\n") and "No such file" in out, f"native names stay exact:\n{out}"
+        out, rc = run(vm, "winrun /tmp/win/view.exe places; cat /ScarletDevilMansion/windows/ProgramData/view-test.txt")
+        assert out == ("C:\\Windows 10, C:\\Windows\\system32 10, C:\\WINDOWS\\SYSTEM32 10, C:\\ProgramData 10\nwrote [C:\\ProgramData\\view-test.txt]\n"
+                       "a native path as a full path: [C:\\HumanVillage\\reimu\\notes.txt] part [notes.txt]\n"
+                       "cd to <profile>\\AppData: 1, current directory [\\AppData] is it 1\nAppData has Roaming 10 and Local\\Temp 10\n"
+                       "the program: [C:\\tmp\\win\\view.exe]\na native path: [kept in C:\\ProgramData]\nkept in C:\\ProgramData\n"), f"{rc}\n{out}"
+
+
+# ---------------------------------------------------------------------- windows-console: programs built by someone else (docs/WINDOWS.md)
+
+@test
+def windows_console_crt():
+    """windows-console: the kernel32 calls of a Microsoft C runtime's start and end (FLS and its callbacks, code pages, character types, case mapping,
+    CompareString, GetLocaleInfo, processor features, SLists, encoded pointers, GetVersionEx, GetModuleHandleEx, FormatMessage, the environment, FILETIME,
+    temporary names), RtlUnwindEx with STATUS_UNWIND_CONSOLIDATE and STATUS_LONGJUMP, an exception raised in a filter and one in a termination handler (a
+    collided unwind), the stack overflow on the main thread and in a thread; the expected text is what console.exe prints on Windows 11. Then a second
+    overflow without a guard (Windows 11 ends the process with 0xC0000005) and a fast fail (0xC0000409). No kernel log line for any of it."""
+    with W4Guest("t-windows-console", ["console.exe"]) as vm:
+        out, rc = run(vm, "cd /tmp/win && winrun console.exe", timeout=180)
+        assert out == CONSOLE and rc == 0, f"{rc}\n{out}"
+        out, rc = run(vm, "cd /tmp/win && winrun console.exe twice", timeout=180)
+        assert rc == 0x05 and out.endswith("  again, without a guard:\nwinrun: the stack is exhausted (a second stack overflow without a guard left) at "
+                                           + out.rsplit(" at ", 1)[-1]) and "[Eiki]" not in out, f"{rc}\n{out}"
+        out, rc = run(vm, "cd /tmp/win && winrun console.exe fastfail", timeout=60)
+        assert rc == 0x09 and out.startswith("before\nwinrun: fast fail (code 7) at "), f"{rc}\n{out}"
+
+
+# Real programs already on the development PC, built by others with Microsoft's C runtime: linked in (KERNEL32 alone: JxrDecApp; with ADVAPI32 and ntdll:
+# the LLVM tools, which also bring their own memory allocator), or as DLLs (Graphviz's dot and neato as the MATLAB Runtime ships them, HDF5's h5repack), which
+# then come from the redistributable copies next to the MATLAB Runtime's programs (ucrtbase.dll, vcruntime140.dll, the api-ms-win-crt-* forwarders). They are
+# the owner's files, like the Linux root: never committed. The test copies the ones it finds into build/winprogs and skips the others with a message; each
+# runs here on Windows first (the oracle) and then under winrun, with the same arguments and input files: standard output and the exit status must be the
+# same. (file, directory or glob on this PC, [arguments of each run], the directory whose DLL C runtime comes along, or None)
+LLVM_BIN = r"C:\Program Files\LLVM\bin"
+MATLAB_BIN = r"C:\Program Files\MATLAB\MATLAB Runtime\v95\bin\win64"
+UCRT_DLLS = ("ucrtbase.dll", "vcruntime140.dll", "api-ms-win-crt-*.dll")
+REAL_PROGRAMS = [
+    ("lldb-argdumper.exe", LLVM_BIN, [["one", "two words", "3"]], None),
+    ("llvm-cxxfilt.exe", LLVM_BIN, [["_ZN3foo3barEv", "_Z1fv", "_ZNSt6vectorIiSaIiEE9push_backERKi", "not_mangled"]], None),
+    ("llvm-strings.exe", LLVM_BIN, [["-n", "6", "wc-strings.bin"]], None),
+    ("llvm-size.exe", LLVM_BIN, [["wc-crt.obj"]], None),
+    ("llvm-readobj.exe", LLVM_BIN, [["--coff-imports", "hello.exe"]], None),
+    ("llvm-ar.exe", LLVM_BIN, [["t", "kernel32.lib"]], None),
+    ("clang-format.exe", LLVM_BIN, [["--style=LLVM", "wc-fmt.c"]], None),
+    ("JxrDecApp.exe", r"C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime*\dependencies\native\jxrlib\jxrlib\bin", [[]], None),
+    ("mwdot.exe", MATLAB_BIN, [["-Tplain", "wc-graph.dot"], ["-Tplain", "wc-small.dot"]], MATLAB_BIN),
+    ("mwneato.exe", MATLAB_BIN, [["-Tplain", "wc-graph.dot"]], MATLAB_BIN),
+    ("h5repack.exe", r"C:\Program Files\Keithley Instruments\KickStart", [["--version"]], MATLAB_BIN),
+]
+REAL_WRITERS = [       # (program, directory, arguments, the file it writes)
+    ("llvm-objcopy.exe", LLVM_BIN, ["--remove-section=.pdata", "wc-crt.obj", "wc-out.obj"], "wc-out.obj"),
+    ("llvm-objcopy.exe", LLVM_BIN, ["-O", "binary", "hello.exe", "wc-out.bin"], "wc-out.bin"),
+]
+REAL_INPUTS = {
+    "wc-strings.bin": b"\x00\x01Gensokyo strings\x00\xff\xfeshort\x00Hakurei Shrine, and more\x07\x08tail text here",
+    "wc-fmt.c": b"int  main( void ){return 0 ;}\nstatic int x=1+2;\n",
+    "wc-small.dot": b"digraph G { a -> b; b -> c; a -> c; }\n",
+    "wc-graph.dot": b'digraph G { rankdir=LR; node [shape=box]; start -> parse -> check -> load -> resolve -> run; check -> fail [label="damaged"]; '
+                    b'resolve -> stub [label="missing"]; run -> exit; stub -> exit; }\n',
+}
+
+
+def ucrt_dlls(where):
+    """The DLL C runtime's files in that directory (ucrtbase, vcruntime140, the api-ms-win-crt forwarders), or [] when it lacks one"""
+    import glob
+    files = []
+    for pat in UCRT_DLLS:
+        got = sorted(glob.glob(str(Path(where) / pat)))
+        if not got:
+            return []
+        files += [Path(g) for g in got]
+    return files
+
+
+def find_real(name, where):
+    """The program's path on this PC, or None (a directory, or a glob for a versioned one)"""
+    import glob
+    for d in sorted(glob.glob(where), reverse=True):
+        p = Path(d) / name
+        if p.is_file():
+            return p
+    return None
+
+
+@test
+def windows_real_programs():
+    """windows-console: real Windows console programs built by someone else run under winrun and print what they print on Windows 11 (run natively here
+    as the oracle): LLVM's lldb-argdumper, llvm-cxxfilt, llvm-strings, llvm-size, llvm-readobj, llvm-ar and clang-format, the JPEG XR decoder JxrDecApp
+    (its usage text), and with the DLL C runtime Graphviz's dot and neato (layouts) and HDF5's h5repack; Intel's cpuinfo (CST STUDIO SUITE) runs as well,
+    its output naming QEMU's processor instead"""
+    if sys.platform != "win32":
+        print("SKIP: the oracle is the programs run natively on the Windows development PC")
+        return
+    build_programs()
+    found, dlls = [], set()
+    for name, where, runs, crt in REAL_PROGRAMS:
+        p = find_real(name, where)
+        if not p:
+            print(f"SKIP {name}: not on this PC ({where})")
+            continue
+        extra = ucrt_dlls(crt) if crt else []
+        if crt and not extra:
+            print(f"SKIP {name}: no DLL C runtime in {crt}")
+            continue
+        shutil.copyfile(p, PROGS / name)
+        for d in extra:
+            if d.name not in dlls:
+                shutil.copyfile(d, PROGS / d.name)
+                dlls.add(d.name)
+        found.append((name, p, runs))
+    cpuinfo = find_real("cpuinfo.exe", r"C:\Program Files (x86)\CST STUDIO SUITE 2014\AMD64")
+    if cpuinfo:
+        shutil.copyfile(cpuinfo, PROGS / "cpuinfo.exe")
+    if not found and not cpuinfo:
+        print("SKIP: none of the programs is on this PC")
+        return
+    for n, data in REAL_INPUTS.items():
+        (PROGS / n).write_bytes(data)
+    shutil.copyfile(PROGS / "obj" / "crt.obj", PROGS / "wc-crt.obj")
+    # the oracle: the same command lines on Windows, in the same directory (argv[0] is the bare name there and in the guest)
+    expected = []
+    for name, p, runs in found:
+        for args in runs:
+            r = subprocess.run([name, *args], executable=str(p), cwd=PROGS, capture_output=True, timeout=120)
+            expected.append((name, args, r.stdout.decode("utf-8", "replace").replace("\r", ""), r.returncode & 0xFF))
+    # programs that write a file (through a temporary file, a mapped view and a rename by handle): the file's MD5 must be the same
+    writes, writers = [], set()
+    for name, where, args, out_name in REAL_WRITERS:
+        p = find_real(name, where)
+        if not p:
+            print(f"SKIP {name} {' '.join(args)}: not on this PC ({where})")
+            continue
+        shutil.copyfile(p, PROGS / name)
+        writers.add(name)
+        (PROGS / out_name).unlink(missing_ok=True)
+        r = subprocess.run([name, *args], executable=str(p), cwd=PROGS, capture_output=True, timeout=120)
+        made = PROGS / out_name
+        writes.append((name, args, out_name, r.returncode & 0xFF, hashlib.md5(made.read_bytes()).hexdigest() if made.exists() else None))
+        made.unlink(missing_ok=True)
+    files = ([n for n, _, _ in found] + sorted(writers - {n for n, _, _ in found}) + sorted(dlls) + list(REAL_INPUTS) + ["wc-crt.obj", "hello.exe", "kernel32.lib"]
+             + (["cpuinfo.exe"] if cpuinfo else []))
+    with W4Guest("t-windows-real", files) as vm:
+        failures = []
+        for name, args, want, want_rc in expected:
+            cmd = "cd /tmp/win && winrun " + " ".join([name] + [shlex.quote(a) for a in args]) + " 2>/dev/null"
+            out, rc = run(vm, cmd, timeout=300)
+            if out != want or rc != want_rc:
+                failures.append(f"{name} {args}: status {rc} (Windows {want_rc})\n--- winrun:\n{out}\n--- Windows:\n{want}")
+            else:
+                print(f"  {name} {' '.join(args)}: the same as on Windows ({len(want.splitlines())} lines)")
+        for name, args, out_name, want_rc, want_md5 in writes:
+            cmd = (f"cd /tmp/win && rm -f {out_name} && winrun " + " ".join([name] + [shlex.quote(a) for a in args]) +
+                   f" 2>/dev/null; echo status $?; md5sum {out_name} 2>&1; ls /tmp/win | grep -c '\\.tmp'")
+            out, rc = run(vm, cmd, timeout=300)
+            lines = out.split("\n")
+            got_rc = int(lines[0].split()[1]) if lines[0].startswith("status ") else None
+            got_md5 = lines[1].split()[0] if len(lines) > 1 and lines[1] else None
+            if got_rc != want_rc or got_md5 != want_md5 or (len(lines) > 2 and lines[2] != "0"):
+                failures.append(f"{name} {args}: status {got_rc} (Windows {want_rc}), {out_name} {got_md5} (Windows {want_md5})\n{out}")
+            else:
+                print(f"  {name} {' '.join(args)}: wrote the same {out_name} as on Windows (MD5 {want_md5}), no temporary file left")
+        if cpuinfo:
+            out, rc = run(vm, "cd /tmp/win && winrun cpuinfo.exe 2>/dev/null", timeout=120)
+            if rc != 0 or "=====  Processor composition  =====\nProcessors(CPUs)  : 1\n" not in out:
+                failures.append(f"cpuinfo.exe: status {rc}\n{out}")
+        assert not failures, "\n\n".join(failures)
+
+
+PATHS = """cwd: a drive path 1, length ok 1
+profile: under C:\\Users 1
+full [a.txt]: [<cwd>\\a.txt] length ok 1, part [a.txt]
+full [sub/x/../y.txt]: [<cwd>\\sub\\y.txt] length ok 1, part [y.txt]
+full [.\\a\\.\\b]: [<cwd>\\a\\b] length ok 1, part [b]
+full [\\top\\f.txt]: [C:\\top\\f.txt] length ok 1, part [f.txt]
+full [C:x.txt]: [<cwd>\\x.txt] length ok 1, part [x.txt]
+full [C:]: [<cwd>] length ok 1, part [pathsrun]
+full [C:\\]: [C:\\] length ok 1, part [(none)]
+full [/forward/slashes]: [C:\\forward\\slashes] length ok 1, part [slashes]
+full [name. ]: [<cwd>\\name] length ok 1, part [name]
+full [dir.\\file.]: [<cwd>\\dir\\file] length ok 1, part [file]
+full [a..b]: [<cwd>\\a..b] length ok 1, part [a..b]
+full [x \\]: [<cwd>\\x \\] length ok 1, part [(none)]
+full [three...]: [<cwd>\\three] length ok 1, part [three]
+full [..\\..\\..\\..\\..\\..\\..\\..\\..\\..\\..\\..\\..\\..\\..\\..\\..\\..\\..\\..\\..\\..\\..\\..]: [C:\\] length ok 1, part [(none)]
+full [nul]: [\\\\.\\nul] length ok 1, part [(none)]
+full [NUL.txt]: [<cwd>\\NUL.txt] length ok 1, part [NUL.txt]
+full [con]: [\\\\.\\con] length ok 1, part [(none)]
+full [C:\\dir\\aux]: [C:\\dir\\aux] length ok 1, part [aux]
+full [COM1]: [\\\\.\\COM1] length ok 1, part [(none)]
+full [lpt9.log]: [<cwd>\\lpt9.log] length ok 1, part [lpt9.log]
+full [CONIN$]: [\\\\.\\CONIN$] length ok 1, part [(none)]
+full [CONOUT$]: [\\\\.\\CONOUT$] length ok 1, part [(none)]
+full [dir\\]: [<cwd>\\dir\\] length ok 1, part [(none)]
+full [C:\\Windows\\..\\Users\\.]: [C:\\Users] length ok 1, part [Users]
+full [c:\\lower\\case]: [c:\\lower\\case] length ok 1, part [case]
+full path too small: needs 1 more than its length
+full path wide: [<cwd>\\f.txt] length ok 1, part [f.txt]
+open [nul]: type 2, write 1 wrote 5
+open [NUL]: type 2, read 1 got 0
+open [C:\\no\\such\\dir\\nul]: fails, error 3
+open [nul.txt]: fails, error 2
+open [CONOUT$]: type 2, write 1 wrote 5
+open [COM9]: fails, error 2
+open [LPT8]: fails, error 2
+attributes of nul: 20
+APPDATA is <profile>\\AppData\\Roaming 1
+LOCALAPPDATA is <profile>\\AppData\\Local 1
+TEMP is <LOCALAPPDATA>\\Temp 1, TMP the same 1, temp (any case) the same 1
+PROGRAMDATA C:\\ProgramData, ALLUSERSPROFILE C:\\ProgramData
+SystemDrive C:, SystemRoot C:\\Windows, windir C:\\Windows
+ProgramFiles C:\\Program Files, ProgramFiles(x86) C:\\Program Files (x86), ProgramW6432 C:\\Program Files
+HOMEDRIVE C:, HOMEPATH is the profile's 1, USERNAME is the profile's 1
+OS Windows_NT, PATHEXT has .EXE 1
+GetEnvironmentVariableW(userprofile): same 1, length ok 1
+GetTempPath: [<profile>\\AppData\\Local\\Temp\\] is TEMP with a backslash 1
+GetWindowsDirectory: [C:\\Windows]
+GetSystemDirectory: [C:\\Windows\\system32]
+known folder Profile: same as %USERPROFILE 1
+known folder RoamingAppData: same as %APPDATA 1
+known folder LocalAppData: same as %LOCALAPPDATA 1
+known folder ProgramData: same as %PROGRAMDATA 1
+known folder Windows: same as %SystemRoot 1
+known folder System: same as expected 1
+known folder ProgramFiles: same as %ProgramFiles 1
+known folder ProgramFilesX86: same as %ProgramFiles(x86) 1
+known folder UserProfiles: same as expected 1
+known folder Desktop: under the profile 1
+known folder Documents: under the profile 1
+known folder Downloads: under the profile 1
+known folder not a folder: hr 80070002
+csidl APPDATA: same as %APPDATA 1
+csidl LOCAL_APPDATA: same as %LOCALAPPDATA 1
+csidl PROFILE: same as %USERPROFILE 1
+csidl COMMON_APPDATA: same as %PROGRAMDATA 1
+csidl WINDOWS: same as %SystemRoot 1
+csidl PROGRAM_FILES: same as %ProgramFiles 1
+csidl SYSTEM: [C:\\Windows\\system32]
+csidl not a folder: hr 80070057
+C:\\ lists Users 1, Windows 1, ProgramData 1, Program Files 1, Program Files (x86) 1
+C:\\Users lists the profile 1
+the profile is a directory 1, C:\\Windows 1, C:\\Users 1
+SetCurrentDirectory to the profile 1, then GetCurrentDirectory is it 1
+SetCurrentDirectory to a missing one: 0 error 3
+"""
+
+MOVES = """start: a.txt b.txt sub/
+MoveFile a.txt to c.txt: 1
+MoveFile c.txt onto b.txt: 0 error 183
+MoveFileEx c.txt onto b.txt, replacing: 1
+b.txt holds: first
+MoveFile b.txt to B.TXT (only the case): 1
+after the case change: B.TXT sub/
+MoveFile b.txt (another case) into sub as Inner.txt: 1
+top: sub/
+sub\\inner.txt holds: first
+MoveFile a missing file: 0 error 2
+MoveFile into a missing directory: 0 error 3
+MoveFile the directory sub to Dir2: 1
+MoveFile Dir2 to dir2 (only the case): 1
+MoveFileW dir2\\inner.txt to wide.txt: 1
+end: dir2/ wide.txt
+"""
+
+CONSOLE = """fls:
+  index ok 1, empty 1
+  thread sees 0
+  fls callback: 7
+  main still 5
+  fls callback: 5
+  free 1
+  after free: 1, error 0
+code pages:
+  utf-8: 1, max 4, default 63
+  valid 65001 1, 1252 1, 12345 0
+character types:
+  381 382 284 248 210 268 302 210 301
+case mapping:
+  upper 17: HELLO, WÖRLD ΑΩЖ
+  lower 17: hello, wörld αωж
+  size asked 17
+compare:
+  abc/ABC ignore case 2, abc/abd 1, abd/abc 3, abc/abc 2, abc/B 1
+locale:
+  5c: 6 en-US
+  2: 24 English (United States)
+  e: 2 .
+  f: 2 ,
+  10: 4 3;0
+  1f: 9 M/d/yyyy
+  1003: 11 h:mm:ss tt
+  38: 8 January
+  31: 4 Mon
+  28: 3 AM
+  1004: 5 1252
+  b: 4 437
+  14: 2 $
+  59: 3 en
+  5a: 3 US
+  first day as a number: 2 6
+  lcid 409, valid 1, name en-US (6)
+  bad type: 0, error 1004
+processor: sse2 1, fastfail 1, 3dnow 0
+slist: depth 3 2 1 0, empty 1
+pointers: round trip 1, null encoded 1
+version: 1 6.2.9200 platform 2
+GetModuleHandleEx: mscoree 0 (1, error 126), by address 1, the program 1
+FormatMessage 44: The system cannot find the file specified.\\r\\n
+  unknown 0, error 317
+environment: set 1, lower case 3 yes, expanded 20 yes-%NO_SUCH_THING%, deleted 0 error 203
+filetime: 1 125963012967890000, back 2000-2-29 day 2 12:34:56.789
+temp name: 675 .\\wct2A3.tmp
+consolidate through RtlUnwindEx:
+  finally in the frame unwound (abnormal 1)
+  callback: code 80000029, 2 parameters, data 4242, finally ran first 1, on the target's stack below its frame 1
+  resumed with rax 77
+longjmp through RtlUnwind:
+  finally in the frame unwound (abnormal 1)
+  resumed with rax 88, rbx 1111, r12 1212, xmm6 6666
+exception in a filter:
+  filter: e0000001 flags 80
+  filter: e0000002 flags 90
+  inner finally (abnormal 1)
+  handler: e0000002
+exception in a termination handler:
+  level1 filter: e0000003
+  level3 finally (abnormal 1), raising e0000004
+  level1 filter: e0000004
+  outer filter: e0000004
+  level2 finally (abnormal 1)
+  outer handler: e0000004
+stack overflow:
+  main: stack overflow caught, 2 parameters
+  deep calls work again: 100
+  thread: stack overflow caught, 2 parameters
+done
+"""
 
 TLS = """callback: process attach, module is the image 1, counter 7, name template
 main: counter 7, name template, zero fill 1, index 0
@@ -367,7 +754,7 @@ done
 
 @test
 def windows_exec_runs_mz_files():
-    """W3's first step: execve of a file that starts with MZ runs /bin/winrun with its path, like a #! script, so ./hello.exe works from the shell and its
+    """W3's first step: execve of a file that starts with MZ runs /ScarletDevilMansion/bin/winrun with its path, like a #! script, so ./hello.exe works from the shell and its
     status and arguments arrive"""
     build_programs()
     with Serve() as srv, Qemu(cmdline="text", name="t-windows-exec", net="virtio-net-pci") as vm:

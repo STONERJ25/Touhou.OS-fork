@@ -33,9 +33,9 @@ The options `-g` and `-h` are treated like `-n`; `-M`, `-d`, `-i` and `-z` are a
 # EXAMPLES
     sort names.txt
     sort -rn scores.txt | head -3
-    sort -t: -k3 -n /Hakurei/etc/passwd
+    sort -t: -k3 -n /etc/passwd
     sort -u list.txt
-    ls -l /bin | sort -k5 -n
+    ls -l /ScarletDevilMansion/bin | sort -k5 -n
 
 # EXIT STATUS
 0; with `-c` 1 when the input is out of order; 2 for a bad option.

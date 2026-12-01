@@ -456,6 +456,8 @@ PROFILES = {
     "ext4_xattr_128": dict(size=16 * MIB, mkfs=["-t", "ext4", "-b", "1024", "-O", "^has_journal,^metadata_csum", "-I", "128", "-L", "xattr128", "-N", "512"], trees=["xattr"]),
     "ext4_featuremix": dict(size=32 * MIB, mkfs=["-t", "ext4", "-b", "4096", "-O", "mmp,large_dir,ea_inode,metadata_csum_seed,casefold,orphan_file,fast_commit,stable_inodes,verity",
                                                  "-L", "featuremix", "-N", "512"], extended="encoding=utf8", trees=["basic"]),
+    # the writer (docs/EXT4.md, "Writing"): the defaults of mkfs.ext4 without a journal, room for a copy of 100 MB and more
+    "w_ext4": dict(size=320 * MIB, mkfs=["-t", "ext4", "-b", "4096", "-O", "^has_journal", "-L", "writable"], trees=["basic"]),
 }
 
 TREES = {"many_100k": tree_many_100k, "hashed": tree_hashed, "xattr": tree_xattr, "many_small": tree_many_small, "speed": tree_speed,"basic": tree_basic, "indirect": tree_indirect, "names": tree_names, "types": tree_types, "many": tree_many, "big": tree_big, "fragmented": tree_fragmented, "inline": tree_inline}

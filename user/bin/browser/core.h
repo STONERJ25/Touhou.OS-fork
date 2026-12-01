@@ -11,8 +11,10 @@
  * The window code (main.c) turns toolkit events into calls here and shows what comes back. Because nothing in here includes the
  * toolkit, tests/host/browsertool.c can run a whole session (open a page, click, type, take a picture) on the host.
  *
- * This is also where scripts would run: BrCore.script_hook in page_start_document() is the single place that gives the engine
- * a WebScriptHost; phase 1 leaves it empty (WebConfig.scripts = NULL), so <noscript> content is shown and nothing runs.
+ * Scripts: start_document() is the single place that gives the engine a WebScriptHost: an HTML page gets a BrScript (script.h,
+ * Kosuzu bound to the document) unless scripting is off (brc_set_scripting, `browser --no-js`); generated, text and picture pages
+ * run none. The core hands the page's scripts its events (input.c, forms.c), runs their timers from brc_pump, and carries out
+ * the navigations they cause only once they have returned (brc_navigate).
  */
 #ifndef BROWSER_CORE_H
 #define BROWSER_CORE_H
@@ -23,13 +25,24 @@
 #include "fonts.h"
 #include "loader.h"
 #include "paint.h"
+#include "script.h"
 
 #define BR_HIST_MAX 100
+#define BR_CONSOLE_LINES 256                                     /* the log lines the core keeps (brc_console_line) */
 
 typedef struct BrHost {
     void *user;
     void (*invalidate)(void *user);                              /* something changed that needs a frame */
     void (*clipboard)(void *user, const char *text, size_t len); /* copied text for the system clipboard */
+    /* A line of the browser's log: what the page's scripts print (console.log) and their errors; level 0 log, 1 warning,
+     * 2 error. May be NULL (the core keeps the last lines anyway). */
+    void (*log)(void *user, int level, const char *line);
+    /* alert(): show the text in a dialog and return when the person closed it; return 1 when they asked for no more dialogs
+     * from this page. May be NULL (the alert is only logged). */
+    int (*alert)(void *user, const char *text);
+    /* confirm(): the same with OK and Cancel; returns 1 for OK, 0 for Cancel, 2 for "no more dialogs". May be NULL (then the page
+     * gets false, and a line in the log). */
+    int (*confirm)(void *user, const char *text);
 } BrHost;
 
 typedef enum { BR_NAV_LINK, BR_NAV_BACK, BR_NAV_FORWARD, BR_NAV_RELOAD, BR_NAV_REPLACE } BrNav;
@@ -53,6 +66,7 @@ typedef struct BrPage {
     char req_url[BR_MAX_URL];        /* what was asked for */
     char url[BR_MAX_URL];            /* the document's address (after redirects) */
     char title[256];
+    bool title_from_doc;             /* title is the document's <title> (not the address) */
     WebDoc *doc;
     uint32_t main_id;                /* the loader's id of the main resource, 0 when finished or none */
     char charset[64];
@@ -95,6 +109,10 @@ typedef struct BrPage {
     char prefetch_url[BR_MAX_URL];
     bool layout_dirty;
     bool mem_noted;                  /* the memory limit was reached and the status line said so */
+    /* scripts */
+    BrScript *script;                /* the page's scripting, NULL when it runs none */
+    char *focus_value;               /* the focused field's value when it got the focus (a change event at the blur) */
+    int press_clicks;                /* 1, 2 (double click), 3 */
 } BrPage;
 
 typedef struct BrCore {
@@ -118,7 +136,35 @@ typedef struct BrCore {
     char status[BR_MAX_URL + 64];
     char home[BR_MAX_URL];
     char cwd[BR_MAX_URL];
+    /* scripts */
+    bool scripting;                  /* HTML pages opened from now on run their scripts */
+    int script_depth;                /* entries into a page's JavaScript on the C stack */
+    bool nav_deferred;               /* a navigation a script asked for, carried out by brc_pump */
+    BrNav nav_how;
+    char nav_url[BR_MAX_URL];
+    bool nav_post;                   /* ... a form's POST: its body and type */
+    char *nav_body;
+    size_t nav_body_len;
+    char nav_type[100];
+    char *console[BR_CONSOLE_LINES]; /* the last lines of the log */
+    unsigned console_total;          /* lines logged so far */
+    struct BrStore *stores;          /* web storage areas (storage.c): localStorage per origin, sessionStorage per origin */
+    bool stores_dirty;               /* a localStorage changed since it was last written */
 } BrCore;
+
+/* ---- web storage (storage.c) ---- */
+#define BR_STORAGE_QUOTA (5u << 20)                               /* bytes of UTF-16 keys and values per origin */
+typedef struct BrStore BrStore;
+size_t brst_quota(void);
+BrStore *brst_get(BrCore *c, const char *origin, bool local);    /* local: localStorage (read from disk the first time); else sessionStorage */
+size_t brst_length(const BrStore *s);
+bool brst_key(const BrStore *s, size_t i, const uint16_t **k, size_t *kl);
+bool brst_item(const BrStore *s, const uint16_t *k, size_t kl, const uint16_t **v, size_t *vl);
+int  brst_set(BrCore *c, BrStore *s, const uint16_t *k, size_t kl, const uint16_t *v, size_t vl);   /* 0; -1 past the quota; -2 out of memory */
+void brst_remove(BrCore *c, BrStore *s, const uint16_t *k, size_t kl);
+void brst_clear(BrCore *c, BrStore *s);
+void brst_flush(BrCore *c);                                       /* writes the localStorage areas that changed */
+void brst_free_all(BrCore *c);
 
 /* ---- life ---- */
 BrCore *brc_new(const BrHost *host, int scale);               /* scale: device pixels per CSS pixel (the window's ui scale) */
@@ -131,6 +177,7 @@ unsigned brc_loads(const BrCore *c);                          /* how many pages 
 /* ---- navigation: `text` is what a person typed (an address, a path) ---- */
 void brc_go(BrCore *c, const char *text);
 void brc_navigate(BrCore *c, const char *url, BrNav how);     /* an absolute URL */
+void brc_navigate_post(BrCore *c, const char *url, const char *body, size_t len, const char *type);   /* a form that posts */
 void brc_back(BrCore *c);
 void brc_forward(BrCore *c);
 void brc_reload(BrCore *c);
@@ -157,7 +204,16 @@ void brc_pointer_down(BrCore *c, int x, int y, int button, int clicks);
 void brc_pointer_up(BrCore *c, int x, int y, int button);
 void brc_wheel(BrCore *c, int x, int y, int ticks);           /* ticks > 0: up */
 bool brc_key(BrCore *c, uint8_t code, uint8_t mods, uint32_t ch);   /* true when the page took the key */
+void brc_key_up(BrCore *c, uint8_t code, uint8_t mods);       /* a key was released (keyup for the page's scripts) */
 void brc_focus_out(BrCore *c);                                /* the window lost the keyboard focus */
+
+/* ---- scripts ---- */
+void brc_set_scripting(BrCore *c, bool on);                   /* for the pages opened after the call; on unless $BROWSER_NOSCRIPT is set */
+bool brc_scripting(const BrCore *c);
+int brc_timer_wait(BrCore *c);                                /* milliseconds until the page has a timer due (-1: none): the window's tick */
+unsigned brc_console_count(const BrCore *c);                  /* log lines so far */
+const char *brc_console_line(const BrCore *c, unsigned i);    /* line i (0-based) while it is among the last BR_CONSOLE_LINES, else NULL */
+char *brc_eval(BrCore *c, const char *code);                  /* tests: runs code in the page's realm, its result as text (free it) */
 
 /* ---- what the lock icon says about the current page ---- */
 typedef enum { BR_SEC_NONE, BR_SEC_PLAIN, BR_SEC_SECURE } BrSecurity;
@@ -174,8 +230,12 @@ int brc_find_index(const BrCore *c);                          /* the current mat
 int brc_find_count(const BrCore *c);
 void brc_find_done(BrCore *c);
 
-/* ---- helpers shared by core.c, input.c and forms.c ---- */
+/* ---- helpers shared by core.c, input.c, forms.c, script.c and domapi.c ---- */
 void core_invalidate(BrCore *c);
+void core_log(BrCore *c, int level, const char *text);                   /* a line of the browser's log */
+void core_activate(BrCore *c, BrPage *p, WebNode *node);                 /* a click's default action on node (after the click event) */
+void core_action(BrCore *c, BrPage *p, WebAction *a, bool events);       /* page_navigate_action; events false: no submit event (form.submit()) */
+uint32_t core_fetch(BrCore *c, BrPage *p, const char *url, BrFetchKind fk);   /* a subresource of p through the loader (0: refused) */
 void core_set_title(BrCore *c);
 void page_scroll_clamp(BrCore *c, BrPage *p);
 void page_apply_scroll(BrCore *c, BrPage *p);

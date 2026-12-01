@@ -6,7 +6,7 @@
 # DESCRIPTION
 `fetch` sends an HTTP/1.1 `GET` request to each _URL_ and writes the body of the answer to standard output (or to the file named with `-O`). Both `http://` and `https://` addresses work.
 
-For `https://` the connection goes through the system's TLS library (tls(7)), and **the server's certificate is always checked**: the chain must lead to a root in the trust store, every certificate must be valid at the time the clock shows, and the name must match. A server that fails is refused with a sentence that says why, nothing is fetched, and the exit status is 5. The trust store is the PEM file named by `--cacert`, else by the variable `SSL_CERT_FILE`, else `/etc/ssl/cacert.pem`; the system ships no roots of its own (see tls(7)). A computer whose clock is wrong cannot make safe connections: set it with `sntp -s` first. `-k` goes on without checking and says so on standard error, whatever `-q` says.
+For `https://` the connection goes through the system's TLS library (tls(7)), and **the server's certificate is always checked**: the chain must lead to a root in the trust store, every certificate must be valid at the time the clock shows, and the name must match. A server that fails is refused with a sentence that says why, nothing is fetched, and the exit status is 5. The trust store is the PEM file named by `--cacert`, else by the variable `SSL_CERT_FILE`, else `/Hakurei/etc/ssl/cacert.pem`; the system ships no roots of its own (see tls(7)). A computer whose clock is wrong cannot make safe connections: set it with `sntp -s` first. `-k` goes on without checking and says so on standard error, whatever `-q` says.
 
 **IPv6.** An IPv6 address is written in square brackets, as in every URL: `http://[::1]:8080/` (a link-local one carries its interface: `http://[fe80::2%eth0]/`). A host name is looked up for A and AAAA records, and the addresses are tried in the order of RFC 6724 until one accepts the connection, so a name that has only an AAAA record works. `https://` over IPv6 is not possible yet (the TLS library's connection code is IPv4 only): for an IPv6 address `fetch` says so and exits with status 1.
 
@@ -34,7 +34,7 @@ Progress messages (`Connecting to ...`, the status line, the length) go to stand
 @ *-r* _REDIRECTS_
     How many redirects to follow (default 8).
 @ *--cacert* _FILE_
-    Trust the root certificates in FILE (PEM) instead of `$SSL_CERT_FILE` or `/etc/ssl/cacert.pem`. (`--ca-certificate` and `--ca` mean the same.)
+    Trust the root certificates in FILE (PEM) instead of `$SSL_CERT_FILE` or `/Hakurei/etc/ssl/cacert.pem`. (`--ca-certificate` and `--ca` mean the same.)
 @ *-k*, *--insecure*, *--no-check-certificate*
     Do not verify the server's certificate (https only). The connection is still encrypted, but anybody on the way can pretend to be the server. A warning says so, and names what the verification would have complained about. For a server that is being tried out.
 
@@ -50,8 +50,8 @@ Progress messages (`Connecting to ...`, the status line, the length) go to stand
 0 on success, 1 for protocol errors and local failures, 2 for a usage error, 4 when the server could not be reached, 5 when no safe TLS connection could be made (a certificate was refused, there is no trust store, the handshake failed), 8 when the server answered with an error status. These are the numbers `wget` uses; `https_get(1)` numbers its failures differently.
 
 # FILES
-@ /etc/ssl/cacert.pem
-    The default trust store for https. It lives in memory and is gone after a restart unless it is kept with the persistent /etc (tls(7)).
+@ /Hakurei/etc/ssl/cacert.pem
+    The default trust store for https. It lives in memory and is gone after a restart (tls(7)).
 
 # SEE ALSO
 https_get(1), nc(1), httpd(1), nslookup(1), network(7), tls(7)

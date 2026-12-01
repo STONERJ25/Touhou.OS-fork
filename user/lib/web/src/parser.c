@@ -374,7 +374,7 @@ static int restart(WebDoc *d, int enc) {
     HtmlParser *old = d->parser;
     HtmlParser *p = parser_new(d);
     if (!p) return WEB_E_NOMEM;
-    while (d->root->first) dom_remove(d->root->first);
+    while (d->root->first) { WebNode *k = d->root->first; dom_remove(k); dom_forget_rendering(k); }
     d->quirks = 0;
     d->nerrors = 0;
     d->errors.n = 0;
@@ -498,7 +498,7 @@ int web_doc_write(WebDoc *d, const char *s, size_t n) {
         return web_doc_parse_bytes(d, s, n, "utf-8");
     }
     /* after the parse: document.open() is implied, the document starts again */
-    while (d->root->first) dom_remove(d->root->first);
+    while (d->root->first) { WebNode *k = d->root->first; dom_remove(k); dom_forget_rendering(k); }
     d->parse_done = false;
     d->quirks = 0;
     d->parser = parser_new(d);

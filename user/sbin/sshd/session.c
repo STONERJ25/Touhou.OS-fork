@@ -156,7 +156,7 @@ static void child_run(const Account *a, Chan *ch, const char *slave, int inp[2],
     setenv("USER", a->name, 1);
     setenv("LOGNAME", a->name, 1);
     setenv("SHELL", a->shell, 1);
-    setenv("PATH", "/bin:/sbin:/usr/bin", 1);
+    setenv("PATH", "/ScarletDevilMansion/bin:/ScarletDevilMansion/sbin:/usr/bin:/usr/sbin", 1);
     char host[64];
     setenv("HOSTNAME", gethostname(host, sizeof host) == 0 ? host : "gensokyo", 1);
     setenv("TERM", ch->pty ? ch->term : "dumb", 1);
@@ -357,10 +357,10 @@ static int on_channel_request(Conn *c, Rd *r, const Account *a) {
     } else if (str_is(type, tl, "subsystem")) {
         size_t nl;
         const uint8_t *name = rd_str(r, &nl);
-        if (!r->bad && str_is(name, nl, "sftp") && !ch->started && !ch->pty && access("/bin/sftp-server", X_OK) == 0) {
+        if (!r->bad && str_is(name, nl, "sftp") && !ch->started && !ch->pty && access("/ScarletDevilMansion/bin/sftp-server", X_OK) == 0) {
             snprintf(ch->what, sizeof ch->what, "%s: sftp", a->name);
             slog("%s: %s opened", c->peer, ch->what);
-            ok = start_program(c, ch, a, NULL, "/bin/sftp-server") == 0;
+            ok = start_program(c, ch, a, NULL, "/ScarletDevilMansion/bin/sftp-server") == 0;
         }
     } else if (str_is(type, tl, "window-change")) {
         uint32_t cols = rd_u32(r), rows = rd_u32(r);

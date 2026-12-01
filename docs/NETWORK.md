@@ -28,7 +28,7 @@ machines (the kernel log tag is `[Yukari]`). It speaks IPv4 and IPv6 side by sid
 * **Boot.** When a card reports a carrier, the kernel starts a DHCP client on it, in the background (the boot never waits).
   A lease sets the address, the default route and `/etc/resolv.conf`. Under QEMU's user-mode networking that is
   10.0.2.15/24 via 10.0.2.2 with the name server 10.0.2.3. Unplugging and re-plugging the cable restarts DHCP by itself.
-  **A static card never asks.** `netconf` (run by init, after it has put the kept `network.conf` into `/etc`) gives a card its static address, but the DHCP client starts
+  **A static card never asks.** `netconf` (run by init, after it has put the kept `network.conf` into `/Hakurei/etc`) gives a card its static address, but the DHCP client starts
   when the carrier comes, long before init, and a lease could arrive first (and a real DHCP server would have heard a machine that was told to be static). So the first card
   to register (`netdev_register`, after the Human Village is mounted) reads the copy of `network.conf` kept on the volume (`/HumanVillage/.system/etc/network.conf`); when
   it has a line whose second word is `static` (`static6` is another word: an IPv6 address by hand does not stop IPv4 from asking DHCP), the automatic starts of the client (a card appears, the carrier comes, a driver recovers) only mark the card as waiting
@@ -589,6 +589,6 @@ window update is sent after the peer's FIN (it sends nothing more). `net6apps_no
 `kernel/net/{net,tcp,sock,sockcall,dhcp}.c`, `kernel/include/{net,netsock}.h`, and for IPv6 `kernel/net/{ip6,ip6_proto,icmp6,ndp,net6ctl}.c`, `kernel/include/{net6,net6k}.h` (`ip6_proto.c` and `net6.h` need no kernel and are built by `tests/host/test_net6.py`), `kernel/drivers/{virtio_net,e1000,rtl8139,r8169}.c`,
 `shared/netabi.h` (constants, errno values, `netctl` structures), `user/libc/src/{socket,inet,netdb}.c` and the headers
 `sys/socket.h`, `sys/select.h`, `netinet/{in,tcp}.h`, `arpa/inet.h`, `netdb.h`, `user/bin/kappabox/net_*.c`,
-`user/bin/nettest.c`, `user/bin/nettest6.c`, `initrd/Hakurei/etc/hosts`, the manual pages (`network(7)`, `resolv.conf(5)`, `hosts(5)` and one per tool),
+`user/bin/nettest.c`, `user/bin/nettest6.c`, `initrd/etc/hosts`, the manual pages (`network(7)`, `resolv.conf(5)`, `hosts(5)` and one per tool),
 `tests/case_net.py`, `tests/case_net6.py`, `tests/host/test_net6.py`; the readiness interface and the event descriptors are `kernel/fs/{pollq,epoll,eventfd,timerfd}.c`, `kernel/include/{pollq,evfd,unixsock}.h`, and the Linux calls around sockets `kernel/linux/{net,epoll}.c` with the tests `tests/case_linux_net.py` (`linux_net_*`, against a real Linux). `procfs` gained subdirectories (`procfs_register("net/dev", gen)`) and writable files
 (`procfs_register_rw`) for `/proc/net`.

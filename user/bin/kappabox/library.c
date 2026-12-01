@@ -15,6 +15,6 @@ static int hand_over(const char *program, const char *as, int argc, char **argv)
     return errno == ENOENT ? 127 : 126;
 }
 
-APPLET(less) { return hand_over("/bin/patchouli-pager", "less", argc, argv); }
-APPLET(more) { return hand_over("/bin/patchouli-pager", "more", argc, argv); }
-APPLET(man) { return hand_over("/bin/patchouli", "patchouli", argc, argv); }
+APPLET(less) { return hand_over("/ScarletDevilMansion/bin/patchouli-pager", "less", argc, argv); }
+APPLET(more) { return hand_over("/ScarletDevilMansion/bin/patchouli-pager", "more", argc, argv); }
+APPLET(man) { return hand_over("/ScarletDevilMansion/bin/patchouli", "patchouli", argc, argv); }

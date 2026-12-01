@@ -35,7 +35,7 @@
 Options g_opt = {
     .port = VNC_DEFAULT_PORT, .max_clients = 8, .per_address = 4, .throttle_fails = 3, .fail_delay_ms = 1000,
     .handshake_ms = 30000, .stall_ms = 60000,
-    .passwd_path = "/etc/vnc.passwd", .keep_path = "/HumanVillage/.system/etc/vnc.passwd",
+    .passwd_path = "/Hakurei/etc/vnc.passwd", .keep_path = "/HumanVillage/.system/etc/vnc.passwd",
     .fairy_socket = "/tmp/fairy/fairyd.sock", .vinput_path = "/dev/vinput",
 };
 

@@ -16,7 +16,7 @@ The master volume is shown and set by `volume(1)`, by the speaker in the desktop
 When headphones are plugged into a jack that can sense them, the speaker and the rear line out are silenced, like Linux's auto-mute; jacks that cannot be sensed stay on.
 
 # SYSTEM SOUNDS
-The desktop has four short sounds of its own: a rising bell when the desktop opens (`login`), a small bell when a dialog opens (`dialog`), a low buzz for an error such as a wrong password (`error`) and a falling tune before the machine is shut down (`shutdown`). They are on unless the switch says otherwise, in this order: the environment variable `HAKUREI_SOUNDS` (`on` or `off`), then the file `/etc/hakurei/sounds` (containing `on` or `off`), then `nosounds` on the kernel command line. `beep -E NAME` plays one the way the desktop does, `beep -e NAME` plays it whatever the switch says.
+The desktop has four short sounds of its own: a rising bell when the desktop opens (`login`), a small bell when a dialog opens (`dialog`), a low buzz for an error such as a wrong password (`error`) and a falling tune before the machine is shut down (`shutdown`). They are on unless the switch says otherwise, in this order: the environment variable `HAKUREI_SOUNDS` (`on` or `off`), then the file `/Hakurei/etc/hakurei/sounds` (containing `on` or `off`), then `nosounds` on the kernel command line. `beep -E NAME` plays one the way the desktop does, `beep -e NAME` plays it whatever the switch says.
 
 # MUSIC
 `play(1)` plays sound files (FLAC, WAV in all its kinds, AIFF, AU: see audio-formats(7)) and songs; the Jukebox (jukebox(1)) is the window for it. Songs are text files in the format of tms(5), written in a small music notation and synthesized from pulse, triangle, saw, noise and FM voices; the ones that ship with the system are in `/ScarletDevilMansion/share/music`.
@@ -28,7 +28,7 @@ Tracker modules are played too: a `.mod` file in the ProTracker format with 4 to
     The device.
 @ /proc/audio
     The sound card, the path from the converter to the jack, the master volume, counters (frames mixed, underruns) and one line per stream.
-@ /etc/hakurei/sounds
+@ /Hakurei/etc/hakurei/sounds
     `on` or `off`: the system sounds.
 @ /ScarletDevilMansion/share/music
     The songs that come with the system.

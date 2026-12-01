@@ -22,6 +22,9 @@ long lnx_mremap(TrapFrame *tf);
 long lnx_statfs(TrapFrame *tf);
 long lnx_fstatfs(TrapFrame *tf);
 long lnx_fchdir(TrapFrame *tf);
+long lnx_flock(TrapFrame *tf);
+long lnx_sync_file_range(TrapFrame *tf);
+long lnx_fsync(TrapFrame *tf);                                   /* fsync and fdatasync (fsops.c) */
 long lnx_fchmod(TrapFrame *tf);
 long lnx_fchmodat(TrapFrame *tf);
 long lnx_fchmodat2(TrapFrame *tf);
@@ -116,8 +119,11 @@ long lnx_timer_gettime(TrapFrame *tf);
 long lnx_timer_getoverrun(TrapFrame *tf);
 long lnx_timer_delete(TrapFrame *tf);
 
-/* kernel/linux/syscall.c: the readv/writev loop (the native read or write per element) that preadv and pwritev reuse */
+/* kernel/linux/syscall.c: the readv/writev loop (the native read or write per element) that preadv2 and pwritev2 reuse for the offset -1; positional I/O that leaves
+ * the open file's position alone (pread64 and pwrite64, and preadv and pwritev at an offset: lnx_piov runs lnx_pio over the vectors of A1/A2 from pos on) */
 long lnx_iov(TrapFrame *tf, int native_nr);
+long lnx_pio(File *f, u64 ubuf, u64 n, u64 *pos, bool write);
+long lnx_piov(TrapFrame *tf, File *f, u64 pos, bool write);
 
 /* kernel/linux/l3.c (L3: what Python and its library ask for) */
 long lnx_mmap(TrapFrame *tf);

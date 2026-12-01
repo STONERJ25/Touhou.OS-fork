@@ -4,7 +4,7 @@
 *id* [*-ugGnr*] [_USER_]
 
 # DESCRIPTION
-`id` prints the user id and the group ids of the current user, or of _USER_, as names and numbers: `uid=1000(reimu) gid=1000(reimu) groups=1000(reimu),100(shrine)`. Group membership comes from the fourth field of `/Hakurei/etc/group`.
+`id` prints the user id and the group ids of the current user, or of _USER_, as names and numbers: `uid=1000(reimu) gid=1000(reimu) groups=1000(reimu),100(shrine)`. Group membership comes from the fourth field of `/etc/group`.
 
 # OPTIONS
 @ *-u*

@@ -19,7 +19,7 @@
 The option `-n` is accepted and ignored.
 
 # EXAMPLES
-    nl /Hakurei/etc/motd
+    nl /etc/motd
     nl -ba -s': ' script.sh
     ls | nl -w3
 
