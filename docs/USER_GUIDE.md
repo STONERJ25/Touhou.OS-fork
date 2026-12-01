@@ -81,11 +81,14 @@ first place to look when something closes by itself.
 | Bunbunmaru News | `bunbunmaru` | a daily newspaper: gossip, puzzles and real news about the machine (uptime, memory, disks, the kernel log) |
 | Marisa's Sketchbook | `sketchbook [FILE]` | paint program (BMP and PPM files) |
 | Gensokyo Gallery | `gallery [FILE or FOLDER]` | picture viewer (PNG, JPEG, GIF, BMP, PNM, TGA) |
+| Reimu's Jukebox | `jukebox [FILE or FOLDER]` | music player: WAV, AIFF, AU, FLAC and tracker modules, the system's own songs ([AUDIO.md](AUDIO.md)) |
+| Kyouko's Browser | `browser [URL]` | web browser: https with checked certificates, pages' scripts, fetch, cookies and local storage ([BROWSER.md](BROWSER.md)) |
 | Spell Manager *(System)* | `spellmgr` | task manager: processes ("spells"), performance graphs, hardware, users |
 | Kappa Control Panel *(System)* | `kappa-panel` | settings and hardware information |
 | Danmaku *(Games)* | `danmaku` | a vertical bullet-hell shooter |
 | Minesweeper *(Games)* | `minesweeper` | Minesweeper, with fairies under the grass instead of mines |
 | Snake *(Games)* | `snake` | Snake: eat the dango |
+| Yukari's Gap to PC-98 *(Games)* | `pc98 IMAGE` (or `pc98app`) | the PC-98 emulator, for your own copies of the PC-98 Touhou games ([PC98_APP.md](PC98_APP.md)); no game data is included |
 
 The window titles say plainly what a window is ("Terminal", "Task Manager", "Notebook - notes.txt"); the Touhou names are in the menu.
 Most applications have a menu bar, F1 for help or the list of keys, and Ctrl+Q (or Ctrl+W) to close. The details of each program are in
@@ -286,7 +289,7 @@ There is no suspend or hibernate.
 ## Sound, network, pictures
 
 - **Sound** (Intel HDA and AC'97 sound cards): `volume` shows or sets the master volume (`volume 40`, `volume mute`); it starts at 60 at each
-  boot. `beep` plays a tone, `play FILE.wav` plays a WAV file. There is no volume control in the panel yet.
+  boot. `beep` plays a tone, `play FILE.wav` plays a WAV file. The panel has a speaker in its tray: click it for the slider, turn the wheel over it to change the volume, middle-click to mute.
 - **Network**: when a network cable is plugged in, the kernel asks the network for an address by itself (DHCP). `ifconfig` or `ip addr` show
   the state, `ping`, `nslookup`, `fetch URL` / `wget URL` (`http://` and `https://`; an https server's certificate is checked against `/Hakurei/etc/ssl/cacert.pem` or `--cacert FILE`, see `man tls`), `sntp SERVER` shows how far off the
   clock is and `sudo sntp -s SERVER` sets it. There is no network panel; see [NETWORK.md](NETWORK.md) and `man network`.
