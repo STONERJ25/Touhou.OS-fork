@@ -85,15 +85,24 @@ static void disable(BrScript *s, const char *why) {
 
 int brs_enter(BrScript *s) {
     if (s->depth++ == 0) {
-        s->deadline = brs_mono_ms() + s->budget_ms;
+        uint64_t now = brs_mono_ms();
+        s->deadline = now + s->budget_ms;
         s->timed_out = false;
+        if (s->c->pump_started && s->c->pump_started + s->budget_ms < s->deadline) {   /* review F11: the entries of one turn of the window's
+                                                                          * loop (brc_pump) share one budget */
+            s->deadline = s->c->pump_started + s->budget_ms;
+            if (now > s->deadline) s->timed_out = true;                 /* (spent already: stopped at once, whatever this entry does) */
+        }
         js_runtime_set_stack_base(s->rt);                             /* the engine's C stack budget counts from here */
     }
     s->c->script_depth++;
     return js_scope_open(s->ctx);
 }
 
+static void deliver_mutations(BrScript *s);
+
 void brs_leave(BrScript *s, int mark) {
+    if (s->depth == 1 && !s->timed_out && s->nmuts) deliver_mutations(s);   /* the engine's records, now that its calls have returned */
     if (s->depth == 1 && !s->timed_out) {                             /* the microtask checkpoint, in slices so a flood of them meets the deadline */
         do js_run_jobs(s->rt, 500);                                   /* (also when none are queued: that is when rejections nobody handled are reported) */
         while (js_has_jobs(s->rt) && !s->timed_out && brs_mono_ms() <= s->deadline);
@@ -111,6 +120,7 @@ void brs_leave(BrScript *s, int mark) {
         }
         brs_relayout(s);
         brst_flush(s->c);                                             /* what the script put in localStorage is on disk before anything else happens */
+        brs_modules_run(s);                                           /* module scripts a script inserted, whose graphs are here */
     }
 }
 
@@ -162,8 +172,8 @@ static int host_run_script(void *user, WebDoc *doc, WebNode *script, const char 
     BrScript *s = user;
     if (!brs_usable(s) || doc != s->doc) return 0;
     const char *type = web_element_get_attr(script, "type");
-    if (type && !strcasecmp(type, "module")) {
-        brs_log(s, 1, "A <script type=module> was skipped: modules are not supported in pages yet");
+    if (type && !strcasecmp(type, "module")) {                         /* (modules.c: it runs when its graph is here) */
+        brs_module_script(s, script, source, len, web_element_get_attr(script, "src") == NULL);
         return 0;
     }
     char name[512];
@@ -181,6 +191,12 @@ static int host_run_script(void *user, WebDoc *doc, WebNode *script, const char 
 static void host_lifecycle(void *user, WebDoc *doc, int event) {
     BrScript *s = user;
     if (!brs_usable(s) || doc != s->doc) return;
+    if (brs_modules_hold(s, event)) return;                            /* module scripts first (modules.c fires it then) */
+    brs_fire_lifecycle(s, event);
+}
+
+void brs_fire_lifecycle(BrScript *s, int event) {
+    if (!brs_usable(s)) return;
     int mark = brs_enter(s);
     JSValue f = js_get_str(s->ctx, s->api, "lifecycle");
     JSValue a = js_int(event);
@@ -224,6 +240,8 @@ BrScript *brs_new(BrCore *c, BrPage *p) {
     hooks.now_ms = hook_now;
     hooks.tz_offset_min = hook_tz;
     hooks.report_error = hook_error;
+    hooks.load_module = brs_module_hook;                               /* (modules.c) */
+    hooks.import_meta = brs_import_meta_hook;
     hooks.opaque = s;
     js_runtime_set_host_hooks(s->rt, &hooks);
     js_runtime_set_interrupt_handler(s->rt, interrupt_cb, s);
@@ -277,6 +295,9 @@ void brs_free(BrScript *s) {
     if (!s) return;
     drop_runtime(s);
     brs_net_free_all(s);                                              /* (the loader cancels their requests with the page's generation) */
+    brs_modules_free(s);
+    for (int i = 0; i < s->nmuts; i++) { free(s->muts[i].attr); free(s->muts[i].old); }
+    free(s->muts);
     free(s->timers);
     free(s->fetches);
     free(s);
@@ -310,6 +331,7 @@ int brs_add_fetch(BrScript *s, WebNode *el, const char *url) {
 }
 
 bool brs_fetch_done(BrScript *s, uint32_t id, int status, const void *data, size_t len) {
+    if (s->nmods && brs_module_fetch_done(s, id, status, data, len)) return true;
     int i = 0;
     while (i < s->nfetches && s->fetches[i].id != id) i++;
     if (i == s->nfetches) return false;
@@ -418,17 +440,66 @@ static bool api_call(BrScript *s, const char *name, int argc, JSValue *argv, int
 }
 
 /* Hatate's mutation records (WebScriptHost.mutation) for the page's MutationObservers (DOM 4.3, "queue a mutation record"). The engine
- * reports only changes made through its API, never the parser's own insertions (they happen with in_mutation set), so this runs inside a
- * native a script called, or inside an engine call of the core (a <details> toggled): never in the middle of the parser. The records
- * are only collected here; the observers get them in a microtask. */
+ * reports a change while it is making it (inside web_node_insert_before's loop over a fragment, say), so no JavaScript may run here: a
+ * page's code would run in the middle of the engine's tree operation (review F2: the prelude's moQueue calls built-ins a page can
+ * replace). The records are kept in C and handed to the prelude after the engine's call has returned: at the end of the script that
+ * caused them, before its microtasks (brs_leave), or at the next brc_pump for changes the core made (a <details> toggled). The
+ * observers get them in a microtask, as the DOM standard says; takeRecords() in the same script sees them only after it. */
+#define BRS_MAX_MUTATIONS 200000
+
 static void host_mutation(void *user, WebDoc *doc, const WebMutation *m) {
     BrScript *s = user;
     if (!s->observers || !brs_usable(s) || doc != s->doc) return;
+    if (s->nmuts >= BRS_MAX_MUTATIONS) { s->muts_dropped = true; return; }
+    if (s->nmuts == s->cap_muts) {
+        int nc = s->cap_muts ? s->cap_muts * 2 : 64;
+        BrsMutation *nm = realloc(s->muts, (size_t)nc * sizeof *nm);
+        if (!nm) { s->muts_dropped = true; return; }
+        s->muts = nm;
+        s->cap_muts = nc;
+    }
+    BrsMutation *r = &s->muts[s->nmuts++];
+    r->kind = (int)m->kind;
+    r->target = m->target;
+    r->added = m->added;
+    r->removed = m->removed;
+    r->prev = m->prev_sibling;
+    r->next = m->next_sibling;
+    r->attr = m->attr_name ? strdup(m->attr_name) : NULL;
+    r->old = m->old_value ? strdup(m->old_value) : NULL;
+}
+
+/* hands the kept records to the prelude; inside an entry (depth > 0) */
+static void deliver_mutations(BrScript *s) {
+    for (int round = 0; s->nmuts && round < 16; round++) {               /* (what the page's code does while it gets them: again) */
+        BrsMutation *list = s->muts;
+        int n = s->nmuts;
+        s->muts = NULL;
+        s->nmuts = s->cap_muts = 0;
+        for (int i = 0; i < n; i++) {
+            BrsMutation *r = &list[i];
+            if (brs_usable(s) && !s->timed_out) {
+                JSValue a[8] = { js_int(r->kind), brs_wrap(s, r->target), brs_wrap(s, r->added), brs_wrap(s, r->removed), brs_wrap(s, r->prev),
+                                 brs_wrap(s, r->next), r->attr ? js_string(s->ctx, r->attr, (size_t)-1) : JS_NULL, r->old ? js_string(s->ctx, r->old, (size_t)-1) : JS_NULL };
+                bool ok = true;
+                for (int k = 0; k < 8; k++) if (a[k] == JS_EXCEPTION) ok = false;
+                JSValue f = ok ? js_get_str(s->ctx, s->api, "mutation") : JS_EXCEPTION;
+                if (f == JS_EXCEPTION || js_call(s->ctx, f, JS_UNDEFINED, 8, a) == JS_EXCEPTION) brs_report(s, js_take_exception(s->ctx));
+            }
+            free(r->attr);
+            free(r->old);
+        }
+        free(list);
+    }
+    if (s->muts_dropped) { s->muts_dropped = false; brs_log(s, 1, "More mutation records than the browser keeps came at once: some were not reported"); }
+}
+
+void brs_flush_mutations(BrScript *s) {
+    if (!s || !s->nmuts) return;
+    if (!brs_usable(s)) { for (int i = 0; i < s->nmuts; i++) { free(s->muts[i].attr); free(s->muts[i].old); } s->nmuts = 0; return; }
     int mark = brs_enter(s);
-    JSValue a[8] = { js_int((int)m->kind), brs_wrap(s, m->target), brs_wrap(s, m->added), brs_wrap(s, m->removed), brs_wrap(s, m->prev_sibling),
-                     brs_wrap(s, m->next_sibling), m->attr_name ? js_string(s->ctx, m->attr_name, (size_t)-1) : JS_NULL,
-                     m->old_value ? js_string(s->ctx, m->old_value, (size_t)-1) : JS_NULL };
-    api_call(s, "mutation", 8, a, mark);
+    deliver_mutations(s);
+    brs_leave(s, mark);
 }
 
 bool brs_mouse(BrScript *s, WebNode *target, const char *type, int x, int y, int button, int detail, uint8_t mods) {
@@ -505,6 +576,22 @@ void brs_run_url(BrScript *s, const char *url) {
     if (r == JS_EXCEPTION) brs_report(s, js_take_exception(s->ctx));
     brs_leave(s, mark);
     free(text);
+}
+
+/* HTML 7.4.6.4 "update document for history step application": popstate with the entry's state (deserialised: JSON here), then
+ * hashchange (7.4.2.3.3) */
+void brs_popstate(BrScript *s, const char *state_json) {
+    if (!brs_usable(s)) return;
+    int mark = brs_enter(s);
+    JSValue a = state_json ? js_string(s->ctx, state_json, (size_t)-1) : JS_NULL;
+    api_call(s, "popstate", 1, &a, mark);
+}
+
+void brs_hashchange(BrScript *s, const char *old_url, const char *new_url) {
+    if (!brs_usable(s)) return;
+    int mark = brs_enter(s);
+    JSValue a[2] = { js_string(s->ctx, old_url, (size_t)-1), js_string(s->ctx, new_url, (size_t)-1) };
+    api_call(s, "hashchange", 2, a, mark);
 }
 
 char *brs_eval(BrScript *s, const char *code) {

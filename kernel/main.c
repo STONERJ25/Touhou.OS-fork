@@ -23,6 +23,7 @@
 #include "net.h"
 #include "stagemark.h"
 #include "syspaths.h"
+#include "smp.h"
 
 void virtio_blk_init(void);
 void ahci_init(void);
@@ -207,6 +208,7 @@ NORETURN void kmain(BootInfo *bi) {
     }
 
     usb_wait_settled(8000);             /* a USB stick's HUMANVILLAGE volume is mounted before the first session starts (bounded; returns at once without USB) */
+    smp_start();                        /* the other processors start, check themselves and park (SMP phase A, docs/SMP.md); "smp=off" leaves them in wait-for-SIPI */
     process_init();
     lockup_arm();                       /* from here a task that never leaves the kernel is reported (kernel/sched/watchdog.c) */
     klog("Gensokyo", "boot complete after %lu ms", (unsigned long)uptime_ms());

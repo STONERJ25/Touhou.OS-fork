@@ -199,6 +199,36 @@ static void conn_close(conn *c) {
 
 /* ---------------------------------------------------------------------------------------------------- one exchange */
 
+/* RFC 9110 5.6.2: tchar */
+static int tchar(unsigned char ch) {
+    return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch && strchr("!#$%&'*+-.^_`|~", ch));
+}
+
+static int method_ok(const char *m) {
+    size_t n = 0;
+    for (; m[n]; n++) if (!tchar((unsigned char)m[n])) return 0;
+    return n > 0 && n <= 32;
+}
+
+/* every line "name: value\r\n" with a token name and a value of no CR, LF or NUL (RFC 9110 5.5: field-vchar, SP, HTAB, obs-text);
+ * no empty line (which would end the header block) */
+static int fields_ok(const char *s) {
+    while (*s) {
+        const char *colon = s;
+        while (tchar((unsigned char)*colon)) colon++;
+        if (colon == s || *colon != ':') return 0;
+        const char *v = colon + 1;
+        while (*v && *v != '\r' && *v != '\n') {
+            unsigned char ch = (unsigned char)*v;
+            if ((ch < 0x20 && ch != '\t') || ch == 0x7F) return 0;
+            v++;
+        }
+        if (v[0] != '\r' || v[1] != '\n') return 0;
+        s = v + 2;
+    }
+    return 1;
+}
+
 static int exchange(fetch *f, int timeout_ms) {
     const HttpOptions *o = f->o;
     HttpResult *r = f->r;
@@ -242,17 +272,35 @@ static int exchange(fetch *f, int timeout_ms) {
     } else {
         r->tls = 0;
     }
+    /* The request's field lines, all of them or none: a line that does not fit, or a malformed one, refuses the request (a header
+     * block cut in the middle, or a line with a CR or LF of its own, would make the server read the body, or the rest of a value,
+     * as more fields: header injection, request smuggling) */
     char cookie[4096], extra[12000];
+    size_t xn = 0;
     extra[0] = 0;
-    if (o->jar && http_jar_header(o->jar, &f->url, (int64_t)time(NULL), cookie, sizeof cookie) > 0)
-        snprintf(extra, sizeof extra, "Cookie: %s\r\n", cookie);
-    if (o->extra_headers) strncat(extra, o->extra_headers, sizeof extra - strlen(extra) - 1);
+    if (!method_ok(f->method)) { conn_close(&c); return fail(r, HTTP_E_REQUEST, "\"%.40s\" is not a method this client sends", f->method); }
+    if (o->jar && http_jar_header(o->jar, &f->url, (int64_t)time(NULL), cookie, sizeof cookie) > 0) {
+        int w = snprintf(extra, sizeof extra, "Cookie: %s\r\n", cookie);
+        xn = w > 0 && (size_t)w < sizeof extra ? (size_t)w : 0;
+        if (!xn) extra[0] = 0;
+    }
+    if (o->extra_headers) {
+        size_t n = strlen(o->extra_headers);
+        if (xn + n >= sizeof extra) { conn_close(&c); return fail(r, HTTP_E_REQUEST, "the request's header fields are longer than %zu bytes: it is not sent", sizeof extra); }
+        memcpy(extra + xn, o->extra_headers, n + 1);
+        xn += n;
+    }
     int has_body = strcasecmp(f->method, "GET") != 0 && strcasecmp(f->method, "HEAD") != 0;
     if (has_body) {                                                  /* RFC 9110 8.6: a request with content says how long it is */
-        size_t el = strlen(extra);
-        snprintf(extra + el, sizeof extra - el, "Content-Length: %zu\r\n", f->body ? f->body_len : (size_t)0);
+        int w = snprintf(extra + xn, sizeof extra - xn, "Content-Length: %zu\r\n", f->body ? f->body_len : (size_t)0);
+        if (w < 0 || (size_t)w >= sizeof extra - xn) { conn_close(&c); return fail(r, HTTP_E_REQUEST, "the request's header fields are longer than %zu bytes: it is not sent", sizeof extra); }
+        xn += (size_t)w;
     }
-    if (o->on_request) o->on_request(o->ctx, &f->url, f->method, extra, sizeof extra);
+    if (o->on_request && o->on_request(o->ctx, &f->url, f->method, extra, sizeof extra)) {
+        conn_close(&c);
+        return fail(r, HTTP_E_CALLBACK, "the request to %s was not sent: its caller stopped it", f->url.host);
+    }
+    if (!fields_ok(extra)) { conn_close(&c); return fail(r, HTTP_E_REQUEST, "the request's header fields are malformed (a name that is not a token, or a CR, LF or NUL in a value): it is not sent"); }
     char req[HTTP_MAX_PATH + 13000];
     long rl = http_request_build(req, sizeof req, f->method, &f->url, extra, !o->no_decode);
     if (rl < 0) { conn_close(&c); return fail(r, HTTP_E_URL, "the request does not fit"); }

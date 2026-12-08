@@ -151,6 +151,13 @@ hash-tree directories, the journal replayed in memory, extended attributes) and 
 Only with the owner's go, because it changes the partition table: copy what HUMANVILLAGE holds to the laptop, then either convert partition 5 to ext4 (simplest) or
 shrink it and put an ext4 partition behind it (keeps a FAT32 area that Windows can read). Windows' partitions are never touched.
 
+* **The volume is made on the Dell itself** (since 2026-12-08, branch `agent/mkfs-ext4`): once the partition exists with the GPT type "Linux filesystem data" and the
+  name OUTSIDEWORLD, `mkoutside /dev/nvme0n1pN` checks that the kernel will take it (GPT, internal disk, type, name: each mismatch is said and nothing is written; it
+  never changes the partition table) and makes the ext4 volume with mke2fs's defaults and the label OUTSIDEWORLD; the next start takes it. Under `blk.ro` the
+  partition must be named by `blk.rw=` first (mkoutside never lifts the kernel's write rules; it says the GUID to name). What phase 5 still needs: the partition itself (a GPT editor, or
+  `install`'s free-space code taught to add a Linux partition), and `blk.rw=` for it in the Dell's `cmdline.txt`. [EXT4.md](EXT4.md), "Making a volume";
+  `phase4_outside_world_made_by_mkoutside` shows it in QEMU.
+
 ## The risks, and what shortens the rope
 
 | Risk | What keeps it small |

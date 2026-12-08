@@ -53,7 +53,8 @@ typedef struct BrFetch {
     char *method, *headers;
     uint8_t *body;
     size_t body_len;
-    char *origin, *cors_origin, *cookie_origin, *site;
+    char *origin, *cors_origin, *cookie_origin, *site, *stay_origin;
+    char stop_why[200];              /* why on_request stopped the fetch (stop is BR_E_ACCESS then) */
     bool cookies, cross_site, top_level, keep_headers;
     HttpUrl cur;                     /* the URL being asked right now (a redirect changes it): Set-Cookie fields belong to it */
     bool cur_get;                    /* ... and whether its method is GET */
@@ -115,6 +116,7 @@ static void unlink_fetch(BrLoader *l, BrFetch *f) {
     free(f->cors_origin);
     free(f->cookie_origin);
     free(f->site);
+    free(f->stay_origin);
     free(f->resp_headers);
     free(f);
 }
@@ -166,7 +168,7 @@ static void headers_locked(BrFetch *f) {
 static void pump_locked(BrLoader *l);
 static void *worker(void *arg);
 
-static int priority(const BrFetch *f) { return f->kind == BR_F_MAIN ? 0 : (f->kind == BR_F_STYLE || f->kind == BR_F_SCRIPT || f->kind == BR_F_FETCH) ? 1 : 2; }
+static int priority(const BrFetch *f) { return f->kind == BR_F_MAIN ? 0 : (f->kind == BR_F_STYLE || f->kind == BR_F_SCRIPT || f->kind == BR_F_FETCH || f->kind == BR_F_MODULE) ? 1 : 2; }
 
 /* starts waiting fetches while threads are free: the best class first, oldest first inside it */
 static void pump_locked(BrLoader *l) {
@@ -280,6 +282,7 @@ uint32_t brl_start_req(BrLoader *l, const char *url, BrFetchKind kind, unsigned 
         f->cors_origin = dup_or_null(rq->cors_origin);
         f->cookie_origin = dup_or_null(rq->cookie_origin);
         f->site = dup_or_null(rq->site);
+        f->stay_origin = dup_or_null(rq->stay_origin);
         if (rq->body && rq->body_len) {
             f->body = malloc(rq->body_len);
             if (f->body) { memcpy(f->body, rq->body, rq->body_len); f->body_len = rq->body_len; }
@@ -289,8 +292,10 @@ uint32_t brl_start_req(BrLoader *l, const char *url, BrFetchKind kind, unsigned 
         f->top_level = rq->top_level;
         f->keep_headers = rq->keep_headers;
         if ((rq->method && !f->method) || (rq->headers && !f->headers) || (rq->origin && !f->origin) || (rq->cors_origin && !f->cors_origin) ||
-            (rq->cookie_origin && !f->cookie_origin) || (rq->site && !f->site) || (rq->body && rq->body_len && !f->body)) {
-            free(f->method); free(f->headers); free(f->origin); free(f->cors_origin); free(f->cookie_origin); free(f->site); free(f->body); free(f);
+            (rq->cookie_origin && !f->cookie_origin) || (rq->site && !f->site) || (rq->stay_origin && !f->stay_origin) ||
+            (rq->body && rq->body_len && !f->body)) {
+            free(f->method); free(f->headers); free(f->origin); free(f->cors_origin); free(f->cookie_origin); free(f->site); free(f->stay_origin);
+            free(f->body); free(f);
             return 0;
         }
     }
@@ -331,6 +336,20 @@ bool brl_next_event(BrLoader *l, BrEvent *ev) {
     }
     pthread_mutex_unlock(&l->lock);
     return found;
+}
+
+bool brl_wait(BrLoader *l, uint32_t id, int timeout_ms) {
+    uint64_t end = now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0);
+    for (;;) {
+        pthread_mutex_lock(&l->lock);
+        BrFetch *f = find_locked(l, id);
+        bool done = !f || f->state == 2;
+        pthread_mutex_unlock(&l->lock);
+        if (done) return f != NULL;
+        if (now_ms() >= end) return false;
+        struct timespec ts = { 0, 5 * 1000000L };                        /* the workers finish it; look again in 5 ms */
+        nanosleep(&ts, NULL);
+    }
 }
 
 bool brl_result(BrLoader *l, uint32_t id, BrResult *out) {
@@ -380,6 +399,148 @@ char *brl_cookie_get(BrLoader *l, const char *url) {
     http_jar_header_ctx(l->jar, &u, (int64_t)time(NULL), &cx, buf, 16384);
     pthread_mutex_unlock(&l->jar_lock);
     return buf;
+}
+
+/* ---------------------------------------------------------------- the cookie file
+ *
+ * The cookies that outlive the browser are kept in one text file, one cookie per line, its fields separated by tabs, after a
+ * comment line that names them:
+ *
+ *     # domain  host-only  path  secure  http-only  same-site  expires  name  value
+ *     example.org	1	/	1	1	lax	1767225600	session	abc123
+ *
+ * host-only 1: that host alone, 0: the domain and its subdomains; same-site default, none, lax or strict; expires in seconds since
+ * 1970. A backslash, tab, newline or carriage return inside a field is written \\, \t, \n, \r. Why this format: it is the
+ * cookies.txt of curl and wget with two columns more (HttpOnly and SameSite, which a browser cannot do without), so a person who
+ * knows those reads it at once; a line per cookie can be read, grepped and deleted with any editor, and a damaged line costs
+ * that cookie alone. Only cookies with an expiry are kept: a session cookie ends with the browser (RFC 6265 5.3 step 3); an
+ * expired one is dropped when the file is read and never written. The file is written whole to a new file that is renamed over
+ * the old one (a crash leaves one of the two), at most once a second while cookies change and when the browser ends. Two
+ * browsers running at once each write what they have: the last one to write wins. */
+
+static void put_field(FILE *f, const char *s, bool last) {
+    for (; *s; s++) {
+        if (*s == '\\') fputs("\\\\", f);
+        else if (*s == '\t') fputs("\\t", f);
+        else if (*s == '\n') fputs("\\n", f);
+        else if (*s == '\r') fputs("\\r", f);
+        else fputc(*s, f);
+    }
+    fputc(last ? '\n' : '\t', f);
+}
+
+/* the next field of a line, unescaped into out; false when the line has no more */
+static bool get_field(const char **p, char *out, size_t cap) {
+    const char *s = *p;
+    if (!s) return false;
+    size_t o = 0;
+    for (; *s && *s != '\t' && *s != '\n' && *s != '\r'; s++) {
+        char c = *s;
+        if (c == '\\' && s[1]) { s++; c = *s == 't' ? '\t' : *s == 'n' ? '\n' : *s == 'r' ? '\r' : *s; }
+        if (o + 1 < cap) out[o++] = c;
+        else return false;                                           /* longer than the jar keeps: the line is not ours */
+    }
+    out[o] = 0;
+    *p = *s == '\t' ? s + 1 : NULL;
+    return true;
+}
+
+static const char *const SAME_SITE[] = { "default", "none", "lax", "strict" };
+
+int brl_cookies_load(BrLoader *l, const char *path, int *bad) {
+    *bad = 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    int n = 0;
+    char *line = malloc(16384);
+    HttpCookie *k = malloc(sizeof *k);
+    int64_t now = (int64_t)time(NULL);
+    while (line && k && fgets(line, 16384, f)) {
+        if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
+        memset(k, 0, sizeof *k);
+        char host_only[8], secure[8], http_only[8], same_site[16], expires[32];
+        const char *p = line;
+        bool ok = get_field(&p, k->domain, sizeof k->domain) && get_field(&p, host_only, sizeof host_only) && get_field(&p, k->path, sizeof k->path) &&
+                  get_field(&p, secure, sizeof secure) && get_field(&p, http_only, sizeof http_only) && get_field(&p, same_site, sizeof same_site) &&
+                  get_field(&p, expires, sizeof expires) && get_field(&p, k->name, sizeof k->name) && get_field(&p, k->value, sizeof k->value);
+        char *end = NULL;
+        long long e = ok ? strtoll(expires, &end, 10) : 0;
+        if (!ok || p || !end || *end || e <= 0) { (*bad)++; continue; }     /* (p: more fields than there should be) */
+        k->host_only = !strcmp(host_only, "1");
+        k->secure = !strcmp(secure, "1");
+        k->http_only = !strcmp(http_only, "1");
+        k->same_site = HTTP_SAMESITE_DEFAULT;
+        for (int i = 0; i < 4; i++) if (!strcasecmp(same_site, SAME_SITE[i])) k->same_site = i;
+        k->expires = (int64_t)e;
+        if (k->expires <= now) continue;                              /* the sweep: an expired cookie is not read back */
+        pthread_mutex_lock(&l->jar_lock);
+        http_jar_put(l->jar, k, now);
+        pthread_mutex_unlock(&l->jar_lock);
+        n++;
+    }
+    free(line);
+    free(k);
+    fclose(f);
+    return n;
+}
+
+uint64_t brl_cookies_changes(BrLoader *l) {
+    pthread_mutex_lock(&l->jar_lock);
+    uint64_t v = http_jar_changes(l->jar);
+    pthread_mutex_unlock(&l->jar_lock);
+    return v;
+}
+
+static void make_parent(const char *path) {
+    char d[1024];
+    snprintf(d, sizeof d, "%s", path);
+    char *slash = strrchr(d, '/');
+    if (!slash || slash == d) return;
+    *slash = 0;
+    for (char *q = d + 1; *q; q++)
+        if (*q == '/') { *q = 0; mkdir(d, 0700); *q = '/'; }
+    mkdir(d, 0700);
+}
+
+bool brl_cookies_save(BrLoader *l, const char *path) {
+    pthread_mutex_lock(&l->jar_lock);                                 /* a copy of the persistent ones, then the file without the lock */
+    int total = http_jar_count(l->jar), n = 0;
+    HttpCookie *all = total ? malloc((size_t)total * sizeof *all) : NULL;
+    int64_t now = (int64_t)time(NULL);
+    for (int i = 0; all && i < total; i++)
+        if (http_jar_get(l->jar, i, &all[n]) && all[n].expires > now) n++;
+    pthread_mutex_unlock(&l->jar_lock);
+    if (total && !all) return false;
+    for (int a = 1; a < n; a++)                                       /* in creation order: reading it back keeps the Cookie header's order */
+        for (int b = a; b > 0 && all[b].order < all[b - 1].order; b--) { HttpCookie t = all[b]; all[b] = all[b - 1]; all[b - 1] = t; }
+    make_parent(path);
+    char tmp[1100];
+    snprintf(tmp, sizeof tmp, "%s.new", path);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);            /* the person's sessions: readable by them alone */
+    FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
+    if (!f) { if (fd >= 0) close(fd); free(all); return false; }
+    fputs("# Kyouko's cookies (docs/BROWSER.md): one per line, fields separated by tabs\n"
+          "# domain\thost-only\tpath\tsecure\thttp-only\tsame-site\texpires\tname\tvalue\n", f);
+    for (int i = 0; i < n; i++) {
+        HttpCookie *k = &all[i];
+        char num[32];
+        put_field(f, k->domain, false);
+        put_field(f, k->host_only ? "1" : "0", false);
+        put_field(f, k->path, false);
+        put_field(f, k->secure ? "1" : "0", false);
+        put_field(f, k->http_only ? "1" : "0", false);
+        put_field(f, SAME_SITE[k->same_site >= 0 && k->same_site < 4 ? k->same_site : 0], false);
+        snprintf(num, sizeof num, "%lld", (long long)k->expires);
+        put_field(f, num, false);
+        put_field(f, k->name, false);
+        put_field(f, k->value, true);
+    }
+    free(all);
+    bool ok = fflush(f) == 0 && !ferror(f);
+    if (fclose(f) != 0) ok = false;
+    if (ok && n == 0) { unlink(tmp); unlink(path); return true; }    /* nothing to keep: no file */
+    if (!ok || rename(tmp, path) != 0) { unlink(tmp); return false; }
+    return true;
 }
 
 void brl_cookie_set(BrLoader *l, const char *url, const char *cookie) {
@@ -694,16 +855,19 @@ static const TlsTrust *shared_trust(char *err, size_t cap) {
 static void dns_lock(BrFetch *f) { if (!f->dns_held) { pthread_mutex_lock(&g_dns_lock); f->dns_held = true; } }
 static void dns_unlock(BrFetch *f) { if (f->dns_held) { f->dns_held = false; pthread_mutex_unlock(&g_dns_lock); } }
 
-/* the resolver is done once libhttp says it is connecting; a redirect makes it resolve again */
+/* the resolver is done once libhttp says it is connecting; a redirect it follows makes it resolve again. (The lock is taken when
+ * libhttp says it follows the redirect, after the whole answer: taken at the redirect's status line, a server that sent
+ * "HTTP/1.1 302" and nothing more held every other fetch of the browser for the timeout. The review of 2026-12-08.) */
 static void on_event(void *ctx, const char *line) {
     BrFetch *f = ctx;
     if (strncmp(line, "connecting to ", 14) == 0) dns_unlock(f);
+    else if (strncmp(line, "redirect ", 9) == 0) dns_lock(f);
 }
 
 static void on_status(void *ctx, int status, const char *reason) {
     (void)reason;
+    (void)status;
     BrFetch *f = ctx;
-    if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) dns_lock(f);
     if (f->keep_headers) {                                           /* a new response: only the final one's fields are kept */
         pthread_mutex_lock(&f->l->lock);
         f->resp_len = 0;
@@ -727,9 +891,23 @@ static bool cookie_context(const BrFetch *f, const HttpUrl *u, bool get, HttpCoo
     return true;
 }
 
-/* before each request (the first and every redirect's): the jar's cookies for that URL and the page's Origin */
-static void on_request(void *ctx, const HttpUrl *url, const char *method, char *extra, size_t cap) {
+static int stop_request(BrFetch *f, const char *why) {
+    pthread_mutex_lock(&f->l->lock);
+    f->stop = BR_E_ACCESS;
+    snprintf(f->stop_why, sizeof f->stop_why, "%s", why);
+    pthread_mutex_unlock(&f->l->lock);
+    return -1;
+}
+
+/* before each request (the first and every redirect's): the jar's cookies for that URL and the page's Origin; a nonzero return
+ * stops the fetch before anything is sent */
+static int on_request(void *ctx, const HttpUrl *url, const char *method, char *extra, size_t cap) {
     BrFetch *f = ctx;
+    if (f->stay_origin) {                                                /* review F5: no redirect across origins without its preflight */
+        char o[300];
+        br_origin_http(url, o, sizeof o);
+        if (strcmp(o, f->stay_origin)) return stop_request(f, "a redirect to another origin, which this request may not follow (it would need a CORS preflight there, or its mode is same-origin)");
+    }
     f->cur = *url;
     f->cur_get = method && !strcmp(method, "GET");
     size_t n = strlen(extra);
@@ -747,7 +925,11 @@ static void on_request(void *ctx, const HttpUrl *url, const char *method, char *
         br_origin_http(url, o, sizeof o);
         if (strcmp(o, f->cors_origin)) origin = f->cors_origin;
     }
-    if (origin && n + strlen(origin) + 12 < cap) snprintf(extra + n, cap - n, "Origin: %s\r\n", origin);
+    if (origin) {                                                    /* (a request without the Origin it must carry is not sent) */
+        if (n + strlen(origin) + 12 >= cap) return stop_request(f, "its header fields left no room for the Origin header");
+        snprintf(extra + n, cap - n, "Origin: %s\r\n", origin);
+    }
+    return 0;
 }
 
 static int on_header(void *ctx, const char *name, const char *value) {
@@ -906,6 +1088,7 @@ static void fetch_http(BrFetch *f) {
             const char *text = hr.error_text;
             if (e == BR_E_TOO_BIG) text = "this is larger than the browser reads (see the limits in docs/BROWSER.md)";
             else if (e == BR_E_TIMEOUT && f->stop == BR_E_TIMEOUT) text = "the download took longer than the browser waits for one resource";
+            else if (e == BR_E_ACCESS && f->stop == BR_E_ACCESS) text = f->stop_why;
             fail_locked(f, e, "%s", text && *text ? text : http_strerror(hr.error));
         }
     }

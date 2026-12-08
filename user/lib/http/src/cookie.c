@@ -8,8 +8,11 @@
  * Callers that are not browsers use http_jar_set and http_jar_header: the HTTP API, same-site. The browser describes each use with
  * an HttpCookieContext. The jar has no lock: a program that uses it from several threads serialises the calls (the browser does).
  *
- * Not done: the public suffix list (a Domain attribute without a dot is refused, which stops "com" but not "co.uk"), persistence
- * across runs. Limits: 600 cookies (the oldest goes), 50 per domain, a name and value of 4096 bytes together.
+ * The jar lives in memory; a program keeps it across runs with http_jar_get and http_jar_put (the browser's cookie file), and
+ * http_jar_changes says when there is something new to keep. An expiry is at most 400 days away (6265bis 5.6.1).
+ *
+ * Not done: the public suffix list (a Domain attribute without a dot is refused, which stops "com" but not "co.uk"). Limits: 600
+ * cookies (the oldest goes), 50 per domain, a name and value of 4096 bytes together.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,28 +21,29 @@
 
 #define MAX_COOKIES 600
 #define MAX_PER_DOMAIN 50
+#define MAX_AGE_DAYS 400                                         /* 6265bis 5.6.1/5.6.2: an expiry is at most 400 days away */
 
-enum { SS_DEFAULT = 0, SS_NONE, SS_LAX, SS_STRICT };
+enum { SS_DEFAULT = HTTP_SAMESITE_DEFAULT, SS_NONE = HTTP_SAMESITE_NONE, SS_LAX = HTTP_SAMESITE_LAX, SS_STRICT = HTTP_SAMESITE_STRICT };
 
-typedef struct {
-    char name[256];
-    char value[4096];
-    char domain[HTTP_MAX_HOST];
-    char path[1024];
-    int host_only, secure, http_only, same_site;
-    int64_t expires;                                             /* 0: until the program ends */
-    uint64_t order;                                              /* creation order, for ties */
-} cookie;
+typedef HttpCookie cookie;                                       /* expires 0: until the program ends; order: creation, for ties */
 
 struct HttpCookieJar {
     cookie *c;                                                   /* grows as cookies come: a full jar is 3.4 MB, most stay small */
     int n, cap;
     uint64_t next;
+    uint64_t changes;
 };
 
 HttpCookieJar *http_jar_new(void) { return calloc(1, sizeof(HttpCookieJar)); }
 void http_jar_free(HttpCookieJar *j) { if (j) free(j->c); free(j); }
 int http_jar_count(const HttpCookieJar *j) { return j ? j->n : 0; }
+uint64_t http_jar_changes(const HttpCookieJar *j) { return j ? j->changes : 0; }
+
+int http_jar_get(const HttpCookieJar *j, int i, HttpCookie *out) {
+    if (!j || i < 0 || i >= j->n) return 0;
+    *out = j->c[i];
+    return 1;
+}
 
 static int lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
 
@@ -61,6 +65,50 @@ static int is_ipv4(const char *h) {
         else if (*h < '0' || *h > '9') return 0;
     }
     return dots == 3;
+}
+
+/* Public suffixes of more than one label that many sites live under: the second-level ones of the countries that register below
+ * them, and the common hosting suffixes whose subdomains belong to different people. A short list, not the Public Suffix List
+ * (which has about 10 000 rules): the browser's security review of 2026-12-08 (F18) found Domain=co.uk and github.io taken. */
+static const char *const multi_suffix[] = {
+    "ac.at", "co.at", "gv.at", "or.at",
+    "asn.au", "com.au", "edu.au", "gov.au", "id.au", "net.au", "org.au",
+    "com.ar", "edu.ar", "gob.ar", "net.ar", "org.ar",
+    "com.br", "edu.br", "gov.br", "net.br", "org.br",
+    "ac.cn", "com.cn", "edu.cn", "gov.cn", "net.cn", "org.cn",
+    "com.es", "edu.es", "gob.es", "nom.es", "org.es",
+    "com.hk", "edu.hk", "gov.hk", "idv.hk", "net.hk", "org.hk",
+    "ac.id", "co.id", "go.id", "my.id", "or.id", "web.id",
+    "ac.il", "co.il", "gov.il", "net.il", "org.il",
+    "ac.in", "co.in", "edu.in", "firm.in", "gen.in", "gov.in", "ind.in", "net.in", "org.in", "res.in",
+    "ac.jp", "ad.jp", "co.jp", "ed.jp", "go.jp", "gr.jp", "lg.jp", "ne.jp", "or.jp",
+    "ac.kr", "co.kr", "go.kr", "ne.kr", "or.kr", "re.kr",
+    "com.mx", "edu.mx", "gob.mx", "net.mx", "org.mx",
+    "com.my", "edu.my", "gov.my", "net.my", "org.my",
+    "ac.nz", "co.nz", "geek.nz", "govt.nz", "net.nz", "org.nz", "school.nz",
+    "com.ph", "edu.ph", "gov.ph", "net.ph", "org.ph",
+    "com.pl", "net.pl", "org.pl",
+    "com.pt", "edu.pt", "gov.pt", "org.pt",
+    "com.sg", "edu.sg", "gov.sg", "net.sg", "org.sg",
+    "bel.tr", "com.tr", "edu.tr", "gov.tr", "net.tr", "org.tr",
+    "com.tw", "edu.tw", "gov.tw", "idv.tw", "net.tw", "org.tw",
+    "com.ua", "edu.ua", "gov.ua", "net.ua", "org.ua",
+    "ac.uk", "co.uk", "gov.uk", "ltd.uk", "me.uk", "net.uk", "nhs.uk", "org.uk", "plc.uk", "police.uk", "sch.uk",
+    "com.vn", "edu.vn", "gov.vn", "net.vn", "org.vn",
+    "ac.za", "co.za", "gov.za", "net.za", "org.za", "web.za",
+    "appspot.com", "azurewebsites.net", "blogspot.com", "cloudfront.net", "codeberg.page", "firebaseapp.com", "fly.dev",
+    "github.io", "gitlab.io", "glitch.me", "herokuapp.com", "netlify.app", "ngrok-free.app", "ngrok.io", "onrender.com",
+    "pages.dev", "s3.amazonaws.com", "vercel.app", "web.app", "workers.dev",
+    NULL };
+
+int http_public_suffix(const char *domain) {
+    size_t n = domain ? strlen(domain) : 0;
+    if (n && domain[n - 1] == '.') n--;                              /* "com." is "com" (a host written with its root's dot) */
+    if (!n) return 1;
+    if (!memchr(domain, '.', n)) return !is_ipv4(domain);           /* a single label: a top-level domain */
+    for (int i = 0; multi_suffix[i]; i++)
+        if (strlen(multi_suffix[i]) == n && !strncmp(multi_suffix[i], domain, n)) return 1;
+    return 0;
 }
 
 /* RFC 6265 5.1.3 */
@@ -130,7 +178,64 @@ static int64_t cookie_date(const char *s, size_t n) {
 
 static const HttpCookieContext http_same_site = { 0, 0, 0 };
 
-static void drop(HttpCookieJar *j, int i) { j->c[i] = j->c[--j->n]; }
+static void drop(HttpCookieJar *j, int i) { j->c[i] = j->c[--j->n]; j->changes++; }
+
+/* room for one more: the expired ones go first, then the oldest of a domain past its 50, then the oldest of all past 600 */
+/* (protect: what the cookie that needs the room may not push out: PROTECT_HTTP_ONLY for a page's document.cookie, PROTECT_SECURE
+ * for a cookie from an insecure origin; it may evict only cookies it could have replaced itself, else a script could evict a
+ * server's HttpOnly cookie and plant its own of that name, review F8. 0 when there is no room for it) */
+enum { PROTECT_HTTP_ONLY = 1, PROTECT_SECURE = 2 };
+
+static int evictable(const cookie *k, int protect) {
+    return !((protect & PROTECT_HTTP_ONLY) && k->http_only) && !((protect & PROTECT_SECURE) && k->secure);
+}
+
+static int make_room(HttpCookieJar *j, const char *domain, int64_t now, int protect) {
+    for (int i = 0; i < j->n; i++)
+        if (j->c[i].expires && j->c[i].expires <= now) drop(j, i--);
+    int same = 0, old = -1;
+    for (int i = 0; i < j->n; i++)
+        if (!strcmp(j->c[i].domain, domain)) {
+            same++;
+            if (evictable(&j->c[i], protect) && (old < 0 || j->c[i].order < j->c[old].order)) old = i;
+        }
+    if (same >= MAX_PER_DOMAIN) {
+        if (old < 0) return 0;                                       /* (every cookie there is one it may not push out) */
+        drop(j, old);
+    } else if (j->n == MAX_COOKIES) {
+        old = -1;
+        for (int i = 0; i < j->n; i++)
+            if (evictable(&j->c[i], protect) && (old < 0 || j->c[i].order < j->c[old].order)) old = i;
+        if (old < 0) return 0;
+        drop(j, old);
+    }
+    if (j->n == j->cap) {
+        int cap = j->cap ? j->cap * 2 : 16;
+        if (cap > MAX_COOKIES) cap = MAX_COOKIES;
+        cookie *grown = realloc(j->c, (size_t)cap * sizeof *grown);
+        if (!grown) return 0;                                        /* out of memory: no room */
+        j->c = grown;
+        j->cap = cap;
+    }
+    return 1;
+}
+
+void http_jar_put(HttpCookieJar *j, const HttpCookie *c, int64_t now) {
+    if (!j || !c || !c->name[0] || !c->domain[0] || c->path[0] != '/') return;
+    if (c->expires && c->expires <= now) return;
+    if (memchr(c->name, 0, sizeof c->name) == NULL || memchr(c->value, 0, sizeof c->value) == NULL ||
+        memchr(c->domain, 0, sizeof c->domain) == NULL || memchr(c->path, 0, sizeof c->path) == NULL) return;   /* not terminated: not ours */
+    for (int i = 0; i < j->n; i++)                                   /* the same cookie twice: the later one wins */
+        if (!strcmp(j->c[i].name, c->name) && !strcmp(j->c[i].domain, c->domain) && !strcmp(j->c[i].path, c->path) && j->c[i].host_only == c->host_only) drop(j, i--);
+    if (!make_room(j, c->domain, now, 0)) return;
+    cookie k = *c;
+    if (k.same_site < SS_DEFAULT || k.same_site > SS_STRICT) k.same_site = SS_DEFAULT;
+    int64_t most = now + (int64_t)MAX_AGE_DAYS * 86400;
+    if (k.expires > most) k.expires = most;
+    k.order = j->next++;
+    j->c[j->n++] = k;
+    j->changes++;
+}
 
 void http_jar_set_ctx(HttpCookieJar *j, const HttpUrl *from, const char *sc, int64_t now, const HttpCookieContext *cx) {
     if (!j || !from || !sc) return;
@@ -204,10 +309,15 @@ void http_jar_set_ctx(HttpCookieJar *j, const HttpUrl *from, const char *sc, int
     if (cx->script && k.http_only) return;                           /* a script cannot make an HttpOnly cookie */
     if (k.same_site == SS_NONE && !k.secure) return;                 /* SameSite=None needs Secure */
     if (k.same_site != SS_NONE && cx->cross_site && !cx->top_level_get) return;   /* a cross-site subresource cannot set a SameSite cookie */
-    if (!strncmp(k.name, "__Secure-", 9) && !(k.secure && secure_origin(from))) return;
-    if (!strncmp(k.name, "__Host-", 7) && !(k.secure && secure_origin(from) && !have_domain && have_path && !strcmp(k.path, "/"))) return;
+    /* the prefixes, matched without case (6265bis 4.1.3: a server that folds names must not take __SECURE-x for its own; review F19) */
+    if (ieqn(k.name, "__Secure-", 9) && !(k.secure && secure_origin(from))) return;
+    if (ieqn(k.name, "__Host-", 7) && !(k.secure && secure_origin(from) && !have_domain && have_path && !strcmp(k.path, "/"))) return;
+    if (domain[0] && http_public_suffix(domain)) {                   /* 5.3 step 5: a public suffix is no cookie's domain (review F18) ... */
+        if (strcmp(domain, from->host) != 0) return;
+        domain[0] = 0;                                               /* ... except the host's own name: then the cookie is the host's alone */
+    }
     if (domain[0]) {
-        if (!domain_match(from->host, domain) || (!strchr(domain, '.') && strcmp(domain, from->host) != 0)) return;   /* 5.3 step 6 */
+        if (!domain_match(from->host, domain)) return;               /* 5.3 step 6 */
         snprintf(k.domain, sizeof k.domain, "%s", domain);
     } else {
         k.host_only = 1;
@@ -215,6 +325,7 @@ void http_jar_set_ctx(HttpCookieJar *j, const HttpUrl *from, const char *sc, int
     }
     if (have_max_age) k.expires = max_age <= 0 ? 1 : now + max_age;
     else if (have_expires) k.expires = expires > 0 ? expires : 1;
+    if (k.expires > now + (int64_t)MAX_AGE_DAYS * 86400) k.expires = now + (int64_t)MAX_AGE_DAYS * 86400;
     /* an insecure origin leaves alone the Secure cookies of the same name whose domain and path cover this one (6265bis 5.7 step 15) */
     if (!k.secure && !secure_origin(from))
         for (int i = 0; i < j->n; i++)
@@ -231,30 +342,13 @@ void http_jar_set_ctx(HttpCookieJar *j, const HttpUrl *from, const char *sc, int
     if (idx >= 0) {
         k.order = j->c[idx].order;                                   /* a replaced cookie keeps its creation time (5.3 step 11) */
         j->c[idx] = k;
+        j->changes++;
         return;
     }
-    for (int i = 0; i < j->n; i++)                                   /* the ones that have expired make room first */
-        if (j->c[i].expires && j->c[i].expires <= now) drop(j, i--);
-    int same = 0, old = -1;
-    for (int i = 0; i < j->n; i++)
-        if (!strcmp(j->c[i].domain, k.domain)) { same++; if (old < 0 || j->c[i].order < j->c[old].order) old = i; }
-    if (same >= MAX_PER_DOMAIN && old >= 0) drop(j, old);           /* too many for this domain: its oldest goes */
-    else if (j->n == MAX_COOKIES) {                                  /* full: the oldest goes */
-        old = 0;
-        for (int i = 1; i < j->n; i++)
-            if (j->c[i].order < j->c[old].order) old = i;
-        drop(j, old);
-    }
-    if (j->n == j->cap) {
-        int cap = j->cap ? j->cap * 2 : 16;
-        if (cap > MAX_COOKIES) cap = MAX_COOKIES;
-        cookie *grown = realloc(j->c, (size_t)cap * sizeof *grown);
-        if (!grown) return;                                          /* out of memory: this cookie is not kept */
-        j->c = grown;
-        j->cap = cap;
-    }
+    if (!make_room(j, k.domain, now, (cx->script ? PROTECT_HTTP_ONLY : 0) | (secure_origin(from) ? 0 : PROTECT_SECURE))) return;   /* no room */
     k.order = j->next++;
     j->c[j->n++] = k;
+    j->changes++;
 }
 
 void http_jar_set(HttpCookieJar *j, const HttpUrl *from, const char *sc, int64_t now) { http_jar_set_ctx(j, from, sc, now, NULL); }

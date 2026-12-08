@@ -12,11 +12,13 @@
  * elements HTMLInputElement, HTMLSelectElement, ... by tag, HTMLElement for the other HTML elements, Element for SVG and MathML.
  */
 #include "scriptint.h"
+#include "urls.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <time.h>
 
 static const JSClassDef node_class = { .name = "Node" };
@@ -366,6 +368,12 @@ NATIVE(setHtml) {
     js_free_utf8(ctx, t);
     if (rc == WEB_E_NOMEM) return js_throw_error(ctx, JS_RANGE_ERROR, "the page is out of memory");
     if (rc != WEB_OK) return js_throw_error(ctx, JS_TYPE_ERROR, "innerHTML can only be set on elements");
+    WebNode *content = web_template_content(n);                         /* (a template's markup goes into its content) */
+    if (depth_of(n) + height_of(content ? content : n) - 1 > BRS_MAX_TREE_DEPTH) {   /* review F13: N.insert's limit, which innerHTML
+                                                                          * went around 512 levels at a time */
+        web_node_set_inner_html(n, "", 0);
+        return js_throw_error(ctx, JS_ERROR, "HierarchyRequestError: the tree would be deeper than %d levels", BRS_MAX_TREE_DEPTH);
+    }
     return JS_UNDEFINED;
 }
 
@@ -542,7 +550,8 @@ NATIVE(setElScroll) {
     NODE(n, 0);
     double x, y;
     if (num_arg(ctx, argv[1], &x) < 0 || num_arg(ctx, argv[2], &y) < 0) return JS_EXCEPTION;
-    if (layout(S)) web_element_set_scroll(n, x == x ? (int)x : 0, y == y ? (int)y : 0);
+    if (layout(S)) web_element_set_scroll(n, x == x ? (int)(x < -1e9 ? -1e9 : x > 1e9 ? 1e9 : x) : 0,   /* (never (int) of 1e300: review, smaller things) */
+                                          y == y ? (int)(y < -1e9 ? -1e9 : y > 1e9 ? 1e9 : y) : 0);
     return JS_UNDEFINED;
 }
 
@@ -700,12 +709,43 @@ NATIVE(fetchScript) {
     return js_bool(ok);
 }
 
+/* ... and a module script a script inserted: N.moduleScript(el, url or null, text or null); it runs as an async one (modules.c) */
+NATIVE(moduleScript) {
+    UNUSED;
+    NODE(n, 0);
+    if (!js_is_null(argv[1])) {
+        STR(u, 1);
+        bool ok = brs_module_inserted(S, n, u, NULL, 0);
+        js_free_utf8(ctx, u);
+        return js_bool(ok);
+    }
+    STR(t, 2);
+    bool ok = brs_module_inserted(S, n, NULL, t, t_len);
+    js_free_utf8(ctx, t);
+    return js_bool(ok);
+}
+
 /* ---------------------------------------------------------------- the window */
 
 NATIVE(log) {
     UNUSED;
     double level;
     if (num_arg(ctx, argv[0], &level) < 0) return JS_EXCEPTION;
+    if (!(level >= 0 && level <= 2)) level = 0;                           /* (0 log, 1 warning, 2 error: nothing else is cast) */
+    if (js_is_string(argv[1]) && js_string_length(argv[1]) > BR_LOG_LINE_MAX) {   /* the log keeps a line's start: copy no more of it (review F12) */
+        uint16_t *u = malloc((BR_LOG_LINE_MAX + 1) * sizeof *u);
+        if (!u) return js_throw_error(ctx, JS_RANGE_ERROR, "out of memory");
+        size_t n = js_string_copy_utf16(argv[1], u, BR_LOG_LINE_MAX + 1);
+        JSValue cut = js_string_utf16(ctx, u, n < BR_LOG_LINE_MAX + 1 ? n : BR_LOG_LINE_MAX + 1);
+        free(u);
+        if (cut == JS_EXCEPTION) return JS_EXCEPTION;
+        size_t len = 0;
+        char *t = js_to_utf8(ctx, cut, &len);
+        if (!t) return JS_EXCEPTION;
+        brs_log(S, (int)level, t);
+        js_free_utf8(ctx, t);
+        return JS_UNDEFINED;
+    }
     STR(t, 1);
     brs_log(S, (int)level, t);
     js_free_utf8(ctx, t);
@@ -761,6 +801,10 @@ NATIVE(netStart) {
     double mode = 0, cred = 1;
     JSValue r = JS_EXCEPTION;
     if (!url || (!heads && !js_is_null(argv[2]) && !js_is_undefined(argv[2])) || num_arg(ctx, argv[4], &mode) < 0 || num_arg(ctx, argv[5], &cred) < 0) goto out;
+    if (!(mode == 0 || mode == 1 || mode == 2) || !(cred == 0 || cred == 1 || cred == 2)) {   /* review F6: never (int) of NaN or of anything else */
+        r = js_throw_error(ctx, JS_TYPE_ERROR, "the request's mode or credentials are not one the Fetch standard has");
+        goto out;
+    }
     {
         char *text = NULL;
         const void *body = NULL;
@@ -873,12 +917,12 @@ NATIVE(storage) {
     if (!st) return js_throw_error(ctx, JS_RANGE_ERROR, "out of memory");
     const uint16_t *k, *v;
     size_t kl, vl;
-    switch ((int)op) {
+    switch (op >= 0 && op <= 6 ? (int)op : -1) {
     case 0: return js_number((double)brst_length(st));
     case 1: {
         double i;
         if (num_arg(ctx, argv[2], &i) < 0) return JS_EXCEPTION;
-        return i >= 0 && brst_key(st, (size_t)i, &k, &kl) ? js_string_utf16(ctx, k, kl) : JS_NULL;
+        return i >= 0 && i < 4294967296.0 && brst_key(st, (size_t)i, &k, &kl) ? js_string_utf16(ctx, k, kl) : JS_NULL;
     }
     case 2: case 4: {
         uint16_t *key = arg_u16(ctx, argv[2], &kl);
@@ -897,7 +941,8 @@ NATIVE(storage) {
         int rc = brst_set(S->c, st, key, kl, val, vl);
         free(key);
         free(val);
-        if (rc == -1) return js_throw_error(ctx, JS_ERROR, "QuotaExceededError: the storage of %s would be larger than its %zu bytes", origin, brst_quota());
+        if (rc == -1) return js_throw_error(ctx, JS_ERROR, "QuotaExceededError: the storage of %s would be larger than its %zu bytes, or all the stores together than %zu",
+                                            origin, brst_quota(), brst_quota() * BR_STORAGE_ORIGINS);
         if (rc < 0) return js_throw_error(ctx, JS_RANGE_ERROR, "out of memory");
         return JS_UNDEFINED;
     }
@@ -912,6 +957,128 @@ NATIVE(storage) {
     }
     default: return JS_UNDEFINED;
     }
+}
+
+/* ---------------------------------------------------------------- input.files */
+
+/* N.chosenVersion(input): a number that changes whenever the person chooses a file for the input (0: none chosen) */
+NATIVE(chosenVersion) {
+    UNUSED;
+    NODE(n, 0);
+    const struct BrChosen *ch = core_chosen(S->p, n);
+    return js_number(ch ? (double)ch->version : 0);
+}
+
+/* N.chosenFile(input): [name, ArrayBuffer, type, lastModified ms] of the chosen file, read now; null when it cannot be */
+NATIVE(chosenFile) {
+    UNUSED;
+    NODE(n, 0);
+    const struct BrChosen *ch = core_chosen(S->p, n);
+    if (!ch) return JS_NULL;
+    size_t len = 0;
+    char why[300];
+    uint8_t *bytes = core_read_upload(ch->path, &len, why, sizeof why);
+    if (!bytes) { brs_log(S, 2, why); return JS_NULL; }
+    struct stat st;
+    double modified = stat(ch->path, &st) == 0 ? (double)st.st_mtime * 1000.0 : 0;
+    const char *base = strrchr(ch->path, '/');
+    JSValue a = js_new_array(ctx, 0);
+    if (a != JS_EXCEPTION &&
+        (js_set_index(ctx, a, 0, js_string(ctx, base ? base + 1 : ch->path, (size_t)-1)) < 0 || js_set_index(ctx, a, 1, js_new_array_buffer(ctx, bytes, len)) < 0 ||
+         js_set_index(ctx, a, 2, js_string(ctx, core_mime_of(ch->path), (size_t)-1)) < 0 || js_set_index(ctx, a, 3, js_number(modified)) < 0)) a = JS_EXCEPTION;
+    free(bytes);
+    return a;
+}
+
+/* ---------------------------------------------------------------- navigation and history (HTML 7.2.4, 7.4.3) */
+
+/* N.navigate(url, how): how 0 location.assign (a new entry), 1 replace, 2 reload; resolved against the document. The navigation
+ * happens after the running script returns (brc_navigate defers it); a page no longer on screen navigates nothing. */
+NATIVE(navigate) {
+    UNUSED;
+    double how;
+    if (num_arg(ctx, argv[1], &how) < 0) return JS_EXCEPTION;
+    if (S->p != S->c->page) return JS_UNDEFINED;
+    if (how == 2) { brc_navigate(S->c, S->p->url, BR_NAV_RELOAD); return JS_UNDEFINED; }
+    STR(u, 0);
+    char *abs = web_doc_resolve_url(S->doc, u);
+    if (!abs) {
+        JSValue e = js_throw_error(ctx, JS_ERROR, "SyntaxError: \"%.200s\" is not a URL", u);
+        js_free_utf8(ctx, u);
+        return e;
+    }
+    js_free_utf8(ctx, u);
+    brc_navigate(S->c, abs, how == 1 ? BR_NAV_REPLACE : BR_NAV_LINK);
+    web_free(S->doc, abs);
+    return JS_UNDEFINED;
+}
+
+/* HTML (the History interface), "can have its URL rewritten": http(s) within the same origin, file: with the same path, anything
+ * else only in its fragment */
+static bool url_rewritable(const char *doc_url, const char *target) {
+    char a[300], b[300];
+    bool ha = br_origin(doc_url, a, sizeof a), hb = br_origin(target, b, sizeof b);
+    if (ha || hb) return ha && hb && !strcmp(a, b);
+    size_t cut = !strncasecmp(doc_url, "file:", 5) && !strncasecmp(target, "file:", 5) ? strcspn(doc_url, "?#") : strcspn(doc_url, "#");
+    size_t cut2 = !strncasecmp(target, "file:", 5) && !strncasecmp(doc_url, "file:", 5) ? strcspn(target, "?#") : strcspn(target, "#");
+    return cut == cut2 && !strncmp(doc_url, target, cut);
+}
+
+/* N.pushState(json or null, url or null, replace): history.pushState and replaceState; at most 200 calls in 10 s (a page that
+ * calls it in a loop would fill the document's memory with URLs) */
+NATIVE(pushState) {
+    UNUSED;
+    BrPage *p = S->p;
+    if (p != S->c->page) return js_throw_error(ctx, JS_ERROR, "SecurityError: this document is not the one on screen");
+    uint64_t now = brs_mono_ms();
+    if (now - p->hist_window_ms > 10000) { p->hist_window_ms = now; p->hist_calls = 0; }
+    if (++p->hist_calls > 200) return js_throw_error(ctx, JS_ERROR, "SecurityError: more than 200 calls of history.pushState and replaceState in 10 seconds");
+    char *abs = NULL;
+    if (!js_is_null(argv[1]) && !js_is_undefined(argv[1])) {
+        STR(u, 1);
+        abs = web_doc_resolve_url(S->doc, u);
+        if (!abs) {
+            JSValue e = js_throw_error(ctx, JS_ERROR, "SyntaxError: \"%.200s\" is not a URL", u);
+            js_free_utf8(ctx, u);
+            return e;
+        }
+        js_free_utf8(ctx, u);
+        if (strlen(abs) >= BR_MAX_URL || !url_rewritable(web_doc_url(S->doc), abs)) {
+            JSValue e = js_throw_error(ctx, JS_ERROR, "SecurityError: the document at %.200s cannot take the URL %.200s", web_doc_url(S->doc), abs);
+            web_free(S->doc, abs);
+            return e;
+        }
+    }
+    char *json = NULL;
+    if (!js_is_null(argv[0])) {
+        json = js_to_utf8(ctx, argv[0], NULL);
+        if (!json) { if (abs) web_free(S->doc, abs); return JS_EXCEPTION; }
+    }
+    char url[BR_MAX_URL];
+    snprintf(url, sizeof url, "%s", abs ? abs : p->url);
+    if (abs) web_free(S->doc, abs);
+    brc_push_state(S->c, p, url, json, js_to_bool(ctx, argv[2]));
+    if (json) js_free_utf8(ctx, json);
+    return JS_UNDEFINED;
+}
+
+/* N.historyInfo(): [history.length, the state of the document's entry as JSON or null, a number that changes with the state] */
+NATIVE(historyInfo) {
+    UNUSED;
+    (void)argv;
+    JSValue a = js_new_array(ctx, 0);
+    if (a == JS_EXCEPTION) return a;
+    if (js_set_index(ctx, a, 0, js_int(brc_history_length(S->c))) < 0 || js_set_index(ctx, a, 1, str_or_null(ctx, S->p->hstate)) < 0 ||
+        js_set_index(ctx, a, 2, js_number((double)S->p->hversion)) < 0) return JS_EXCEPTION;
+    return a;
+}
+
+NATIVE(historyGo) {
+    UNUSED;
+    double d;
+    if (num_arg(ctx, argv[0], &d) < 0) return JS_EXCEPTION;
+    if (S->p == S->c->page && d == d && d > -1000 && d < 1000) brc_history_go(S->c, (int)d);
+    return JS_UNDEFINED;
 }
 
 NATIVE(observing) {
@@ -960,6 +1127,7 @@ JSValue brs_natives(BrScript *s) {
         F(setChecked, 2), F(selIndex, 1), F(setSelIndex, 2), F(focus, 1), F(blur, 1), F(active, 0), F(activate, 1), F(submit, 1),
         F(write, 1), F(title, 0), F(info, 0), F(resolve, 1), F(resolveWith, 2), F(currentScript, 0), F(runScript, 2), F(fetchScript, 2), F(log, 2), F(reportError, 1), F(alert, 1), F(confirm, 1), F(observing, 1),
         F(netStart, 6), F(netCancel, 1), F(utf8Decode, 1), F(utf8Encode, 1), F(cookieGet, 0), F(cookieSet, 1), F(storage, 4),
+        F(navigate, 2), F(pushState, 3), F(historyInfo, 0), F(historyGo, 1), F(moduleScript, 3), F(chosenVersion, 1), F(chosenFile, 1),
         F(setTimer, 2), F(clearTimer, 1), F(now, 0),
 #undef F
     };

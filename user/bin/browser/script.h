@@ -47,10 +47,20 @@ bool brs_mouse(BrScript *s, WebNode *target, const char *type, int x, int y, int
 bool brs_key(BrScript *s, WebNode *target, const char *type, uint8_t code, uint8_t mods, uint32_t ch);
 bool brs_event(BrScript *s, WebNode *target, const char *type, bool bubbles, bool cancelable);
 void brs_run_url(BrScript *s, const char *url);     /* a javascript: URL that was followed */
+/* The history moved within the document (core.c): popstate at the window with the entry's state (JSON or NULL), hashchange
+ * with the old and the new URL when the fragment changed. */
+void brs_popstate(BrScript *s, const char *state_json);
+/* the engine's mutation records of changes the core made (outside a script), handed to the page's MutationObservers (brc_pump) */
+void brs_flush_mutations(BrScript *s);
+void brs_hashchange(BrScript *s, const char *old_url, const char *new_url);
 
 /* A fetch the core finished: when it is a script that a script inserted (document.createElement("script"), src, appendChild),
  * it runs now and its element gets load (or error); returns false for the engine's own fetches. */
 bool brs_fetch_done(BrScript *s, uint32_t id, int status, const void *data, size_t len);
+/* Whether HTML's rules refuse a module script's answer (a 2xx status, a JavaScript MIME type, the CORS check for another origin's
+ * module); why says what refused it. For <script type=module src>, whose bytes the engine asked for (modules.c). */
+struct BrResult;
+bool brs_module_refused(BrScript *s, const char *url, const struct BrResult *r, const char *headers, char *why, size_t cap);
 /* A page's fetch() or XMLHttpRequest that the loader finished (BR_F_FETCH): its preflight's next step, or the answer for the page. */
 void brs_net_done(BrScript *s, uint32_t id);
 
@@ -61,5 +71,8 @@ int brs_timer_wait(const BrScript *s, uint64_t now_ms);
 /* For the tests (browsertool's `js` command): evaluates code in the page as a script; returns its result as text (malloc'd),
  * "Uncaught ..." for an exception. */
 char *brs_eval(BrScript *s, const char *code);
+/* For the tests (browsertool's `netstart`): a page's request started with the arguments a page that rewrote the prelude could hand
+ * N.netStart (the C checks alone); "started" or "refused: why" (malloc'd). */
+char *brs_net_test(BrScript *s, const char *method, const char *url, const char *headers, const char *body, int mode, int credentials);
 
 #endif

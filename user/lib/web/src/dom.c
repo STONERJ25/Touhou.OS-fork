@@ -563,7 +563,8 @@ int web_node_set_text_content(WebNode *n, const char *s, size_t len) {
     return WEB_OK;
 }
 
-WebNode *web_node_clone(WebNode *n, bool deep) {
+/* one node without its children (a template gets an empty content fragment) */
+static WebNode *clone_one(WebNode *n) {
     WebDoc *d = n->doc;
     WebNode *c = dom_new_node(d, n->type);
     if (!c) return NULL;
@@ -574,14 +575,7 @@ WebNode *web_node_clone(WebNode *n, bool deep) {
             const WebAttr *a = &n->u.el.attrs[i];
             if (!dom_add_attr(c, a->name, a->value, a->len, a->ns, a->prefix)) return NULL;
         }
-        if (is_html(n, AT_template)) {
-            c->u.el.content = dom_new_node(d, WEB_NODE_FRAGMENT);
-            if (deep && n->u.el.content && c->u.el.content)
-                for (WebNode *k = n->u.el.content->first; k; k = k->next) {
-                    WebNode *kc = web_node_clone(k, true);
-                    if (kc) dom_append(c->u.el.content, kc);
-                }
-        }
+        if (is_html(n, AT_template)) c->u.el.content = dom_new_node(d, WEB_NODE_FRAGMENT);
         if (n->flags & NF_HTML_INTEGRATION) c->flags |= NF_HTML_INTEGRATION;
     } else if (n->type != WEB_NODE_DOCUMENT && n->type != WEB_NODE_FRAGMENT) {
         if (!dom_set_data(c, n->u.cd.data ? n->u.cd.data : "", n->u.cd.len)) return NULL;
@@ -590,13 +584,51 @@ WebNode *web_node_clone(WebNode *n, bool deep) {
             c->u.cd.system_id = n->u.cd.system_id ? wa_strdup(&d->arena, n->u.cd.system_id) : NULL;
         }
     }
-    if (deep)
-        for (WebNode *k = n->first; k; k = k->next) {
-            WebNode *kc = web_node_clone(k, true);
-            if (!kc) return NULL;
-            dom_append(c, kc);
-        }
     return c;
+}
+
+/* A deep copy is made without recursion: a script can make a tree far deeper than the C stack (innerHTML at the deepest node
+ * again and again, templates inside template contents), and cloneNode(true) of a 500 000-level chain overflowed the stack (the
+ * browser's security review of 2026-12-08, F13). The nodes whose children are still to be copied wait on a stack of their own;
+ * each parent's children are copied in one go, so the order stays. */
+typedef struct ClonePair { WebNode *src, *dst; } ClonePair;
+
+static bool clone_push(WebDoc *d, ClonePair **st, size_t *sp, size_t *cap, WebNode *src, WebNode *dst) {
+    if (*sp == *cap) {
+        size_t nc = *cap * 2;
+        ClonePair *ns = web_raw_alloc(&d->budget, nc * sizeof *ns);
+        if (!ns) return false;
+        memcpy(ns, *st, *sp * sizeof *ns);
+        web_raw_free(&d->budget, *st);
+        *st = ns;
+        *cap = nc;
+    }
+    (*st)[(*sp)++] = (ClonePair){ src, dst };
+    return true;
+}
+
+WebNode *web_node_clone(WebNode *n, bool deep) {
+    WebNode *root = clone_one(n);
+    if (!root || !deep) return root;
+    WebDoc *d = n->doc;
+    size_t sp = 0, cap = 64;
+    ClonePair *st = web_raw_alloc(&d->budget, cap * sizeof *st);
+    if (!st) return NULL;
+    WebNode *result = root;
+    if (!clone_push(d, &st, &sp, &cap, n, root)) result = NULL;
+    while (result && sp) {
+        ClonePair p = st[--sp];
+        if (is_html(p.src, AT_template) && p.src->u.el.content && p.src->u.el.content->first && p.dst->u.el.content &&
+            !clone_push(d, &st, &sp, &cap, p.src->u.el.content, p.dst->u.el.content)) { result = NULL; break; }
+        for (WebNode *k = p.src->first; k; k = k->next) {
+            WebNode *kc = clone_one(k);
+            if (!kc) { result = NULL; break; }
+            dom_append(p.dst, kc);
+            if ((k->first || is_html(k, AT_template)) && !clone_push(d, &st, &sp, &cap, k, kc)) { result = NULL; break; }
+        }
+    }
+    web_raw_free(&d->budget, st);
+    return result;
 }
 
 int web_node_compare_position(const WebNode *a, const WebNode *b) {

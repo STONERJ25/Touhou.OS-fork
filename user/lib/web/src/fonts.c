@@ -77,7 +77,9 @@ static bool same_family(const FontList *a, const FontList *b) {
 }
 
 FontRef *font_get(WebDoc *d, const CInh *inh) {
-    WebUnit size = (WebUnit)(inh->font_size * 64 + 0.5f);
+    float fs = inh->font_size;
+    if (!(fs <= 100000.0f)) fs = 100000.0f;                     /* (style.c keeps it so; never a conversion out of range here) */
+    WebUnit size = (WebUnit)(fs * 64 + 0.5f);
     if (size < 1) size = 1;
     int weight = inh->font_weight, style = inh->font_style;
     FontRef *f = inh->font;

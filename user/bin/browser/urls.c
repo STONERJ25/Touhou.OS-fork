@@ -248,7 +248,9 @@ bool br_origin(const char *url, char *out, size_t cap) {
     return true;
 }
 
-/* the registrable domain, without the public suffix list: an address is itself, a name its last two labels */
+/* The registrable domain: an address is itself; a name is its longest public suffix (libhttp's http_public_suffix: a top-level
+ * domain, or one of the common ones like co.uk and github.io; not the whole Public Suffix List) and one label more. A trailing
+ * dot counts no label of its own: "evil.com." is the site "evil.com.", not "com." with every other name written so (review F18). */
 static const char *registrable(const char *host) {
     bool addr = strchr(host, ':') != NULL;
     if (!addr) {
@@ -256,9 +258,19 @@ static const char *registrable(const char *host) {
         for (const char *p = host; *p; p++) if (!(isdigit((unsigned char)*p) || *p == '.')) addr = false;
     }
     if (addr) return host;
-    const char *last = strrchr(host, '.');
-    if (!last) return host;
-    const char *p = last;
+    size_t n = strlen(host);
+    if (n && host[n - 1] == '.') n--;
+    const char *suffix = NULL;
+    for (size_t st = n; st-- > 0;) {                                     /* each label's start, from the right: the last found is the longest */
+        if (st != 0 && host[st - 1] != '.') continue;
+        char s[256];
+        if (n - st >= sizeof s) break;
+        memcpy(s, host + st, n - st);
+        s[n - st] = 0;
+        if (http_public_suffix(s)) suffix = host + st;
+    }
+    if (!suffix || suffix == host) return host;                          /* (a name that is a public suffix is its own site) */
+    const char *p = suffix - 1;                                          /* the dot before the suffix, then the label before it */
     while (p > host && p[-1] != '.') p--;
     return p;
 }

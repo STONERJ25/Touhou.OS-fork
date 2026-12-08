@@ -29,8 +29,17 @@ void brc_note(BrCore *c, const char *text) {
 /* ---------------------------------------------------------------- the log (console.log and the page's script errors) */
 
 void core_log(BrCore *c, int level, const char *text) {
-    char *line = strdup(text ? text : "");
+    if (!text) text = "";
+    size_t n = strlen(text);
+    if (n > BR_LOG_LINE_MAX) {                                           /* (cut at a character's start, and say so) */
+        n = BR_LOG_LINE_MAX;
+        while (n && ((unsigned char)text[n] & 0xC0) == 0x80) n--;
+    }
+    char *line = malloc(n + 32);
     if (!line) return;
+    memcpy(line, text, n);
+    if (n < strlen(text)) strcpy(line + n, " ... (cut)");
+    else line[n] = 0;
     unsigned slot = c->console_total % BR_CONSOLE_LINES;
     free(c->console[slot]);
     c->console[slot] = line;
@@ -84,12 +93,23 @@ static const char *error_kind(int e) {
 
 /* ---------------------------------------------------------------- engine side: documents and their loader */
 
+/* whether page p may fetch url as a subresource of kind fk */
+static bool sub_allowed(BrCore *c, BrPage *p, const char *url, BrFetchKind fk) {
+    BrUrlKind k = br_url_kind(url);
+    if (k == BR_URL_FILE && br_url_kind(p->url) != BR_URL_FILE && p->kind != BR_PK_GENERATED) return false;   /* a web page may not read this computer's files */
+    if (k != BR_URL_HTTP && k != BR_URL_HTTPS && k != BR_URL_FILE && k != BR_URL_DATA) return false;
+    if (k == BR_URL_HTTP && br_url_kind(p->url) == BR_URL_HTTPS && fk != BR_F_IMAGE) {   /* review F15: active mixed content */
+        char line[BR_MAX_URL + 160];
+        snprintf(line, sizeof line, "%s over plain http was not loaded: an https page takes scripts and style sheets over https only", url);
+        core_log(c, 1, line);
+        return false;
+    }
+    return p->nsub < BR_MAX_SUBRES;
+}
+
 /* A subresource of page p (for the engine, or a script a script inserted): the same rules for both. 0 when refused. */
 uint32_t core_fetch(BrCore *c, BrPage *p, const char *url, BrFetchKind fk) {
-    BrUrlKind k = br_url_kind(url);
-    if (k == BR_URL_FILE && br_url_kind(p->url) != BR_URL_FILE && p->kind != BR_PK_GENERATED) return 0;     /* a web page may not read this computer's files */
-    if (k != BR_URL_HTTP && k != BR_URL_HTTPS && k != BR_URL_FILE && k != BR_URL_DATA) return 0;
-    if (p->nsub >= BR_MAX_SUBRES) return 0;
+    if (!sub_allowed(c, p, url, fk)) return 0;
     BrRequest rq;                                                        /* a subresource: with cookies, SameSite against the page's site */
     memset(&rq, 0, sizeof rq);
     rq.cookies = true;
@@ -99,11 +119,45 @@ uint32_t core_fetch(BrCore *c, BrPage *p, const char *url, BrFetchKind fk) {
     return id;
 }
 
+/* A module script (HTML 8.1.3.2 "fetch a single module script"): mode cors, credentials same-origin. A module of another origin
+ * goes with an Origin header and without cookies, and modules.c checks its answer's Access-Control-Allow-Origin (kept: the
+ * header fields stay for brl_take_headers). */
+uint32_t core_fetch_module(BrCore *c, BrPage *p, const char *url) {
+    if (!sub_allowed(c, p, url, BR_F_MODULE)) return 0;
+    char origin[300];
+    br_origin(p->url, origin, sizeof origin);
+    BrRequest rq;
+    memset(&rq, 0, sizeof rq);
+    rq.cookies = true;
+    rq.cookie_origin = origin;                                           /* (credentials same-origin: cookies only while the URL is the page's origin) */
+    rq.cors_origin = origin;
+    rq.site = p->url;
+    rq.keep_headers = true;
+    uint32_t id = brl_start_req(c->loader, url, BR_F_MODULE, p->gen, BR_MAX_SUB_BYTES, &rq);
+    if (id) p->nsub++;
+    return id;
+}
+
+uint8_t *core_fetch_now(BrCore *c, BrPage *p, uint32_t id, int timeout_ms, BrResult *r, size_t *len, char **headers) {
+    *len = 0;
+    if (headers) *headers = NULL;
+    bool done = brl_wait(c->loader, id, timeout_ms);
+    memset(r, 0, sizeof *r);
+    brl_result(c->loader, id, r);
+    if (done && headers) *headers = brl_take_headers(c->loader, id);
+    uint8_t *d = done ? brl_take_data(c->loader, id, len) : NULL;
+    if (!done) { r->error = BR_E_TIMEOUT; snprintf(r->error_text, sizeof r->error_text, "it did not arrive within %d ms", timeout_ms); }
+    brl_release(c->loader, id);                                          /* its event is never handled: it is done here */
+    p->sub_done++;
+    return d;
+}
+
 static uint32_t eng_fetch(void *user, WebDoc *doc, const char *url, WebResourceKind kind) {
     BrCore *c = user;
     BrPage *p = c->page && c->page->doc == doc ? c->page : (c->next && c->next->doc == doc ? c->next : NULL);
     if (!p) return 0;
     if (p->prefetch && strcmp(url, p->prefetch_url) == 0) return 0x80000001u;                               /* the picture the page is about: answered from memory */
+    if (kind == WEB_RES_MODULE_SCRIPT) return core_fetch_module(c, p, url);   /* <script type=module src>: checked when it arrives (sub_done_event) */
     BrFetchKind fk = kind == WEB_RES_STYLESHEET ? BR_F_STYLE : kind == WEB_RES_IMAGE ? BR_F_IMAGE : kind == WEB_RES_SCRIPT ? BR_F_SCRIPT : BR_F_OTHER;
     return core_fetch(c, p, url, fk);
 }
@@ -145,7 +199,40 @@ static void page_free(BrCore *c, BrPage *p) {
     free(p->focus_value);
     free(p->body);
     free(p->prefetch);
+    free(p->hstate);
+    free(p->hc_old);
+    free(p->hc_new);
+    for (int i = 0; i < p->nchosen; i++) free(p->chosen[i].path);
+    free(p->chosen);
     free(p);
+}
+
+const struct BrChosen *core_chosen(const BrPage *p, const WebNode *input) {
+    for (int i = 0; p && i < p->nchosen; i++) if (p->chosen[i].input == input) return &p->chosen[i];
+    return NULL;
+}
+
+void brc_file_chosen(BrCore *c, unsigned gen, WebNode *input, const char *path) {
+    BrPage *p = c->page;
+    if (!p || p->gen != gen || !p->doc || !input || web_node_doc(input) != p->doc || !path || !*path) return;   /* the page moved on */
+    struct BrChosen *k = (struct BrChosen *)core_chosen(p, input);
+    if (!k) {
+        struct BrChosen *nc = realloc(p->chosen, (size_t)(p->nchosen + 1) * sizeof *nc);
+        if (!nc) return;
+        p->chosen = nc;
+        k = &p->chosen[p->nchosen++];
+        k->input = input;
+        k->path = NULL;
+        k->version = 0;
+    }
+    char *dup = strdup(path);
+    if (!dup) return;
+    free(k->path);
+    k->path = dup;
+    k->version++;
+    core_invalidate(c);
+    brs_event(p->script, input, "input", true, false);                   /* (HTML 4.10.5.1.18: input, then change) */
+    brs_event(p->script, input, "change", true, false);
 }
 
 static BrPage *page_new(BrCore *c, const char *url) {
@@ -179,7 +266,34 @@ BrCore *brc_new(const BrHost *host, int scale) {
     c->vh = 600;
     c->hpos = -1;
     c->scripting = getenv("BROWSER_NOSCRIPT") == NULL;
+    const char *cf = getenv("BROWSER_COOKIE_FILE");                      /* (set and empty: cookies end with the browser) */
+    if (cf) snprintf(c->cookie_file, sizeof c->cookie_file, "%s", cf);
+    else if (c->home[0]) snprintf(c->cookie_file, sizeof c->cookie_file, "%s/.config/kyouko/cookies.txt", c->home);
+    if (c->cookie_file[0]) {
+        int bad = 0;
+        brl_cookies_load(c->loader, c->cookie_file, &bad);
+        if (bad) {
+            char line[BR_MAX_URL + 120];
+            snprintf(line, sizeof line, "%d lines of %s are not cookies; the rest were read", bad, c->cookie_file);
+            core_log(c, 1, line);
+        }
+    }
+    c->cookies_saved = brl_cookies_changes(c->loader);
     return c;
+}
+
+/* the cookie file follows the jar: at most once a second while cookies change (force: now, as the browser ends) */
+static void save_cookies(BrCore *c, bool force) {
+    if (!c->cookie_file[0] || !c->loader) return;
+    uint64_t v = brl_cookies_changes(c->loader);
+    if (v == c->cookies_saved || (!force && c->now_ms && c->now_ms - c->cookies_saved_ms < 1000)) return;
+    c->cookies_saved = v;
+    c->cookies_saved_ms = c->now_ms;
+    if (!brl_cookies_save(c->loader, c->cookie_file)) {
+        char line[BR_MAX_URL + 120];
+        snprintf(line, sizeof line, "the cookies could not be written to %s: they last until the browser ends", c->cookie_file);
+        core_log(c, 2, line);
+    }
 }
 
 void brc_free(BrCore *c) {
@@ -187,7 +301,9 @@ void brc_free(BrCore *c) {
     page_free(c, c->page);
     page_free(c, c->next);
     brst_free_all(c);                                                    /* (writes what a page stored and was not written yet) */
+    save_cookies(c, true);
     free(c->nav_body);
+    for (int i = 0; i < c->nhist; i++) free(c->hist[i].state);
     brl_free(c->loader);
     brp_free(c->painter);
     brf_free(c->fonts);
@@ -224,6 +340,16 @@ static void commit_next(BrCore *c, BrPage *p) {
     c->next = NULL;
     c->message[0] = 0;
     page_free(c, old);
+    if (c->hpos >= 0 && c->hpos < c->nhist) {                             /* the entry it was loaded for is this document's now */
+        BrHist *h = &c->hist[c->hpos];
+        unsigned was = h->doc;
+        h->doc = p->gen;
+        for (int i = 0; i < c->nhist; i++)                               /* (a reload: the old document's other entries go with it) */
+            if (was && c->hist[i].doc == was) c->hist[i].doc = p->gen;
+        free(p->hstate);
+        p->hstate = h->state ? strdup(h->state) : NULL;                  /* history.state survives a reload of its entry */
+        p->hversion++;
+    }
 }
 
 static void show_html(BrCore *c, BrPage *p, char *html, size_t len, BrPageState state) {
@@ -278,6 +404,7 @@ static void open_url_req(BrCore *c, const char *url, int restore_y, const BrRequ
     BrPage *p = page_new(c, url);
     if (!p) return;
     p->restore_y = restore_y;
+    p->by_page = c->loading_for_page;
     char base[BR_MAX_URL];
     const char *frag;
     br_url_split_fragment(url, base, sizeof base, &frag);
@@ -301,21 +428,59 @@ static void open_url_req(BrCore *c, const char *url, int restore_y, const BrRequ
 /* A form that posts (HTML 4.10.21.3, method=post, application/x-www-form-urlencoded): the navigation sends the entries as its body.
  * Cookies go as for a navigation, except that a cross-site POST does not take the Lax ones (RFC 6265bis: only safe methods do). Back
  * and reload ask for the result's address again with GET; the browser does not resubmit a form. */
+/* A navigation the page on screen asked for (a script, or a click, form or key of the person on it) is carried out by brc_pump:
+ * the page and everything its callers hold stay valid until the event that caused it has been handled (review F1: an about: page
+ * replaced the page synchronously under core_action). It belongs to that page (nav_gen): if another page is on screen by then,
+ * it is dropped, so a POST can never leave as the next page's, with its Origin and its SameSite=Strict cookies (review F3). */
+static void defer_navigation(BrCore *c, const char *url, BrNav how, const char *body, size_t len, const char *type, bool post) {
+    BrUrlKind k = url && *url ? br_url_kind(url) : BR_URL_NONE;
+    const char *from = c->page ? c->page->url : "";
+    if (k == BR_URL_FILE && br_url_kind(from) != BR_URL_FILE && br_url_kind(from) != BR_URL_ABOUT) {   /* review F10: a web page does not
+                                                                          * open this computer's files (the start page, which runs no scripts, does) */
+        core_log(c, 1, "A web page asked to open a local file: refused (only a file: page, or the person, opens file: addresses)");
+        return;
+    }
+    if (k == BR_URL_DATA) {                                              /* review F20: a page does not make the top level a data: document */
+        core_log(c, 1, "A page asked to open a data: address as the page: refused (browsers let only the person do that)");
+        return;
+    }
+    free(c->nav_body);
+    c->nav_body = NULL;
+    c->nav_body_len = 0;
+    if (post) {
+        c->nav_body = len ? malloc(len) : NULL;
+        if (len && !c->nav_body) { c->nav_deferred = false; return; }   /* out of memory: no navigation rather than an empty POST */
+        if (len) memcpy(c->nav_body, body, len);
+        c->nav_body_len = len;
+        snprintf(c->nav_type, sizeof c->nav_type, "%s", type ? type : "application/x-www-form-urlencoded");
+    }
+    c->nav_post = post;
+    c->nav_deferred = true;
+    c->nav_how = how;
+    c->nav_delta = 0;
+    c->nav_gen = c->page ? c->page->gen : 0;
+    c->nav_by_script = c->script_depth > 0;                              /* (a click of the person is theirs: the address field shows it) */
+    snprintf(c->nav_url, sizeof c->nav_url, "%s", url ? url : "");
+    core_invalidate(c);
+}
+
+void core_navigate_later(BrCore *c, BrPage *p, const char *url, BrNav how, const char *body, size_t len, const char *type) {
+    if (!url || !*url || !p || p != c->page) return;                     /* (only the page on screen navigates) */
+    if (!body && (how == BR_NAV_LINK || how == BR_NAV_REPLACE) && p->doc && !c->next && strncasecmp(url, "javascript:", 11) &&
+        br_url_same_document(p->url, url) && strchr(url, '#')) {         /* a fragment of the same page frees nothing: now */
+        brc_navigate(c, url, how);
+        return;
+    }
+    defer_navigation(c, url, how, body, len, type, body != NULL);
+}
+
 void brc_navigate_post(BrCore *c, const char *url, const char *body, size_t len, const char *type) {
     if (!url || !*url) return;
     if (c->script_depth > 0) {                                           /* a script submitted it: after the script */
-        free(c->nav_body);
-        c->nav_body = len ? malloc(len) : NULL;
-        if (c->nav_body) memcpy(c->nav_body, body, len);
-        c->nav_body_len = c->nav_body ? len : 0;
-        snprintf(c->nav_type, sizeof c->nav_type, "%s", type);
-        c->nav_post = true;
-        c->nav_deferred = true;
-        c->nav_how = BR_NAV_LINK;
-        snprintf(c->nav_url, sizeof c->nav_url, "%s", url);
-        core_invalidate(c);
+        defer_navigation(c, url, BR_NAV_LINK, body, len, type, true);
         return;
     }
+    c->nav_deferred = false;                                              /* (a navigation now replaces one that waited) */
     save_scroll(c);
     push_history(c, url);
     char headers[200];
@@ -336,24 +501,69 @@ void brc_navigate_post(BrCore *c, const char *url, const char *body, size_t len,
 }
 
 static void push_history(BrCore *c, const char *url) {
-    if (c->hpos + 1 < c->nhist) c->nhist = c->hpos + 1;                   /* a new page forgets the forward list */
-    if (c->nhist == BR_HIST_MAX) { memmove(&c->hist[0], &c->hist[1], (BR_HIST_MAX - 1) * sizeof c->hist[0]); c->nhist--; }
+    while (c->nhist > c->hpos + 1) free(c->hist[--c->nhist].state);      /* a new page forgets the forward list */
+    if (c->nhist == BR_HIST_MAX) {
+        free(c->hist[0].state);
+        memmove(&c->hist[0], &c->hist[1], (BR_HIST_MAX - 1) * sizeof c->hist[0]);
+        c->nhist--;
+    }
     BrHist *h = &c->hist[c->nhist++];
     snprintf(h->url, sizeof h->url, "%s", url);
     h->scroll_y = 0;
+    h->doc = 0;
+    h->state = NULL;
     c->hpos = c->nhist - 1;
+}
+
+/* the document on screen moves to another of its entries, or another URL of its own: no load (HTML 7.4.6.2 "URL and history update
+ * steps") */
+static void set_page_url(BrCore *c, BrPage *p, const char *url) {
+    snprintf(p->url, sizeof p->url, "%s", url);
+    if (p->doc) web_doc_set_url(p->doc, url);
+    core_set_title(c);
+}
+
+/* HTML 7.4.2.3.3 "navigate to a fragment": the same document, another place in it; no fetch, and it happens at once (also inside a
+ * script: location.hash reads the new value right after it is set), while hashchange waits for brc_pump, as a queued task would */
+static void fragment_navigate(BrCore *c, const char *url, BrNav how) {
+    BrPage *p = c->page;
+    const char *frag = strchr(url, '#') + 1;
+    bool same = strcmp(p->url, url) == 0;                                /* the very same URL: the entry stays, no hashchange */
+    save_scroll(c);
+    if (how == BR_NAV_LINK && !same) push_history(c, url);
+    else if (c->hpos >= 0) snprintf(c->hist[c->hpos].url, sizeof c->hist[c->hpos].url, "%s", url);
+    if (c->hpos >= 0) {
+        c->hist[c->hpos].doc = p->gen;
+        if (!same) { free(c->hist[c->hpos].state); c->hist[c->hpos].state = NULL; }
+    }
+    char old[BR_MAX_URL];
+    snprintf(old, sizeof old, "%s", p->url);
+    snprintf(p->fragment, sizeof p->fragment, "%s", frag);
+    set_page_url(c, p, url);
+    p->want_fragment = true;
+    if (!same) {
+        free(p->hstate);
+        p->hstate = NULL;
+        p->hversion++;
+        if (!p->hc_old) p->hc_old = strdup(old);
+        free(p->hc_new);
+        p->hc_new = strdup(url);
+    }
+    core_invalidate(c);
 }
 
 void brc_navigate(BrCore *c, const char *url, BrNav how) {
     if (!url || !*url) return;
-    if (c->script_depth > 0) {                                           /* a script is running on this page: it must not be freed under it */
-        c->nav_post = false;
-        c->nav_deferred = true;
-        c->nav_how = how;
-        snprintf(c->nav_url, sizeof c->nav_url, "%s", url);
-        core_invalidate(c);
+    if ((how == BR_NAV_LINK || how == BR_NAV_REPLACE) && c->page && c->page->doc && !c->next && strncasecmp(url, "javascript:", 11) &&
+        br_url_same_document(c->page->url, url) && strchr(url, '#')) {
+        fragment_navigate(c, url, how);
         return;
     }
+    if (c->script_depth > 0) {                                           /* a script is running on this page: it must not be freed under it */
+        defer_navigation(c, url, how, NULL, 0, NULL, false);
+        return;
+    }
+    c->nav_deferred = false;                                              /* (a navigation now replaces one that waited) */
     if (!strncasecmp(url, "javascript:", 11)) {                          /* typed or bookmarked: it runs in the page on screen */
         if (c->page && brs_active(c->page->script)) brs_run_url(c->page->script, url);
         else brc_note(c, "A javascript: address runs only in a page whose scripts are on");
@@ -365,18 +575,14 @@ void brc_navigate(BrCore *c, const char *url, BrNav how) {
         else open_url(c, url, -1);
         return;
     }
-    if ((how == BR_NAV_LINK || how == BR_NAV_REPLACE) && c->page && c->page->doc && !c->next && br_url_same_document(c->page->url, url) && strchr(url, '#')) {
-        const char *frag = strchr(url, '#') + 1;                          /* the same page, another place in it: no fetch */
-        if (how == BR_NAV_LINK) push_history(c, url);
-        else if (c->hpos >= 0) snprintf(c->hist[c->hpos].url, sizeof c->hist[c->hpos].url, "%s", url);
-        snprintf(c->page->fragment, sizeof c->page->fragment, "%s", frag);
-        snprintf(c->page->url, sizeof c->page->url, "%s", url);
-        c->page->want_fragment = true;
-        core_invalidate(c);
-        return;
-    }
-    if (how == BR_NAV_REPLACE && c->hpos >= 0) snprintf(c->hist[c->hpos].url, sizeof c->hist[c->hpos].url, "%s", url);
-    else push_history(c, url);
+    if (how == BR_NAV_REPLACE && c->hpos >= 0) {                         /* location.replace: the entry becomes a new one in place */
+        BrHist *h = &c->hist[c->hpos];
+        snprintf(h->url, sizeof h->url, "%s", url);
+        h->doc = 0;
+        free(h->state);
+        h->state = NULL;
+        h->scroll_y = 0;
+    } else push_history(c, url);
     open_url(c, url, -1);
 }
 
@@ -396,18 +602,69 @@ void brc_go(BrCore *c, const char *text) {
 bool brc_can_back(const BrCore *c) { return c->hpos > 0; }
 bool brc_can_forward(const BrCore *c) { return c->hpos + 1 < c->nhist; }
 
-void brc_back(BrCore *c) {
-    if (!brc_can_back(c)) return;
+/* Moves to history entry `to` (HTML 7.4.6.1 "traverse the history"): an entry of the document on screen is reached without a load,
+ * with popstate (and hashchange when only the fragment differs); any other entry is loaded. */
+static void traverse(BrCore *c, int to) {
+    if (to < 0 || to >= c->nhist || to == c->hpos) return;
     save_scroll(c);
-    c->hpos--;
-    open_url(c, c->hist[c->hpos].url, c->hist[c->hpos].scroll_y);
+    c->hpos = to;
+    BrHist *h = &c->hist[to];
+    BrPage *p = c->page;
+    if (p && p->doc && !c->next && h->doc && h->doc == p->gen) {
+        char old[BR_MAX_URL];
+        snprintf(old, sizeof old, "%s", p->url);
+        set_page_url(c, p, h->url);
+        free(p->hstate);
+        p->hstate = h->state ? strdup(h->state) : NULL;
+        p->hversion++;
+        const char *frag = strchr(h->url, '#');
+        snprintf(p->fragment, sizeof p->fragment, "%s", frag ? frag + 1 : "");
+        if (frag && frag[1]) p->want_fragment = true;
+        else p->scroll_y = h->scroll_y;                                   /* (scrollRestoration "auto") */
+        core_invalidate(c);
+        brs_popstate(p->script, h->state);
+        if (p == c->page && br_url_same_document(old, h->url) && strcmp(old, h->url)) {
+            const char *a = strchr(old, '#'), *b = strchr(h->url, '#');
+            if (strcmp(a ? a : "", b ? b : "")) brs_hashchange(p->script, old, h->url);
+        }
+        return;
+    }
+    open_url(c, h->url, h->scroll_y);
 }
 
-void brc_forward(BrCore *c) {
-    if (!brc_can_forward(c)) return;
-    save_scroll(c);
-    c->hpos++;
-    open_url(c, c->hist[c->hpos].url, c->hist[c->hpos].scroll_y);
+void brc_back(BrCore *c) { if (brc_can_back(c)) traverse(c, c->hpos - 1); }
+void brc_forward(BrCore *c) { if (brc_can_forward(c)) traverse(c, c->hpos + 1); }
+
+void brc_history_go(BrCore *c, int delta) {
+    if (c->script_depth > 0) {                                           /* after the script, as a queued task would */
+        defer_navigation(c, "", BR_NAV_LINK, NULL, 0, NULL, false);
+        c->nav_delta = delta;
+        return;
+    }
+    if (delta == 0) { brc_reload(c); return; }
+    long to = (long)c->hpos + delta;
+    if (to >= 0 && to < c->nhist) traverse(c, (int)to);
+}
+
+int brc_history_length(const BrCore *c) { return c->nhist > 0 ? c->nhist : 1; }
+
+int brc_push_state(BrCore *c, BrPage *p, const char *url, const char *state, bool replace) {
+    if (!p || p != c->page || c->hpos < 0 || !url) return -1;
+    if (!replace) {
+        save_scroll(c);
+        push_history(c, url);
+    } else snprintf(c->hist[c->hpos].url, sizeof c->hist[c->hpos].url, "%s", url);
+    BrHist *h = &c->hist[c->hpos];
+    h->doc = p->gen;
+    free(h->state);
+    h->state = state ? strdup(state) : NULL;
+    free(p->hstate);
+    p->hstate = state ? strdup(state) : NULL;
+    p->hversion++;
+    set_page_url(c, p, url);
+    const char *frag = strchr(url, '#');
+    snprintf(p->fragment, sizeof p->fragment, "%s", frag ? frag + 1 : "");
+    return 0;
 }
 
 void brc_reload(BrCore *c) {
@@ -440,8 +697,11 @@ void brc_stop(BrCore *c) {
     after_parse(c, p);
 }
 
+/* The address field: where a navigation the person started is going, at once; but while a page's own navigation waits, the
+ * address of the page still on screen (with its scripts running and its lock): else a page could start a slow navigation to a
+ * victim's address and draw that site's login under it (review F9) */
 const char *brc_url(const BrCore *c) {
-    if (c->next) return c->next->req_url;
+    if (c->next && (!c->next->by_page || !c->page)) return c->next->req_url;
     return c->page ? c->page->url : "";
 }
 
@@ -667,7 +927,20 @@ static void sub_done_event(BrCore *c, BrPage *p, const BrEvent *ev) {
     uint8_t *d = brl_take_data(c->loader, ev->id, &n);
     int status = (r.error || r.status >= 400 || r.truncated) ? -1 : 0;
     if (p->script && brs_fetch_done(p->script, ev->id, status, d, n)) { /* a script a script inserted: it ran (or its error event fired) */ }
-    else if (p->doc) web_doc_resource_done(p->doc, ev->id, status, d, n, r.content_type);
+    else if (p->doc) {
+        if (ev->kind == BR_F_MODULE && status == 0 && p->script) {      /* <script type=module src>: HTML's rules for a module's answer */
+            char *h = brl_take_headers(c->loader, ev->id);
+            char why[600];
+            if (brs_module_refused(p->script, r.url, &r, h, why, sizeof why)) {
+                char line[BR_MAX_URL + 700];
+                snprintf(line, sizeof line, "The module %s was not run: %s", r.url, why);
+                core_log(c, 2, line);
+                status = -1;
+            }
+            free(h);
+        }
+        web_doc_resource_done(p->doc, ev->id, status, d, n, r.content_type);
+    }
     free(d);
     brl_release(c->loader, ev->id);
     p->sub_done++;
@@ -675,9 +948,20 @@ static void sub_done_event(BrCore *c, BrPage *p, const BrEvent *ev) {
     core_invalidate(c);
 }
 
+static void pump(BrCore *c, uint64_t now_ms);
+
+/* One turn of the window's loop. Whatever is due runs in it: the parser's scripts, fetch callbacks, timers, a hashchange; each
+ * entry into JavaScript has the budget, and all of them in one turn share it too (brs_enter): twelve timers of 250 ms under a
+ * 300 ms budget held the browser for 3 s in one turn, and nothing stopped the page (review F11) */
 void brc_pump(BrCore *c, uint64_t now_ms) {
     c->now_ms = now_ms;
     if (c->script_depth) return;                                         /* called from inside a script (a dialog's loop): pages must stay as they are */
+    c->pump_started = core_mono_ms();
+    pump(c, now_ms);
+    c->pump_started = 0;
+}
+
+static void pump(BrCore *c, uint64_t now_ms) {
     brl_drain(c->loader);
     BrEvent ev;
     int guard = 0;
@@ -688,9 +972,26 @@ void brc_pump(BrCore *c, uint64_t now_ms) {
         else if (ev.type == BR_EV_DONE) sub_done_event(c, p, &ev);
     }
     if (c->page && c->page->prefetch) deliver_prefetch(c);
+    if (c->page && c->page->script && !c->script_depth) brs_flush_mutations(c->page->script);   /* changes the core made, for observers */
+    if (c->page && c->page->hc_new && !c->script_depth) {                /* a fragment navigation's hashchange */
+        BrPage *p = c->page;
+        char *o = p->hc_old, *n = p->hc_new;
+        p->hc_old = p->hc_new = NULL;
+        brs_hashchange(p->script, o ? o : "", n);
+        free(o);
+        free(n);
+    }
     if (c->page && c->page->script && !c->script_depth) brs_run_timers(c->page->script, now_ms);
-    if (c->nav_deferred && !c->script_depth) {                           /* a navigation a script started, now that it has returned */
+    if (c->nav_deferred && !c->script_depth && (!c->page || c->page->gen != c->nav_gen)) {   /* the page that asked is gone: so is its navigation */
         c->nav_deferred = false;
+        c->nav_post = false;
+        free(c->nav_body);
+        c->nav_body = NULL;
+        c->nav_body_len = 0;
+    }
+    if (c->nav_deferred && !c->script_depth) {                           /* a navigation the page asked for, now that its event has been handled */
+        c->nav_deferred = false;
+        c->loading_for_page = c->nav_by_script;
         char url[BR_MAX_URL];
         snprintf(url, sizeof url, "%s", c->nav_url);
         if (c->nav_post) {
@@ -701,8 +1002,14 @@ void brc_pump(BrCore *c, uint64_t now_ms) {
             c->nav_post = false;
             brc_navigate_post(c, url, body ? body : "", len, c->nav_type);
             free(body);
+        } else if (!url[0]) {                                            /* history.go(delta) */
+            int d = c->nav_delta;
+            c->nav_delta = 0;
+            brc_history_go(c, d);
         } else brc_navigate(c, url, c->nav_how);
+        c->loading_for_page = false;
     }
+    save_cookies(c, false);
     if (c->message[0] && now_ms > c->message_until) { c->message[0] = 0; core_invalidate(c); }
     if (c->page && page_busy(c->page)) core_invalidate(c);                /* progressive display: the throttle in brc_render decides how often */
 }

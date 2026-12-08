@@ -48,7 +48,24 @@ struct BrScript {
     struct BrsNet *net;              /* fetch() and XMLHttpRequest requests in flight */
     int nnet, cap_net;
     uint32_t next_net;
+    /* script modules (modules.c) */
+    struct BrsMod *mods;             /* every module source asked for: fetched, on its way or failed */
+    int nmods, cap_mods;
+    struct BrsModJob *jobs;          /* the module scripts of the page, in the order they came */
+    int njobs, cap_jobs;
+    struct BrsMapEntry *imap;        /* the import map */
+    int nimap;
+    bool imap_read;
+    int inline_modules, boots;
+    bool in_graph, graph_missing;    /* a graph is being linked from what was fetched / it asked for something that was not */
+    bool dcl_seen, dcl_waiting, load_waiting;
+    char hook_err[400];
+    struct BrsMutation *muts;        /* the engine's mutation records, kept until its call has returned (review F2) */
+    int nmuts, cap_muts;
+    bool muts_dropped;
 };
+
+typedef struct BrsMutation { int kind; WebNode *target, *added, *removed, *prev, *next; char *attr, *old; } BrsMutation;
 
 /* A page's request (fetch, XMLHttpRequest), as the Fetch standard's main fetch runs it here: checked when it starts, a CORS
  * preflight first when it needs one, the CORS check of the answer, and only the headers the page may see. */
@@ -60,6 +77,7 @@ typedef struct BrsNet {
     bool opaque;                     /* cross-origin, mode no-cors: the page gets an opaque response */
     bool cookies;                    /* credentials go with it (and must be allowed by the answer) */
     int mode, credentials;           /* as netStart was given them: cors, same-origin, no-cors; omit, same-origin, include */
+    bool simple;                     /* a safe method and only CORS-safelisted headers: what needs no preflight anywhere */
     char *url, *method, *headers;    /* kept for the request after its preflight */
     uint8_t *body;
     size_t body_len;
@@ -67,10 +85,24 @@ typedef struct BrsNet {
 } BrsNet;
 
 #define BRS_NET_MAX 64               /* requests one page may have in flight */
+#define BRS_NET_BODIES_MAX (32 << 20) /* ... and the bytes of their bodies together (the browser keeps them outside the page's heap) */
 uint32_t brs_net_start(BrScript *s, const char *method, const char *url, const char *headers, const void *body, size_t len, int mode,
                        int credentials, char *err, size_t errcap);
 void brs_net_cancel(BrScript *s, uint32_t key);
 void brs_net_free_all(BrScript *s);
+
+/* modules.c: <script type=module> */
+void brs_module_script(BrScript *s, WebNode *el, const char *source, size_t len, bool inline_text);  /* parser-inserted */
+bool brs_module_inserted(BrScript *s, WebNode *el, const char *url, const char *text, size_t len);   /* inserted by a script */
+bool brs_module_fetch_done(BrScript *s, uint32_t id, int status, const void *data, size_t len);     /* false: not a module's */
+/* Fetch's CORS check of an answer's header fields ("name: value\n" lines) for a request of origin (net.c); why says what failed */
+bool brs_cors_ok(const char *headers, const char *origin, bool creds, char *why, size_t cap);
+bool brs_modules_hold(BrScript *s, int event);        /* DOMContentLoaded and load wait for the module scripts before them */
+char *brs_module_hook(JSContext *ctx, const char *spec, const char *referrer, size_t *len, char **resolved, const char **error, void *opaque);
+void brs_import_meta_hook(JSContext *ctx, JSValue meta, const char *name, void *opaque);
+void brs_modules_free(BrScript *s);
+void brs_modules_run(BrScript *s);                    /* the module scripts whose graphs are here run (after every entry) */
+void brs_fire_lifecycle(BrScript *s, int event);      /* (script.c) DOMContentLoaded or load, now */
 
 int brs_add_fetch(BrScript *s, WebNode *el, const char *url);   /* 0 when the loader refused it */
 void brs_run_text(BrScript *s, WebNode *el, const char *text, size_t len, const char *name);   /* a script's text, inside an entry */

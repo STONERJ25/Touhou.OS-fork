@@ -583,7 +583,16 @@ static bool lang_match(const WebNode *el, const char *want) {
     return false;
 }
 
-static bool match_from(const Selector *s, int idx, WebNode *el, MatchCtx *ctx, int depth);
+/* What a failed match says about the elements further left, as in the usual right-to-left matchers. FAILS_LOCALLY: nothing.
+ * FAILS_ALL_SIBLINGS: neither this element nor an earlier sibling will do (another parent's children may). FAILS_COMPLETELY: no
+ * element whose ancestors are among this element's ancestors will do; a descendant combinator that meets it stops climbing, since
+ * a higher element's ancestors are a subset of the lower one's. Without it a rule that failed only at its leftmost compound cost
+ * C(depth, combinators) per element: eight descendant combinators over 150 nested divs, some 10^13 steps from a page without
+ * scripts (the browser's security review of 2026-12-08, F11). */
+enum { SM_MATCH, SM_FAILS_LOCALLY, SM_FAILS_ALL_SIBLINGS, SM_FAILS_COMPLETELY };
+#define SEL_MAX_STEPS 200000        /* and a limit for what stays costly (nested :has() walks whole subtrees): past it, no match */
+
+static int match_from(const Selector *s, int idx, WebNode *el, MatchCtx *ctx, int depth);
 
 /* :has(): some element matches the relative selector with its leftmost compound related to the anchor by the leading
  * combinator (the check is in match_from). Candidates: the anchor's descendants for "> x" and "x", and for "+ x" and
@@ -597,14 +606,18 @@ static bool rel_match(const SelList *l, WebNode *anchor, MatchCtx *ctx, int dept
         sub.anchor = anchor;
         sub.anchor_comb = (uint8_t)lead;
         if (lead == CB_DESCENDANT || lead == CB_CHILD) {
-            for (WebNode *n = anchor->first; n; n = dom_next(n, anchor))
-                if (n->type == WEB_NODE_ELEMENT && match_from(s, 0, n, &sub, depth + 1)) return true;
+            for (WebNode *n = anchor->first; n; n = dom_next(n, anchor)) {
+                if (n->type == WEB_NODE_ELEMENT && match_from(s, 0, n, &sub, depth + 1) == SM_MATCH) return true;
+                if (sub.steps && *sub.steps > SEL_MAX_STEPS) return false;
+            }
         } else {
             for (WebNode *sib = anchor->next; sib; sib = sib->next) {
                 if (sib->type != WEB_NODE_ELEMENT) continue;
-                if (match_from(s, 0, sib, &sub, depth + 1)) return true;
-                for (WebNode *n = sib->first; n; n = dom_next(n, sib))
-                    if (n->type == WEB_NODE_ELEMENT && match_from(s, 0, n, &sub, depth + 1)) return true;
+                if (match_from(s, 0, sib, &sub, depth + 1) == SM_MATCH) return true;
+                for (WebNode *n = sib->first; n; n = dom_next(n, sib)) {
+                    if (n->type == WEB_NODE_ELEMENT && match_from(s, 0, n, &sub, depth + 1) == SM_MATCH) return true;
+                    if (sub.steps && *sub.steps > SEL_MAX_STEPS) return false;
+                }
             }
         }
     }
@@ -766,35 +779,45 @@ static bool match_compound(const SelCompound *c, WebNode *el, MatchCtx *ctx, int
     return true;
 }
 
-static bool match_from(const Selector *s, int idx, WebNode *el, MatchCtx *ctx, int depth) {
-    if (!match_compound(&s->c[idx], el, ctx, depth)) return false;
-    if (idx == s->n - 1) return anchor_ok(ctx, el);
+static int match_from(const Selector *s, int idx, WebNode *el, MatchCtx *ctx, int depth) {
+    if (ctx->steps && ++*ctx->steps > SEL_MAX_STEPS) return SM_FAILS_COMPLETELY;
+    if (!match_compound(&s->c[idx], el, ctx, depth)) return SM_FAILS_LOCALLY;
+    if (idx == s->n - 1) return anchor_ok(ctx, el) ? SM_MATCH : SM_FAILS_LOCALLY;
     switch (s->c[idx].comb) {
     case CB_CHILD: {
         WebNode *p = parent_el(el);
-        return p && match_from(s, idx + 1, p, ctx, depth);
+        return p ? match_from(s, idx + 1, p, ctx, depth) : SM_FAILS_COMPLETELY;
     }
     case CB_DESCENDANT:
-        for (WebNode *p = parent_el(el); p; p = parent_el(p))
-            if (match_from(s, idx + 1, p, ctx, depth)) return true;
-        return false;
+        for (WebNode *p = parent_el(el); p; p = parent_el(p)) {
+            int r = match_from(s, idx + 1, p, ctx, depth);
+            if (r == SM_MATCH || r == SM_FAILS_COMPLETELY) return r;
+        }
+        return SM_FAILS_COMPLETELY;
     case CB_ADJACENT: {
         WebNode *p = prev_el(el);
-        return p && match_from(s, idx + 1, p, ctx, depth);
+        return p ? match_from(s, idx + 1, p, ctx, depth) : SM_FAILS_ALL_SIBLINGS;
     }
     case CB_SIBLING:
-        for (WebNode *p = prev_el(el); p; p = prev_el(p))
-            if (match_from(s, idx + 1, p, ctx, depth)) return true;
-        return false;
+        for (WebNode *p = prev_el(el); p; p = prev_el(p)) {
+            int r = match_from(s, idx + 1, p, ctx, depth);
+            if (r != SM_FAILS_LOCALLY) return r;
+        }
+        return SM_FAILS_ALL_SIBLINGS;
     default:
-        return false;
+        return SM_FAILS_COMPLETELY;
     }
 }
 
 bool sel_matches(const Selector *s, WebNode *el, MatchCtx *ctx) {
     if (s->pseudo_el != ctx->pseudo) return false;
     if (s->pseudo_el == PSE_OTHER) return false;
-    return match_from(s, 0, el, ctx, 0);
+    if (ctx->steps) return match_from(s, 0, el, ctx, 0) == SM_MATCH;   /* (nested in another match: its budget) */
+    uint32_t steps = 0;
+    ctx->steps = &steps;
+    bool r = match_from(s, 0, el, ctx, 0) == SM_MATCH;
+    ctx->steps = NULL;
+    return r;
 }
 
 bool sel_list_matches(const SelList *l, WebNode *el, MatchCtx *ctx) {

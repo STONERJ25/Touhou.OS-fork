@@ -9,6 +9,7 @@
 #include "fbcon.h"
 #include "fb.h"
 #include "pci.h"
+#include "smp.h"
 
 static int g_failures;
 
@@ -185,6 +186,7 @@ void selftest_run(void) {
     g_failures += pci_selftest();               /* kernel/drivers/pci.c: BAR sizes from read-backs, waking a function from D3hot */
     test_sleep_ticks();
     test_sched();
+    g_failures += smp_selftest();               /* kernel/arch/x86_64/smp.c: the processor list, the TSC verdict, then the others started, sent an NMI and parked */
     if (g_failures) {
         printk("SELFTEST FAIL (%d failures)\n", g_failures);
         qemu_exit(1);

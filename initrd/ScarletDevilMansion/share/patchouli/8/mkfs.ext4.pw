@@ -1,0 +1,77 @@
+.page mkfs.ext4 8 make an ext2, ext3 or ext4 file system
+.alias mkfs mkfs.ext2 mkfs.ext3 mke2fs
+
+# SYNOPSIS
+*mkfs.ext4* [*-n*] [*-F*] [*-q*] [*-b* _BLOCKSIZE_] [*-N* _INODES_] [*-i* _BYTES-PER-INODE_] [*-I* _INODE-SIZE_] [*-m* _PERCENT_] [*-L* _LABEL_] [*-O* _FEATURE_,...] [*-j*] [*-J* size=_MIB_] [*-U* _UUID_] [*-E* _OPTION_,...] [*-t* _TYPE_] [*-T* _USAGE_] _DEVICE_ [_SIZE_]
+*mkfs.ext2* ...
+*mkfs* ...
+
+# DESCRIPTION
+`mkfs.ext4` makes a new, empty ext4 file system on _DEVICE_: a partition such as `/dev/vdb2` or `/dev/sdb1`, a whole disk without a partition table, or an image file. What it makes is what a current Linux makes with `mke2fs -t ext4` for the same size: 4 KiB blocks, 256-byte inodes, an inode for every 16 KiB (every 4 KiB below 512 MiB), block groups in flex groups of 16, the reserved descriptor blocks that let a Linux grow the volume later, a journal sized by the volume (4 MiB up to 1 GiB), the features `has_journal ext_attr resize_inode dir_index filetype extent 64bit flex_bg sparse_super large_file huge_file dir_nlink extra_isize metadata_csum`, checksums on everything, a new UUID and hash seed, the root directory and `lost+found`, and 5 % of the blocks reserved for root. The kernel's ext4 driver mounts the result read-write (`mount -t ext4 -o rw`), and Linux's `e2fsck` finds nothing to say about it: on a host the same code makes the same volume as `mke2fs`, byte for byte (docs/EXT4.md, "Making a volume").
+
+`mkfs.ext2` makes an ext2 volume (no journal, no extents: block maps, no flex groups), `mkfs.ext3` an ext3 one (the same with a journal, itself block-mapped), again as `mke2fs -t ext2` and `-t ext3` make them; the kernel reads both but writes only ext4. `mke2fs` and `mkfs` are the same program as `mkfs.ext4`.
+
+# SAFETY
+Everything on _DEVICE_ is lost. Before anything is written `mkfs.ext4` checks, and refuses with the reason:
+
+- only root makes a file system on a device;
+- the device must not be mounted, nor any partition of it, nor the disk it is on (`umount` first; `/proc/mounts` says what is);
+- a whole disk that holds partitions is refused: name the partition (a partition table is never overwritten);
+- the EFI partition the system was started from is refused;
+- the kernel must let the device be written. Under `blk.ro` on the kernel command line the internal SATA and NVMe disks are read-only, unless `blk.rw=` names the partition; `mkfs.ext4` never asks for more (it does not use the installer's unlock).
+
+Then it says what it would make, and what the device holds now, and asks for the device's name: type it back exactly (`vdb2`) to go on; anything else stops, with nothing written. `-F` does not ask. An image file is written without asking.
+
+The old superblock is erased first and the new one written last, after the device's cache was flushed, so a volume left half made by a power cut is not taken for the old one. The inode tables, the journal and the reserved descriptor blocks are zeroed (an old volume's bytes never show through); at the end the superblock is read back.
+
+# OPTIONS
+@ *-n*
+    Say what would be made (size, blocks, inodes, groups, features, journal, backups, what the device holds) and write nothing.
+@ *-F*
+    Do not ask for the device's name.
+@ *-q*
+    Quiet: only errors.
+@ *-t* _TYPE_
+    `ext4` (the default), `ext3`, `ext2`.
+@ *-b* _BLOCKSIZE_
+    1024, 2048, 4096 (the default) ... 65536 bytes.
+@ *-N* _INODES_
+    At least this many inodes (rounded up to fill the inode tables).
+@ *-i* _BYTES-PER-INODE_
+    One inode for so many bytes of the volume.
+@ *-I* _INODE-SIZE_
+    128, 256 (the default) ... the block size.
+@ *-m* _PERCENT_
+    The share of the blocks reserved for root (5 by default; 0 to 50).
+@ *-L* _LABEL_
+    The volume's label, 16 bytes at most.
+@ *-O* _FEATURE_,...
+    Features to add, or with `^` to take away, after the type's defaults: `has_journal`, `metadata_csum`, `64bit`, `flex_bg`, `resize_inode`, `extent`, `huge_file`, `dir_nlink`, `extra_isize`, `dir_index`, `filetype`, `ext_attr`, `sparse_super`, `large_file`, `uninit_bg` (the older crc16 group checksums, without `metadata_csum`), `metadata_csum_seed`, `large_dir`. `^has_journal` makes a volume without a journal. Features the kernel's driver does not write (`inline_data`, `bigalloc`, `casefold`, `encrypt`, `quota`, `project`, `mmp`, `orphan_file` ...) are refused.
+@ *-j*
+    A journal (with `-t ext2`: ext3).
+@ *-J* size=_MIB_
+    The journal's size in MiB, instead of the one chosen by the volume's size.
+@ *-U* _UUID_
+    The volume's UUID instead of a new random one.
+@ *-E* _OPTION_,...
+    `root_owner=UID:GID` (the root directory's owner, root by default), `hash_seed=UUID` (the directory hash seed instead of a random one), `assume_zeroed` (the device reads as zeros already, as a new sparse image file does: nothing is zeroed). `lazy_itable_init=0`, `lazy_journal_init=0` and `nodiscard` are accepted: they are what this program always does.
+@ *-T* _USAGE_
+    The inode ratio of a usage type: `floppy`, `small`, `default`, `big`, `huge`, `news`, `largefile`, `largefile4`.
+
+_SIZE_ makes a volume smaller than the device (`64M`, `2G`; a bare number is KiB, or blocks with `-b`); for an image file that does not exist yet it is the file's size.
+
+# EXAMPLES
+    mkfs.ext4 -n /dev/vdb2               # what would be made?
+    mkfs.ext4 -L SCRATCH /dev/vdb2       # make it (asks for "vdb2")
+    mount -t ext4 -o rw /dev/vdb2 /mnt
+    mkfs.ext4 -O ^has_journal -b 1024 /tmp/test.img 64M
+    mkfs.ext2 /tmp/old.img 32M
+
+# EXIT STATUS
+0 when the volume was made (or, with `-n`, could be); 1 when it was refused or a write failed (the message says which and where); 2 for a usage error.
+
+# NOTES
+The kernel names the file system of a partition (`lsblk`'s FSTYPE and LABEL) when it finds the disk, so a new volume shows there after the next start; it can be mounted at once. Not made: `meta_bg` (volumes so large that their group descriptors need it), bad block lists (`-c`), external journals, and the features listed under `-O`.
+
+# SEE ALSO
+mkoutside(8), mount(8), lsblk(1), fsck(8), install(1)

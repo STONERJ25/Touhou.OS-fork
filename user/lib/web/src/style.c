@@ -596,7 +596,16 @@ static uint16_t weight_of(SCtx *c, const SVal *v) {
     }
 }
 
-static float font_size_of(SCtx *c, const SVal *v) {
+/* a font size kept between 0 and 100 000 px: font_get makes layout units of it (64 per px, in 32 bits), and a page that asks for
+ * font-size:1e9px (or 1000% a hundred times) got a float conversion out of range, undefined in C (the hostile page test under
+ * -fsanitize=float-cast-overflow, 2026-12-08) */
+static float font_size_in_range(float px) { return !(px >= 0) ? 0 : px > 100000.0f ? 100000.0f : px; }
+
+static float font_size_raw(SCtx *c, const SVal *v);
+
+static float font_size_of(SCtx *c, const SVal *v) { return font_size_in_range(font_size_raw(c, v)); }
+
+static float font_size_raw(SCtx *c, const SVal *v) {
     float pf = c->parent->inh->font_size;
     if (v->kind == SV_KW) {
         switch (v->kw) {

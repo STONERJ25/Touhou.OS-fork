@@ -512,7 +512,8 @@ static int css_len(WebNode *el, const char *prop, int scale) {
     if (!v) return 0;
     float f = (float)atof(v);
     web_free(web_node_doc(el), v);
-    if (f < 0) f = 0;
+    if (!(f >= 0)) f = 0;                                                /* (NaN too) */
+    if (f > 4194304.0f) f = 4194304.0f;                                  /* the layout's own limit (to_unit): never (int) of 3e9 */
     return (int)(f * (float)scale + 0.5f);
 }
 
@@ -626,16 +627,19 @@ static void draw_field(PState *st, const WebDisplayItem *it, bool multiline) {
     const char *type = focused ? web_element_get_attr(it->node, "type") : NULL;
     bool password = type && strcasecmp(type, "password") == 0;
     size_t lo = st->o->caret < st->o->anchor ? st->o->caret : st->o->anchor, hi = st->o->caret < st->o->anchor ? st->o->anchor : st->o->caret;
+    /* Every offset into the text shown is clamped to it: the caret counts the value, which a script may have shortened behind its
+     * back, and a password shows at most 256 bullets however long it is (review F14: run_width read past the string) */
+    #define SHOWN(at) (shown_offset(value, (at), password) < len ? shown_offset(value, (at), password) : len)
     if (!multiline) {
         int x = g.text_x - (focused ? st->o->focus_scroll : 0);
         if (focused && !placeholder && hi > lo) {
-            int xa = x + text_w(st->p, st->scale, g.font, txt, shown_offset(value, lo, password));
-            int xb = x + text_w(st->p, st->scale, g.font, txt, shown_offset(value, hi, password));
+            int xa = x + text_w(st->p, st->scale, g.font, txt, SHOWN(lo));
+            int xb = x + text_w(st->p, st->scale, g.font, txt, SHOWN(hi));
             fill(st, (BrRect){ xa, g.baseline - g.line_h * 4 / 5, xb, g.baseline + g.line_h / 5 + 1 }, BR_SELECTION_BG);
         }
         draw_run(st, g.font, txt, len, x, g.baseline, col);
         if (focused && st->o->caret_on) {
-            int cx = x + (placeholder ? 0 : text_w(st->p, st->scale, g.font, txt, shown_offset(value, st->o->caret, password)));
+            int cx = x + (placeholder ? 0 : text_w(st->p, st->scale, g.font, txt, SHOWN(st->o->caret)));
             draw_caret(st, cx, g.baseline - g.line_h * 4 / 5, g.baseline + g.line_h / 5 + 1, it->color);
         }
     } else {
@@ -654,6 +658,8 @@ static void draw_field(PState *st, const WebDisplayItem *it, bool multiline) {
                 size_t ln = lines[i].end - lines[i].start;
                 if (focused && !placeholder && hi > lo && hi > lines[i].start && lo < lines[i].end + 1) {
                     size_t a = lo > lines[i].start ? lo - lines[i].start : 0, b = hi < lines[i].end ? hi - lines[i].start : ln;
+                    if (a > ln) a = ln;
+                    if (b > ln) b = ln;
                     int xa = g.text_x + text_w(st->p, st->scale, g.font, ls, a), xb = g.text_x + text_w(st->p, st->scale, g.font, ls, b);
                     if (hi > lines[i].end) xb += text_w(st->p, st->scale, g.font, " ", 1);
                     fill(st, (BrRect){ xa, base - g.line_h * 4 / 5, xb, base + g.line_h / 5 + 1 }, BR_SELECTION_BG);
@@ -668,6 +674,7 @@ static void draw_field(PState *st, const WebDisplayItem *it, bool multiline) {
             free(lines);
         }
     }
+    #undef SHOWN
     st->cur = saved;
 }
 

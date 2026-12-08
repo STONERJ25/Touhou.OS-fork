@@ -459,10 +459,11 @@ int k_messagebox(FairyDisplay *d, const char *title, const char *message, KIcon 
     int lines = 1;
     int maxcols = 40;
     size_t len = strlen(message);
-    lines += (int)(len / (size_t)maxcols);
-    for (const char *c = message; *c; c++) if (*c == '\n') lines++;
+    lines += (int)(len / (size_t)maxcols > 1000 ? 1000 : len / (size_t)maxcols);
+    for (const char *c = message; *c && lines < 1000; c++) if (*c == '\n') lines++;
     int h = 100 + lines * 18;
     if (h < 140) h = 140;
+    if (h > 600) h = 600;                                                /* a box of any text stays on the screen (what does not fit is cut) */
     KApp *a = kapp_new(title, 440, h, FW_DIALOG | FW_CENTER | FW_TOP);
     if (!a) return -1;
     audio_event(icon == KI_ERROR ? AUDIO_EV_ERROR : AUDIO_EV_DIALOG);

@@ -118,6 +118,10 @@ static bool cors_check(const char *h, const char *origin, bool creds, char *why,
     return true;
 }
 
+bool brs_cors_ok(const char *headers, const char *origin, bool creds, char *why, size_t cap) {
+    return cors_check(headers ? headers : "", origin, creds, why, cap);
+}
+
 /* Fetch 4.8 step 7: the preflight's answer allows the method and every header that is not safelisted */
 static bool preflight_check(const BrsNet *n, const BrResult *r, const char *h, const char *origin, char *why, size_t cap) {
     if (r->error) { snprintf(why, cap, "the CORS preflight failed: %s", r->error_text); return false; }
@@ -193,13 +197,18 @@ static bool net_send(BrScript *s, BrsNet *n, bool preflight) {
     memset(&rq, 0, sizeof rq);
     rq.site = web_doc_url(s->doc);                                   /* SameSite: every hop against the page's site */
     rq.keep_headers = true;
-    char pre[1500];
+    char first[300];
+    br_origin(n->url, first, sizeof first);
+    size_t pl = strlen(n->unsafe) + strlen(n->method) + 96;              /* (every name the request carries: never cut) */
+    char *pre = preflight ? malloc(pl) : NULL;
+    if (preflight && !pre) return false;
     if (preflight) {
-        snprintf(pre, sizeof pre, "Access-Control-Request-Method: %s\r\n%s%s%s", n->method, n->unsafe[0] ? "Access-Control-Request-Headers: " : "", n->unsafe,
+        snprintf(pre, pl, "Access-Control-Request-Method: %s\r\n%s%s%s", n->method, n->unsafe[0] ? "Access-Control-Request-Headers: " : "", n->unsafe,
                  n->unsafe[0] ? "\r\n" : "");
         rq.method = "OPTIONS";
         rq.headers = pre;
         rq.origin = s->origin;                                       /* a preflight never carries credentials */
+        rq.stay_origin = first;                                      /* (and is not redirected elsewhere) */
     } else {
         rq.method = n->method;
         rq.headers = n->headers;
@@ -208,19 +217,67 @@ static bool net_send(BrScript *s, BrsNet *n, bool preflight) {
         rq.cookies = n->cookies;
         if (n->credentials == 1) rq.cookie_origin = s->origin;     /* "same-origin": a redirect to another origin goes on without them */
         if (n->mode == 0) rq.cors_origin = s->origin;              /* mode cors: a hop to another origin says where it comes from */
-        if (n->cors || n->opaque || (strcmp(n->method, "GET") && strcmp(n->method, "HEAD"))) rq.origin = s->origin;   /* Fetch 4.1 step 12 */
+        if (n->cors || (strcmp(n->method, "GET") && strcmp(n->method, "HEAD"))) rq.origin = s->origin;   /* Fetch 3.1 (no-cors GET: none) */
+        /* Review F5: a request that needed (or would need) a CORS preflight is not redirected to another origin, where nobody agreed
+         * to its method and headers (the Fetch standard makes a new preflight there; this browser refuses the hop); mode same-origin
+         * stays at the page's origin before anything is sent */
+        if (n->mode == 1) rq.stay_origin = s->origin;
+        else if (n->mode == 0 && !n->simple) rq.stay_origin = first;
     }
     n->preflight = preflight;
     n->id = brl_start_req(s->c->loader, n->url, BR_F_FETCH, s->p->gen, BR_MAX_DOC_BYTES, &rq);
+    free(pre);                                                           /* (the loader keeps a copy) */
     return n->id != 0;
 }
 
 static int cmp_str(const void *a, const void *b) { return strcmp(*(const char *const *)a, *(const char *const *)b); }
 
+/* RFC 9110 5.6.2: tchar */
+static bool tchar(unsigned char ch) {
+    return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch && strchr("!#$%&'*+-.^_`|~", ch));
+}
+
+/* what a page handed, for a message: at most max bytes, control characters written as \r, \n or \xNN (a refused method may hold
+ * a CR LF meant to start a header line: the log and the exception's message keep it on one line) */
+static const char *shown(const char *in, size_t max, char *out, size_t cap) {
+    size_t o = 0;
+    for (size_t i = 0; in[i] && i < max && o + 5 < cap; i++) {
+        unsigned char ch = (unsigned char)in[i];
+        if (ch == '\r') { out[o++] = '\\'; out[o++] = 'r'; }
+        else if (ch == '\n') { out[o++] = '\\'; out[o++] = 'n'; }
+        else if (ch < 0x20 || ch == 0x7F) o += (size_t)snprintf(out + o, cap - o, "\\x%02x", ch);
+        else out[o++] = (char)ch;
+    }
+    out[o] = 0;
+    return out;
+}
+
+/* Fetch 2.2.2, forbidden request-header names: what a page may never set (the browser's own, and those that change what the
+ * request is) */
+static bool forbidden_header(const char *name) {
+    static const char *const names[] = { "accept-charset", "accept-encoding", "access-control-request-headers", "access-control-request-method",
+        "connection", "content-length", "cookie", "cookie2", "date", "dnt", "expect", "host", "keep-alive", "origin", "referer", "set-cookie",
+        "te", "trailer", "transfer-encoding", "upgrade", "via", NULL };
+    for (int i = 0; names[i]; i++) if (!strcasecmp(name, names[i])) return true;
+    if (!strncasecmp(name, "proxy-", 6) || !strncasecmp(name, "sec-", 4)) return true;
+    if (!strcasecmp(name, "x-http-method") || !strcasecmp(name, "x-http-method-override") || !strcasecmp(name, "x-method-override")) return true;
+    return false;
+}
+
+#define NET_MAX_FIELDS 100                    /* header lines a page's request may carry */
+#define NET_MAX_FIELD_BYTES 8192              /* ... and their bytes together (libhttp's room for every field is 12000) */
+
 uint32_t brs_net_start(BrScript *s, const char *method, const char *url, const char *headers, const void *body, size_t len, int mode,
                        int credentials, char *err, size_t cap) {
     err[0] = 0;
     if (s->nnet >= BRS_NET_MAX) { snprintf(err, cap, "the page has %d requests in flight already", BRS_NET_MAX); return 0; }
+    /* Every rule that protects another site is checked here, not only in the prelude, which runs in the page's own realm and which the
+     * page may rewrite (review F6, F7): the mode and the credentials, the method, the header lines. */
+    if (mode < 0 || mode > 2 || credentials < 0 || credentials > 2) { snprintf(err, cap, "the request's mode or credentials are not one the Fetch standard has"); return 0; }
+    size_t carried = len;                                                 /* review F12: the bodies of a page's requests in flight, at most 32 MiB */
+    for (int i = 0; i < s->nnet; i++) carried += s->net[i].body_len;
+    if (carried > BRS_NET_BODIES_MAX) { snprintf(err, cap, "the page's requests in flight would carry more than %d MiB", BRS_NET_BODIES_MAX >> 20); return 0; }
+    if (headers && strlen(headers) > NET_MAX_FIELD_BYTES) { snprintf(err, cap, "the request's header fields are longer than %d bytes", NET_MAX_FIELD_BYTES); return 0; }
     char *abs = web_doc_resolve_url(s->doc, url);
     if (!abs) { snprintf(err, cap, "\"%.200s\" is not a URL", url); return 0; }
     BrUrlKind k = br_url_kind(abs);
@@ -229,9 +286,17 @@ uint32_t brs_net_start(BrScript *s, const char *method, const char *url, const c
         web_free(s->doc, abs);
         return 0;
     }
+    if (k == BR_URL_HTTP && br_url_kind(web_doc_url(s->doc)) == BR_URL_HTTPS) {   /* review F15: an https page reads over https only */
+        snprintf(err, cap, "%.200s is plain http and the page is https (mixed content)", abs);
+        web_free(s->doc, abs);
+        return 0;
+    }
     char m[32];                                                      /* Fetch 2.2.1: normalise the six methods, refuse the forbidden ones */
     size_t ml = strlen(method);
-    if (!ml || ml >= sizeof m) { snprintf(err, cap, "\"%.40s\" is not a method", method); web_free(s->doc, abs); return 0; }
+    bool token = ml > 0 && ml < sizeof m;
+    for (size_t i = 0; token && i < ml; i++) if (!tchar((unsigned char)method[i])) token = false;
+    char sh[200];
+    if (!token) { snprintf(err, cap, "\"%s\" is not a method (a method is a token)", shown(method, 40, sh, sizeof sh)); web_free(s->doc, abs); return 0; }
     for (size_t i = 0; i <= ml; i++) m[i] = method[i];
     static const char *const norm[] = { "DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT" };
     for (size_t i = 0; i < sizeof norm / sizeof norm[0]; i++) if (!strcasecmp(m, norm[i])) strcpy(m, norm[i]);
@@ -245,38 +310,76 @@ uint32_t brs_net_start(BrScript *s, const char *method, const char *url, const c
     bool same = k == BR_URL_DATA || (strcmp(s->origin, "null") && !strcmp(s->origin, target));
     if (!same && mode == 1) { snprintf(err, cap, "%.200s is another origin and the request's mode is same-origin", abs); web_free(s->doc, abs); return 0; }
     if (!same && mode == 2 && !safe_method(m)) { snprintf(err, cap, "a no-cors request may only GET, HEAD or POST"); web_free(s->doc, abs); return 0; }
-    /* the header lines: kept (no-cors: only safelisted ones), and the names a preflight must ask for */
+    /* the header lines: each "name: value" with a token name, a value without CR, LF or NUL, a name a page may set; kept (no-cors:
+     * only safelisted ones, at most 1024 bytes of them, Fetch 2.2.2), and the names a preflight must ask for. Anything else refuses
+     * the request: the prelude never hands such lines, so a page that does has rewritten it. */
     size_t hl = headers ? strlen(headers) : 0;
-    char *kept = malloc(hl + 1);
-    const char *unsafe_names[64];
-    char unsafe_buf[2048];
-    int nunsafe = 0;
-    size_t ub = 0, ko = 0;
+    char *kept = malloc(hl * 2 + 16);                                    /* (a line written again may gain a space and a CR LF) */
+    const char *unsafe_names[NET_MAX_FIELDS], *safe_names[NET_MAX_FIELDS];
+    char unsafe_buf[NET_MAX_FIELD_BYTES + NET_MAX_FIELDS + 8];           /* every name fits: one left out would go unasked by the preflight */
+    int nunsafe = 0, nsafe = 0, nfields = 0;
+    size_t ub = 0, ko = 0, safelisted_bytes = 0;
+    bool simple = safe_method(m), bad = false;
     if (!kept) { web_free(s->doc, abs); snprintf(err, cap, "out of memory"); return 0; }
     kept[0] = 0;
-    for (const char *p = headers; p && *p;) {
+    for (const char *p = headers; p && *p && !bad;) {
         const char *e = strstr(p, "\r\n");
         size_t len = e ? (size_t)(e - p) : strlen(p);
         const char *colon = memchr(p, ':', len);
-        if (colon) {
-            char name[128], value[4096];
-            snprintf(name, sizeof name, "%.*s", (int)((size_t)(colon - p) < sizeof name ? (size_t)(colon - p) : sizeof name - 1), p);
-            const char *v = colon + 1;
-            while (*v == ' ') v++;
-            snprintf(value, sizeof value, "%.*s", (int)(len - (size_t)(v - p) < sizeof value ? len - (size_t)(v - p) : sizeof value - 1), v);
-            bool safe = safelisted_header(name, value);
-            if (!(mode == 2 && !same && !safe)) { memcpy(kept + ko, p, len); ko += len; memcpy(kept + ko, "\r\n", 2); ko += 2; kept[ko] = 0; }
-            if (!safe && !same && mode == 0 && nunsafe < 64 && ub + strlen(name) + 2 < sizeof unsafe_buf) {
-                char *dst = unsafe_buf + ub;
-                for (const char *q = name; *q; q++) unsafe_buf[ub++] = (char)tolower((unsigned char)*q);
-                unsafe_buf[ub++] = 0;
-                bool dup = false;
-                for (int i = 0; i < nunsafe; i++) if (!strcmp(unsafe_names[i], dst)) dup = true;
-                if (!dup) unsafe_names[nunsafe++] = dst;
-            }
+        size_t nl = colon ? (size_t)(colon - p) : 0;
+        if (!colon || nl == 0 || nl >= 128 || ++nfields > NET_MAX_FIELDS) { snprintf(err, cap, "a header line of the request is not \"name: value\", or there are more than %d", NET_MAX_FIELDS); bad = true; break; }
+        char name[128], value[4096];
+        memcpy(name, p, nl);
+        name[nl] = 0;
+        for (size_t i = 0; i < nl && !bad; i++) if (!tchar((unsigned char)name[i])) { snprintf(err, cap, "\"%s\" is not a header name", shown(name, 60, sh, sizeof sh)); bad = true; }
+        const char *v = colon + 1;
+        size_t vl = len - nl - 1;
+        while (vl && (*v == ' ' || *v == '\t')) { v++; vl--; }
+        while (vl && (v[vl - 1] == ' ' || v[vl - 1] == '\t')) vl--;
+        if (!bad && vl >= sizeof value) { snprintf(err, cap, "the value of %.60s is longer than %zu bytes", name, sizeof value - 1); bad = true; }
+        for (size_t i = 0; i < vl && !bad; i++) if (v[i] == 0 || v[i] == '\r' || v[i] == '\n') { snprintf(err, cap, "the value of %.60s has a CR, LF or NUL", name); bad = true; }
+        if (!bad && forbidden_header(name)) { snprintf(err, cap, "%.60s is a header a page may not set", name); bad = true; }
+        if (bad) break;
+        memcpy(value, v, vl);
+        value[vl] = 0;
+        bool safe = safelisted_header(name, value);
+        if (safe) safelisted_bytes += vl;
+        else simple = false;
+        if (!(mode == 2 && !same && !safe)) {
+            ko += (size_t)sprintf(kept + ko, "%s: %s\r\n", name, value);      /* (never longer than what came: trimmed) */
         }
+        if (ub + nl + 2 > sizeof unsafe_buf || nunsafe + nsafe >= NET_MAX_FIELDS) { snprintf(err, cap, "the request has too many header names"); bad = true; break; }
+        char *dst = unsafe_buf + ub;                                       /* every name, lower case: the unsafe ones go to the preflight, and the
+                                                                          * safelisted ones too when they are more than 1024 bytes in all */
+        for (const char *q = name; *q; q++) unsafe_buf[ub++] = (char)tolower((unsigned char)*q);
+        unsafe_buf[ub++] = 0;
+        const char **list = safe ? safe_names : unsafe_names;
+        int *count = safe ? &nsafe : &nunsafe;
+        bool dup = false;
+        for (int i = 0; i < *count; i++) if (!strcmp(list[i], dst)) dup = true;
+        if (!dup) list[(*count)++] = dst;
         p = e ? e + 2 : NULL;
     }
+    if (!bad && safelisted_bytes > 1024) {                                /* Fetch 2.2.2: 1024 bytes of safelisted values in all (review F4) */
+        if (mode == 2 && !same) { snprintf(err, cap, "the request's safelisted header values are longer than 1024 bytes"); bad = true; }
+        else {                                                            /* (in cors mode they need a preflight then, which asks for them all) */
+            simple = false;
+            for (int i = 0; i < nsafe; i++) {
+                bool dup = false;
+                for (int k = 0; k < nunsafe; k++) if (!strcmp(unsafe_names[k], safe_names[i])) dup = true;
+                if (!dup && nunsafe < NET_MAX_FIELDS) unsafe_names[nunsafe++] = safe_names[i];
+            }
+        }
+    }
+    if (bad) {
+        char line[900];
+        snprintf(line, sizeof line, "A request to %.300s was refused: %s", abs, err);
+        brs_log(s, 2, line);
+        free(kept);
+        web_free(s->doc, abs);
+        return 0;
+    }
+    if (same || mode != 0) nunsafe = 0;                                  /* (only a cross-origin cors request asks for them) */
     if (s->nnet == s->cap_net) {
         int nc = s->cap_net ? s->cap_net * 2 : 8;
         BrsNet *nn = realloc(s->net, (size_t)nc * sizeof *nn);
@@ -304,12 +407,23 @@ uint32_t brs_net_start(BrScript *s, const char *method, const char *url, const c
     n->cookies = credentials == 2 || (credentials == 1 && same);
     n->mode = mode;
     n->credentials = credentials;
+    n->simple = simple;
     if (!n->url || !n->method || !n->unsafe || (body && len && !n->body)) { net_free(n); snprintf(err, cap, "out of memory"); return 0; }
     n->key = ++s->next_net ? s->next_net : ++s->next_net;
-    bool pre = n->cors && (!safe_method(n->method) || n->unsafe[0]);
+    bool pre = n->cors && !simple;
     if (!net_send(s, n, pre)) { net_free(n); snprintf(err, cap, "the browser could not start the request"); return 0; }
     s->nnet++;
     return n->key;
+}
+
+char *brs_net_test(BrScript *s, const char *method, const char *url, const char *headers, const char *body, int mode, int credentials) {
+    char err[700], *out = malloc(800);
+    if (!out) return NULL;
+    if (!brs_usable(s)) { snprintf(out, 800, "no scripts"); return out; }
+    uint32_t key = brs_net_start(s, method, url, headers, body, body ? strlen(body) : 0, mode, credentials, err, sizeof err);
+    if (key) snprintf(out, 800, "started");
+    else snprintf(out, 800, "refused: %s", err);
+    return out;
 }
 
 void brs_net_cancel(BrScript *s, uint32_t key) {
@@ -336,7 +450,7 @@ static void deliver(BrScript *s, uint32_t key, const BrResult *r, const char *he
     a[5] = error || opaque ? JS_NULL : js_new_array_buffer(ctx, body, body ? len : 0);
     a[6] = error ? js_string(ctx, error, (size_t)-1) : JS_NULL;
     a[7] = js_string(ctx, type ? type : "basic", (size_t)-1);
-    a[8] = js_bool(!error && r->redirects > 0);
+    a[8] = js_bool(!error && !opaque && r->redirects > 0);            /* review F17: an opaque answer says nothing of its redirects */
     bool bad = f == JS_EXCEPTION;
     for (int i = 1; i < 9; i++) if (a[i] == JS_EXCEPTION) bad = true;
     JSValue res = bad ? JS_EXCEPTION : js_call(ctx, f, JS_UNDEFINED, 9, a);

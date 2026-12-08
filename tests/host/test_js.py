@@ -278,6 +278,24 @@ class Limits(unittest.TestCase):
         self.assertNotIn("CATCH-BLOCK-RAN", out)
         self.assertIn("interrupted", out + err)
 
+    def test_interrupt_reaches_the_generic_array_methods(self):
+        # Array.prototype's generic algorithms walk an array-like's length (the script's number, up to 2^53 - 1) outside the
+        # interpreter's loop, and a native callback adds no backward jump: each element access counts towards the interrupt now
+        # (the browser's security review of 2026-12-08, F11: these did not stop in 60 s with a 300 ms limit)
+        ops = ["Array.prototype.indexOf.call({length: 2 ** 53 - 1}, 1)", "Array.prototype.lastIndexOf.call({length: 2 ** 53 - 1}, 1)",
+               "Array.prototype.includes.call({length: 2 ** 53 - 1}, 1)", "Array.prototype.reverse.call({length: 2 ** 53 - 1})",
+               "Array.prototype.copyWithin.call({length: 2 ** 53 - 1}, 0, 1)", "Array.prototype.findLastIndex.call({length: 2 ** 53 - 1}, Boolean)",
+               "Array.prototype.unshift.call({length: 2 ** 32}, 1)", "Array.prototype.sort.call({length: 2 ** 32 - 1})",
+               "Array.prototype.forEach.call({length: 2 ** 53 - 1}, Math.abs)", "new Array(2 ** 32 - 1).join('')"]
+        for op in ops:
+            with self.subTest(op=op):
+                t0 = time.time()
+                rc, out, err = run_js("%s; print('RETURNED')" % op, "--time-limit", "300")
+                self.assertNotIn("RETURNED", out)
+                self.assertIn("interrupted", out + err, (out[-300:], err[-300:]))
+                self.assertNotIn("AddressSanitizer", err)
+                self.assertLess(time.time() - t0, 20)
+
 
 class ProxyAndTypedLimits(unittest.TestCase):
     """Proxies recurse in C and typed arrays take their storage from the heap: both must meet the limits as clean errors."""

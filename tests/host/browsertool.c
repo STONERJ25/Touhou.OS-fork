@@ -18,7 +18,8 @@
  *       selection), value ID (a form control's value), content, scrolly, busy, cursor, html, lock,
  *       and for scripts: js CODE (runs CODE in the page, prints its result), console (the log lines since the last console
  *       command, joined by " | "), run MS (pumps and paints for MS milliseconds of real time: timers fire), pause MS (MS
- *       milliseconds pass with nothing pumped: the loader's threads run ahead of the window), keyup NAME,
+ *       milliseconds pass with nothing pumped: the loader's threads run ahead of the window), pick PATH (the file the next
+ *       click on an <input type=file> chooses), keyup NAME,
  *       noscript (pages opened afterwards run no scripts), elapsed CODE (runs CODE and prints how long it took in ms)
  */
 #include <web.h>
@@ -211,6 +212,15 @@ static int cmd_text(int argc, char **argv) {
 static char g_clip[8192];
 static size_t g_cliplen;
 static void s_invalidate(void *user) { (void)user; }
+
+/* <input type=file>: the session's `pick PATH` names the file the next click on a file input chooses (none: nothing is chosen) */
+static char g_pick[1024];
+static BrCore *g_core;
+static void s_choose_file(void *user, unsigned gen, WebNode *input) {
+    (void)user;
+    if (g_pick[0] && g_core) brc_file_chosen(g_core, gen, input, g_pick);
+    g_pick[0] = 0;
+}
 static void s_clipboard(void *user, const char *text, size_t len) {
     (void)user;
     g_cliplen = len < sizeof g_clip - 1 ? len : sizeof g_clip - 1;
@@ -287,7 +297,7 @@ static bool at_element(BrCore *c, const char *arg, int *x, int *y, const char **
 static int cmd_session(int argc, char **argv) {
     FILE *in = argc > 2 ? fopen(argv[2], "r") : stdin;
     if (!in) { perror(argv[2]); return 1; }
-    BrHost host = { NULL, s_invalidate, s_clipboard };
+    BrHost host = { NULL, s_invalidate, s_clipboard, NULL, NULL, NULL, s_choose_file };
     BrCore *core = NULL;
     int vw = 800, vh = 600, scale = 1;
     char line[4096];
@@ -309,6 +319,7 @@ static int cmd_session(int argc, char **argv) {
         }
         if (!core) {
             core = brc_new(&host, scale);
+            g_core = core;
             if (!core) { printf("error: no core\n"); return 1; }
             brc_set_viewport(core, vw, vh);
         }
@@ -449,6 +460,27 @@ static int cmd_session(int argc, char **argv) {
                 render_now(c);
             }
             printf("run %s\n", arg);
+        }
+        else if (!strcmp(cmd, "netstart")) {                                               /* netstart MODE CRED METHOD|URL|HEADERS|BODY: N.netStart's C checks alone
+                                                                                              (\r \n \t \0 \\ written so, as a page that rewrote the prelude would hand them) */
+            int mode = 0, cred = 1, used = 0;
+            char rest[4096] = "";
+            sscanf(arg, "%d %d %n", &mode, &cred, &used);
+            size_t o = 0;
+            for (const char *q = arg + used; *q && o + 1 < sizeof rest; q++) {
+                if (*q == '\\' && q[1]) { q++; rest[o++] = *q == 'r' ? '\r' : *q == 'n' ? '\n' : *q == 't' ? '\t' : *q == '0' ? '\x01' : *q; }
+                else rest[o++] = *q;
+            }
+            rest[o] = 0;
+            char *f[4] = { rest, NULL, NULL, NULL };
+            for (int k = 1; k < 4; k++) { char *bar = f[k - 1] ? strchr(f[k - 1], '|') : NULL; if (bar) { *bar = 0; f[k] = bar + 1; } }
+            char *r = c->page && c->page->script ? brs_net_test(c->page->script, f[0], f[1] ? f[1] : "", f[2] && *f[2] ? f[2] : NULL, f[3] && *f[3] ? f[3] : NULL, mode, cred) : NULL;
+            printf("netstart %s\n", r ? r : "(no page)");
+            free(r);
+        }
+        else if (!strcmp(cmd, "pick")) {                                                   /* pick PATH: the file the next click on a file input chooses */
+            snprintf(g_pick, sizeof g_pick, "%s", arg);
+            printf("pick %s\n", arg);
         }
         else if (!strcmp(cmd, "pause")) {                                                  /* pause MS: real time passes and nothing is pumped (the loader runs ahead of the window) */
             poll(NULL, 0, atoi(arg));

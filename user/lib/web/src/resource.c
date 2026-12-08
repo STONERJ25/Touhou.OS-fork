@@ -52,7 +52,8 @@ uint32_t res_request(WebDoc *d, WebResourceKind kind, const char *url, WebNode *
     r.user = user;
     uint32_t slot = t->reqs.n;
     if (!r.url || !vec_push(&d->arena, t->reqs, r)) return 0;
-    uint32_t id = l->fetch(l->user, d, url, kind);
+    WebResourceKind asked = kind == WEB_RES_SCRIPT && owner && dom_attr_is(owner, AT_type, "module") ? WEB_RES_MODULE_SCRIPT : kind;
+    uint32_t id = l->fetch(l->user, d, url, asked);
     if (!id) { t->reqs.n = slot; return 0; }
     if (slot < t->reqs.n) t->reqs.v[slot].id = id;
     return id;

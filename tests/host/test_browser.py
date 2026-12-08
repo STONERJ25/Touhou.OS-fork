@@ -52,7 +52,8 @@ def find_cc():
 
 # every source of the libraries the glue stands on: compiled once per change into objects (other agents' code: no -Werror)
 LIBS = ("web", "ttf", "img", "z", "http", "tls", "sshcrypto", "js")
-GLUE = ["fonts.c", "paint.c", "urls.c", "loader.c", "errpage.c", "core.c", "input.c", "forms.c", "script.c", "domapi.c", "net.c", "storage.c"]
+GLUE = ["fonts.c", "paint.c", "urls.c", "loader.c", "errpage.c", "core.c", "input.c", "forms.c", "script.c", "domapi.c", "net.c", "storage.c",
+        "modules.c"]
 
 
 def _compile(cc, flags, src, obj):
@@ -75,8 +76,9 @@ def build(name="browsertool", sanitize=True):
 def _build(name, sanitize):
     OUT.mkdir(parents=True, exist_ok=True)
     cc = find_cc()
-    tag = "" if sanitize else "-fast"
-    base = ["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"] if sanitize else ["-O2", "-g", "-DNDEBUG"]
+    tag = "-fco" if sanitize else "-fast"                 # (the tag names the flags: objects built without float-cast-overflow are not reused)
+    base = (["-O1", "-g", "-fsanitize=address,undefined,float-cast-overflow", "-fno-sanitize-recover=undefined,float-cast-overflow"] if sanitize
+            else ["-O2", "-g", "-DNDEBUG"])               # (float-cast-overflow is not in GCC's "undefined": a page's 1e300 cast to int is UB, review 2026-12-08)
     inc = []
     hostinc = OUT / "inc"                                  # netconn.h alone out of the OS's libc headers (libhttp connects through it): the host's C library stays the C library
     hostinc.mkdir(exist_ok=True)
@@ -128,9 +130,10 @@ def _build(name, sanitize):
 
 
 def env(**extra):
-    # localStorage goes to a folder of the build, never to the home of whoever runs the tests (a test that counts on it names its own)
+    # localStorage goes to a folder of the build, never to the home of whoever runs the tests (a test that counts on it names its own);
+    # cookies are not kept at all unless a test names a file
     e = dict(os.environ, ASAN_OPTIONS="detect_leaks=0:allocator_may_return_null=1", BROWSER_FONT_DIR=str(FONTS),
-             BROWSER_STORAGE_DIR=str(OUT / "storage"))
+             BROWSER_STORAGE_DIR=str(OUT / "storage"), BROWSER_COOKIE_FILE="")
     e.pop("SSL_CERT_FILE", None)
     e.update(extra)
     return e

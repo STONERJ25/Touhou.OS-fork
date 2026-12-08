@@ -177,6 +177,7 @@ typedef struct MatchCtx {
     bool uses_hover;
     WebNode *anchor;                /* :has(): the element the relative selector is anchored to */
     uint8_t anchor_comb;            /* and the leading combinator relating the leftmost compound to it */
+    uint32_t *steps;                /* the steps of one match, what is nested in it included (sel_matches counts them; NULL outside) */
 } MatchCtx;
 bool sel_matches(const Selector *s, WebNode *el, MatchCtx *ctx);
 bool sel_list_matches(const SelList *l, WebNode *el, MatchCtx *ctx);

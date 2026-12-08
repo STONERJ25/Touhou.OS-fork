@@ -488,7 +488,8 @@ EXTRA_LINKS = [(f"{BIN}/sudo", "eiki"), (f"{BIN}/sh", "gapsh"),             # `s
                (f"{BIN}/cc", "mcc"), (f"{BIN}/mld", "mcc"), (f"{BIN}/mar", "mcc"),   # one program, three names (docs/MCC.md)
                (f"{BIN}/make", "mmake"),                                     # mmake under its usual name (docs/SELFHOST.md)
                (f"{BIN}/pc98", "pc98app"),                                   # the PC-98 emulator: `pc98 IMAGE` (docs/PC98_APP.md)
-               (f"{BIN}/fsck.fat", "fsck"), (f"{BIN}/fsck.vfat", "fsck")]   # the FAT file system checker under its usual names (docs/STORAGE.md)
+               (f"{BIN}/fsck.fat", "fsck"), (f"{BIN}/fsck.vfat", "fsck"),   # the FAT file system checker under its usual names (docs/STORAGE.md)
+               *[(f"{BIN}/{n}", "mkfs") for n in ("mkfs.ext4", "mkfs.ext3", "mkfs.ext2", "mke2fs", "mkoutside")]]   # one program, its names (docs/EXT4.md)
 
 
 def build_initrd(user_bins):

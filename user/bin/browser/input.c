@@ -85,6 +85,7 @@ int brc_pointer_move(BrCore *c, int x, int y, unsigned buttons) {
 
 void brc_pointer_down(BrCore *c, int x, int y, int button, int clicks) {
     BrPage *p = c->page;
+    c->user_input_ms = core_mono_ms();                                  /* (what a script needs to open the file dialog) */
     if (!p || !p->doc) return;
     if (p->dd_open) {
         if (!dropdown_pointer(c, p, x, y, 1)) dropdown_close(c, p);       /* a click outside only closes the list */
@@ -247,6 +248,7 @@ void brc_key_up(BrCore *c, uint8_t code, uint8_t mods) {
 
 bool brc_key(BrCore *c, uint8_t code, uint8_t mods, uint32_t ch) {
     BrPage *p = c->page;
+    c->user_input_ms = core_mono_ms();
     if (!p) return false;
     bool ctrl = (mods & MOD_CTRL) != 0, alt = (mods & MOD_ALT) != 0, shift = (mods & MOD_SHIFT) != 0;
     if (p->script && !p->dd_open && !brs_key(p->script, key_target(p), "keydown", code, mods, ch)) return true;   /* a handler took the key */

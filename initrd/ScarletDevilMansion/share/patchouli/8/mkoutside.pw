@@ -1,0 +1,37 @@
+.page mkoutside 8 make the Linux distribution's volume, OUTSIDEWORLD
+
+# SYNOPSIS
+*mkoutside* [*-n*] [*-F*] [*-q*] [*-b* _BLOCKSIZE_] [*-N* _INODES_] [*-i* _BYTES-PER-INODE_] [*-m* _PERCENT_] [*-O* _FEATURE_,...] [*-J* size=_MIB_] _DEVICE_
+
+# DESCRIPTION
+`mkoutside` makes the ext4 volume that the kernel takes as the Linux distribution's own at boot: OUTSIDEWORLD, mounted on `/.boundary/OutsideWorld`, with its `usr`, `var`, `opt`, `srv` and `etc` bound on `/usr`, `/var`, `/opt`, `/srv` and `/etc` (see mount(8) and linuxroot(8)). It is mkfs.ext4(8) with the label OUTSIDEWORLD and the default features (a journal, checksums), after a check that the kernel will take the partition:
+
+- _DEVICE_ is a partition of a disk with a GPT partition table (never a whole disk);
+- the disk is internal (virtio, SATA, NVMe), not a USB stick;
+- the partition's GPT type is "Linux filesystem data" (0FC63DAF-8483-4772-8E79-3D69D8477DE4);
+- its GPT name is OUTSIDEWORLD.
+
+Each one that does not hold is said, and nothing is written. **mkoutside never changes a partition table**: making, naming and typing the partition is a step of its own (on the Dell it is phase 5 of the unified root, with the owner). The rules of mkfs.ext4(8) apply as well: root only, not mounted, the kernel's write rules (`blk.ro`, `blk.rw=`), and the device's name typed back unless `-F`. When another volume labelled OUTSIDEWORLD exists already, it says so: the kernel uses the first one it finds.
+
+The kernel looks for the volume when it starts, so the new one is taken at the next start (`reboot`). The kernel's log then says "the Outside World is on vda2".
+
+Under `blk.ro` (an installed system's command line) an internal disk is read-only, and so the kernel can neither let mkoutside write the partition nor mount the volume read-write at boot, unless `blk.rw=` names the partition by its own GPT GUID. `mkoutside -n` says that GUID, and a refusal of a read-only partition names the whole word to add to `cmdline.txt` on the EFI partition (`blk.rw=` takes several GUIDs, separated by commas).
+
+# OPTIONS
+@ *-n*
+    Check the partition and say what would be made; write nothing.
+@ *-F*
+    Do not ask for the device's name.
+@ *-q*, *-b*, *-N*, *-i*, *-m*, *-O*, *-J*
+    As for mkfs.ext4(8). `-L` and `-t` are not taken: the volume is always ext4 and labelled OUTSIDEWORLD.
+
+# EXAMPLES
+    mkoutside -n /dev/nvme0n1p5      # check it, write nothing
+    mkoutside /dev/nvme0n1p5         # asks for "nvme0n1p5"
+    reboot
+
+# EXIT STATUS
+0 when the volume was made (or, with `-n`, could be); 1 when the partition is not one the kernel would take, or for any reason mkfs.ext4(8) refuses; 2 for a usage error.
+
+# SEE ALSO
+mkfs.ext4(8), mount(8), linuxroot(8), install(1)

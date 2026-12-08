@@ -43,6 +43,8 @@ enum {
     HTTP_E_CALLBACK = -111,     /* a callback asked to stop */
     HTTP_E_UNSUPPORTED = -112,  /* a transfer coding other than chunked */
     HTTP_E_NOMEM = -113,
+    HTTP_E_REQUEST = -114,      /* the request cannot be sent as asked: header fields too long or malformed, a method that is
+                                   not a token (it is refused whole, never cut) */
 };
 
 /* ---- URLs ---- */
@@ -129,6 +131,25 @@ typedef struct HttpCookieContext {
 } HttpCookieContext;
 void http_jar_set_ctx(HttpCookieJar *j, const HttpUrl *from, const char *set_cookie, int64_t now, const HttpCookieContext *c);
 int  http_jar_header_ctx(HttpCookieJar *j, const HttpUrl *to, int64_t now, const HttpCookieContext *c, char *buf, size_t cap);
+/* A cookie as the jar keeps it, for a caller that saves the jar and reads it back (the browser's cookie file). */
+enum { HTTP_SAMESITE_DEFAULT = 0, HTTP_SAMESITE_NONE, HTTP_SAMESITE_LAX, HTTP_SAMESITE_STRICT };
+typedef struct HttpCookie {
+    char name[256];
+    char value[4096];
+    char domain[HTTP_MAX_HOST];
+    char path[1024];
+    int host_only, secure, http_only, same_site;
+    int64_t expires;            /* seconds since 1970; 0: a session cookie (it ends with the program) */
+    uint64_t order;             /* creation order (kept for the Cookie header's order) */
+} HttpCookie;
+int  http_jar_get(const HttpCookieJar *j, int i, HttpCookie *out);   /* the i-th cookie, i < http_jar_count; 0 past the end */
+/* Puts back a cookie that was kept (the order of the calls is the creation order); an expired or malformed one is dropped. */
+void http_jar_put(HttpCookieJar *j, const HttpCookie *c, int64_t now);
+uint64_t http_jar_changes(const HttpCookieJar *j);   /* counts every change: a caller that saves the jar saves when it moved */
+/* Whether a domain (lowercase; one trailing dot is ignored) is a public suffix: a single label ("com"), or one of a short built-in
+ * list of the common suffixes under which anyone may register ("co.uk", "com.au", "github.io"...; not the whole Public Suffix
+ * List). No cookie may name one as its Domain (RFC 6265 5.3 step 5), and a site is one label more (the browser's SameSite). */
+int http_public_suffix(const char *domain);
 
 /* ---- fetching ---- */
 typedef struct HttpResult HttpResult;
@@ -164,8 +185,12 @@ typedef struct HttpOptions {
     size_t body_len;
     /* Called before each request, the first and every redirect's, with the URL it goes to: the caller may append header lines
      * ("Name: value\r\n") to extra, which holds cap bytes and already has extra_headers (and the jar's Cookie line). The browser
-     * adds its own cookies and the Origin header there, and learns which URL the Set-Cookie fields that follow came from. */
-    void (*on_request)(void *ctx, const HttpUrl *url, const char *method, char *extra, size_t cap);
+     * adds its own cookies and the Origin header there, and learns which URL the Set-Cookie fields that follow came from. A nonzero
+     * return stops the fetch before the request is sent (HTTP_E_CALLBACK): what a line that must go does not fit, or a redirect
+     * the caller will not follow (the browser's CORS preflight across origins). Every field line, the caller's and the callback's,
+     * is checked (a token name, no CR, LF or NUL in the value); a request whose fields do not fit or are malformed is refused
+     * whole (HTTP_E_REQUEST), never cut: a cut header block would end in the body. */
+    int (*on_request)(void *ctx, const HttpUrl *url, const char *method, char *extra, size_t cap);
 } HttpOptions;
 
 struct HttpResult {

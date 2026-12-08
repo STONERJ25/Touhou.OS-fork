@@ -546,6 +546,57 @@ def browser_net_fetch_cookies_and_storage():
         site.close()
 
 
+NEXT_DEMO = """<!doctype html><html><head><meta charset="utf-8"><title>Next demo</title>
+<style>body{margin:0} #box{position:absolute;left:300px;top:20px;width:100px;height:100px;background:#c8102e}
+#login{position:absolute;left:20px;top:20px;width:160px;height:40px}</style>
+<script type="importmap">{"imports": {"greet": "/greet.js"}}</script>
+<script type="module">
+import greet from "greet";
+document.getElementById("box").style.background = "#00aa00";
+console.log("module " + greet + " cookies=" + document.cookie);
+document.getElementById("login").addEventListener("click", function () {
+  fetch("/api/login", {method: "POST", body: "user=marisa"}).then(function (r) { return r.json(); }).then(function (j) { location.href = j.next; });
+});
+</script></head><body><button id="login">Sign in</button><div id="box"></div></body></html>"""
+
+HOME_DEMO = """<!doctype html><html><head><meta charset="utf-8"><title>Home demo</title></head><body>
+<script>history.pushState({step: 1}, "", "/home/inside"); console.log("home " + document.cookie + " at " + location.pathname);</script></body></html>"""
+
+
+@test
+def browser_modules_navigation_and_kept_cookies():
+    """the next round: a page's module (with an import map) turns its box green; signing in with fetch sets a cookie that lasts and
+    location.href goes home, where pushState changes the address; after quitting and starting the browser again the cookie comes
+    back from ~/.config/kyouko/cookies.txt"""
+    import test_browser_net as tbn
+    routes = {
+        "/next.html": lambda s: (200, [("Content-Type", "text/html; charset=utf-8")], NEXT_DEMO.encode()),
+        "/greet.js": lambda s: (200, [("Content-Type", "text/javascript")], b'export default "hello";\n'),
+        "/api/login": lambda s: tbn.as_json({"next": "/home"}, [("Set-Cookie", "kept=yes; Max-Age=3600; Path=/")]),
+        "/home": lambda s: (200, [("Content-Type", "text/html; charset=utf-8")], HOME_DEMO.encode()),
+    }
+    site = tbn.Site(routes, "127.0.0.1")
+    base = "http://10.0.2.2:%d" % site.httpd.server_address[1]
+    try:
+        with guest("t-browser-next") as (vm, g):
+            g.sh("rm -f ~/.config/kyouko/cookies.txt", timeout=30)
+            start_browser(g, base + "/next.html")
+            wait_log(g, r"browser: console log: module hello cookies=", what="(the module did not run)")
+            assert wait_pixel(g, 350, 70, GREEN), "the module did not change the page"
+            g.shot("module")
+            click_until(g, VIEW[0] + 100, VIEW[1] + 40, logged(g, r"browser: console log: home kept=yes at /home/inside"))
+            wait_log(g, r"browser: console log: home kept=yes at /home/inside", what="(signing in did not lead home with the cookie)")
+            g.key("q", ctrl=True)                                                       # quit, and start again: the cookie is on disk
+            time.sleep(2)
+            text = g.sh("cat ~/.config/kyouko/cookies.txt", timeout=30)
+            assert "\tkept\tyes" in text, text
+            start_browser(g, base + "/home")
+            wait_log(g, r"browser: console log: home kept=yes at /home/inside", what="(the cookie did not survive a restart of the browser)")
+            print("kept: " + text.strip().splitlines()[-1][:120])
+    finally:
+        site.close()
+
+
 @test
 def browser_https_and_the_certificate_check():
     """https with a certificate the guest trusts, and the refusal (an error page, nothing of the server's page) with roots that do not

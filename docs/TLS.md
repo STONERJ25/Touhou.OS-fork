@@ -165,7 +165,10 @@ else fprintf(stderr, "%s\n", r.error_text);
   cookies when given a jar, inflates gzip/deflate bodies, and streams the final body to `on_body`. Callbacks for -v style
   reporting: `on_status`, `on_header`, `on_event`, `on_tls` (each connection's `TlsInfo`, also for a refused certificate);
   `on_request` may add header lines just before each request goes, redirects included (the browser puts its cookies and
-  `Origin` there).
+  `Origin` there), and stops the request by returning nonzero (`HTTP_E_CALLBACK`: the browser's preflighted requests may not be
+  redirected to another origin). Since 2026-12-08 the method must be a token and every field line, the caller's and the callback's,
+  is checked (a token name, no CR, LF or NUL in the value); a request whose fields do not fit the 12 000 bytes or are malformed is
+  refused whole (`HTTP_E_REQUEST`), never cut: a cut header block ended in the body (the browser's security review, F4).
 * **The parser is usable alone** (the browser's case): `http_parser_init(&p, &callbacks, HTTP_DECODE)`, then
   `http_parser_feed(&p, bytes, n, &used)` with whatever the socket gave (any split), `http_parser_eof(&p)` when the connection
   ends. It never touches a socket, so it sits on a non-blocking `TlsConn` as easily as on a plain one. Framing follows RFC 9112
@@ -174,12 +177,18 @@ else fprintf(stderr, "%s\n", r.error_text);
   are skipped. An obsolete folded header line is joined to the one before. Limits: lines and fields of 8 KiB (raised from 4 KiB for fields on 2026-11-03: Wikipedia sends a 4.5 KiB Content-Security-Policy), 64 KiB and
   256 fields of header; every number is checked for overflow.
 * `http_url_parse` / `http_url_resolve` / `http_url_format`, `http_request_build`: the pieces `http_get` is made of.
-* The cookie jar (`http_jar_*`) is RFC 6265 without the public suffix list (a Domain attribute without a dot is refused, so
-  `com` is stopped but `co.uk` is not), in memory, at most 600 cookies (50 per domain, 4096 bytes of name and value), with
+* The cookie jar (`http_jar_*`) is RFC 6265 with a short list of public suffixes (`http_public_suffix`: the top-level domains,
+  `co.uk`, `com.au`, `github.io` and about 170 more, not the whole Public Suffix List; a Domain attribute naming one is refused
+  unless it is the host itself, whose cookie is then host-only; one trailing dot is ignored, so `com.` is `com`), in memory, at
+  most 600 cookies (50 per domain, 4096 bytes of name and value; a script's or an insecure origin's cookie never evicts an
+  HttpOnly or a Secure one to make room), with
   the rules browsers took from its successor draft (RFC 6265bis): `SameSite`, the `__Secure-` and `__Host-` prefixes, no
   `Secure` cookie set or overwritten from an insecure origin. `http_jar_set_ctx` and `http_jar_header_ctx` take an
   `HttpCookieContext` saying who asks (a page's script, which never sees or sets an HttpOnly cookie; a cross-site request; a
-  top-level GET); the plain calls are the HTTP API, same-site. Since 2026-12-01 the browser uses one jar behind a lock.
+  top-level GET); the plain calls are the HTTP API, same-site. Since 2026-12-01 the browser uses one jar behind a lock. Since
+  2026-12-08 an expiry is at most 400 days away (6265bis 5.6.1), and a program keeps the jar across runs with the public
+  `HttpCookie`, `http_jar_get` and `http_jar_put` (in creation order), `http_jar_changes` saying when there is something new to
+  keep (the browser's `~/.config/kyouko/cookies.txt`, docs/BROWSER.md).
 
 ### Truncation
 

@@ -48,7 +48,9 @@ the rectangle's corner (the viewport).
   ascent 3/4): at 16 px it measures like the 8x16 bitmap font, which is what the tests use.
 - **WebLoader** (`fetch`, `cancel`): stylesheets (`<link>`, `@import`), images, scripts (only with a script host). The
   engine resolves URLs (document URL, `<base href>`) and asks for absolute ones; the embedder answers with
-  `web_doc_resource_done`, possibly from inside `fetch`.
+  `web_doc_resource_done`, possibly from inside `fetch`. A `<script type=module src>` is asked for as `WEB_RES_MODULE_SCRIPT`
+  (since 2026-12-08: HTML fetches modules in mode cors and runs only a JavaScript MIME type; the answer is a script's).
+  `web_node_clone` copies a deep tree without recursion (a script can build one far deeper than the C stack).
 - **WebImageDecoder** (`probe`, `decode`, `release`): `probe` gives the intrinsic size when bytes arrive (layout needs
   it), `decode` runs the first time an image is painted. `web_image_libimg()` (imgadapt.c) is the decoder on
   `user/lib/img`; its handles are `const Image *`.
@@ -70,7 +72,9 @@ script engine and are skipped). Parse errors are recorded with WHATWG codes and 
 
 **CSS**: Syntax 3 tokenizer and parser; `@media` (Media Queries 4 with ranges, nested), `@import` (through the loader,
 depth-limited), `@supports`; selectors 3 plus `:is/:not/:where/:has` (relative selectors), attribute selectors with
-`i`/`s`, `::before/::after/::marker/::placeholder`; specificity; the cascade with origins, `!important`, inheritance,
+`i`/`s`, `::before/::after/::marker/::placeholder` (matched right to left with the usual statuses, so a descendant step that finds
+nothing ends the search instead of backtracking over every ancestor, and with a limit of 200 000 steps per match for nested
+`:has()`; since 2026-12-08, the browser's security review F11); specificity; the cascade with origins, `!important`, inheritance,
 `initial/inherit/unset/revert`; custom properties and `var()` with fallbacks and cycle detection; `calc()`, `min()`,
 `max()`, `clamp()`; units px, em, rem, ex, ch, vw, vh, vmin, vmax, %; named, hex, rgb(a), hsl(a) colours; the common
 properties (box model, fonts, text, backgrounds, borders, outlines, lists, positioning, flex, grid, tables, overflow,

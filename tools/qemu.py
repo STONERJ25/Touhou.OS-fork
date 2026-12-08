@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """QEMU launcher and scripted test harness for Gensokyo.
 
-  python tools/qemu.py run  [--cmdline TEXT] [--mem 512M] [--net] [--no-disk]   interactive window + serial on stdio
-  python tools/qemu.py boot [--until REGEX] [--keys TEXT] [--shot PNG] ...       headless boot, print serial, exit
+  python tools/qemu.py run  [--cmdline TEXT] [--mem 512M] [--net] [--no-disk] [--smp N]   interactive window + serial on stdio
+  python tools/qemu.py boot [--until REGEX] [--keys TEXT] [--shot PNG] ...                 headless boot, print serial, exit
+
+The guest has one processor unless --smp N, Qemu(smp=N) or TOUHOU_SMP=N says otherwise (docs/SMP.md).
 
 As a library (tests/*.py):
   from qemu import Qemu
@@ -193,10 +195,13 @@ def char_to_key(ch):
 class Qemu:
     def __init__(self, cmdline="", mem="512M", display="none", disk=None, net=False, no_reboot=True,
                  trace_int=False, extra=(), esp=None, name="vm", video=None, headless_serial=True,
-                 boot_image=None, boot_bus="usb", audio=None, audio_path=None, sounds=False, hostfwd=(), netdev_opts=""):
+                 boot_image=None, boot_bus="usb", audio=None, audio_path=None, sounds=False, hostfwd=(), netdev_opts="", smp=None):
         # audio: None (no sound hardware), "hda" / "hda-output" (Intel HDA + output-only codec), "hda-duplex", "hda-micro", "hda-nocodec", "ac97".
         # The sound card plays into a WAV file (audio_path, default build/<name>-audio.wav) that is complete once stop() ran.
         # sounds: system sounds (login chime...) are switched off with "nosounds" on the command line unless a test wants them.
+        # smp: the guest's processors (QEMU -smp; one host thread each under TCG). None = TOUHOU_SMP from the environment, else 1: TOUHOU_SMP=4 runs any group
+        # of tests with three more processors started and parked (docs/SMP.md, "State").
+        self.smp = int(smp if smp is not None else (os.environ.get("TOUHOU_SMP") or 1))
         self.cmdline, self.mem, self.display = cmdline, mem, display
         self.audio, self.sounds = audio, sounds
         self.audio_path = Path(audio_path) if audio_path else BUILD / f"{name_safe(name)}-audio.wav"
@@ -278,7 +283,7 @@ class Qemu:
 
     def _args(self, vars_copy, serial_port, qmp_port):
         a = [str(QEMU),
-             "-machine", "q35", "-cpu", os.environ.get("TOUHOU_CPU", "max"), "-m", self.mem, "-smp", "1",    # TOUHOU_CPU=Skylake-Client-noTSX-IBRS: closer to an i5-7500
+             "-machine", "q35", "-cpu", os.environ.get("TOUHOU_CPU", "max"), "-m", self.mem, "-smp", str(self.smp),    # TOUHOU_CPU=Skylake-Client-noTSX-IBRS: closer to an i5-7500
              "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={OVMF_CODE}",
              "-drive", f"if=pflash,format=raw,unit=1,file={vars_copy}",
              *self._boot_drive_args(),
@@ -554,7 +559,7 @@ def cmd_run(args):
     (esp / "cmdline.txt").write_text(cmdline.strip() + "\n")
     disk = None if args.no_disk else (BUILD / "disk.img")
     q = Qemu(cmdline=args.cmdline, mem=args.mem, display=args.display, disk=disk if disk and disk.exists() else None,
-             net=args.net, no_reboot=False, name="run")
+             net=args.net, no_reboot=False, name="run", smp=args.smp)
     a = q._args(vars_copy, None, None)
     a += ["-serial", "stdio"]
     print("qemu:", " ".join(a))
@@ -571,7 +576,7 @@ def cmd_run(args):
 def cmd_boot(args):
     disk = None if args.no_disk else (BUILD / "disk.img")
     with Qemu(cmdline=args.cmdline, mem=args.mem, display="none", disk=disk if disk and disk.exists() else None,
-              net=args.net, trace_int=args.trace_int, video=args.video) as vm:
+              net=args.net, trace_int=args.trace_int, video=args.video, smp=args.smp) as vm:
         status = 0
         try:
             if args.until:
@@ -618,6 +623,7 @@ def main():
         p.add_argument("--net", action="store_true")
         p.add_argument("--no-disk", action="store_true")
         p.add_argument("--video", help="WxH requested from the firmware, e.g. 1280x800")
+        p.add_argument("--smp", type=int, default=None, help="processors (QEMU -smp); default TOUHOU_SMP or 1")
         p.set_defaults(fn=fn)
         if name == "run":
             p.add_argument("--display", help="QEMU -display value (default: QEMU's own default)")

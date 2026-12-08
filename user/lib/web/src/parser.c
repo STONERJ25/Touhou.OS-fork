@@ -73,6 +73,16 @@ void web_doc_free(WebDoc *d) {
 int web_doc_status(const WebDoc *d) { return d->budget.exceeded ? WEB_E_NOMEM : d->status; }
 const char *web_doc_url(const WebDoc *d) { return d->url; }
 const char *web_doc_base_url(const WebDoc *d) { return d->base_url; }
+
+int web_doc_set_url(WebDoc *d, const char *url) {
+    if (!d || !url || !*url) return WEB_E_ARG;
+    if (!strcmp(d->url, url)) return WEB_OK;
+    char *u = wa_strdup(&d->arena, url);
+    if (!u) return WEB_E_NOMEM;
+    if (d->base_url == d->url) d->base_url = u;                         /* no <base href>: the base is the document's URL */
+    d->url = u;
+    return WEB_OK;
+}
 const char *web_doc_charset(const WebDoc *d) { return d->charset; }
 int web_doc_quirks(const WebDoc *d) { return d->quirks; }
 WebNode *web_doc_root(WebDoc *d) { return d->root; }

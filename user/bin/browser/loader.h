@@ -27,7 +27,7 @@
 
 typedef struct BrLoader BrLoader;
 
-typedef enum { BR_F_MAIN = 0, BR_F_STYLE, BR_F_IMAGE, BR_F_SCRIPT, BR_F_OTHER, BR_F_FETCH } BrFetchKind;   /* FETCH: a page's fetch() or XMLHttpRequest */
+typedef enum { BR_F_MAIN = 0, BR_F_STYLE, BR_F_IMAGE, BR_F_SCRIPT, BR_F_OTHER, BR_F_FETCH, BR_F_MODULE } BrFetchKind;   /* FETCH: a page's fetch() or XMLHttpRequest; MODULE: a module script (mode cors) */
 
 /* What a request carries beyond its URL (a page's fetch and XMLHttpRequest; the browser's own requests take the defaults of
  * brl_start: GET, cookies, same-site). */
@@ -39,6 +39,8 @@ typedef struct BrRequest {
     const char *origin;              /* sent as the Origin header when not NULL */
     const char *cors_origin;         /* a page's request in mode cors: sent as the Origin header at every request, redirects
                                       * included, whose URL is of another origin (Fetch 3.1, "append a request Origin header") */
+    const char *stay_origin;         /* every request, redirects included, must go to this origin: a redirect elsewhere is not
+                                      * followed (a request that needs a CORS preflight, or mode same-origin; review F5) */
     bool cookies;                    /* send the jar's cookies and keep the Set-Cookie fields of the answers (credentials) */
     const char *cookie_origin;       /* with cookies: only while the request's URL is of this origin (credentials "same-origin":
                                       * a redirect to another origin goes on without them) */
@@ -90,9 +92,17 @@ char *brl_take_headers(BrLoader *l, uint32_t id);
  * and a cookie a script sets (it cannot see or set HttpOnly ones). */
 char *brl_cookie_get(BrLoader *l, const char *url);
 void brl_cookie_set(BrLoader *l, const char *url, const char *cookie);
+/* The cookie file (loader.c says the format and why): the cookies read back (bad: lines that were not cookies), written (false
+ * when it could not be), and a number that moves whenever the jar changes. */
+int  brl_cookies_load(BrLoader *l, const char *path, int *bad);
+bool brl_cookies_save(BrLoader *l, const char *path);
+uint64_t brl_cookies_changes(BrLoader *l);
 void brl_cancel_gen(BrLoader *l, unsigned gen);     /* stops every fetch of that generation; they report nothing more */
 bool brl_next_event(BrLoader *l, BrEvent *ev);
 bool brl_result(BrLoader *l, uint32_t id, BrResult *out);       /* a copy of what is known so far */
+/* Waits (on the calling thread, at most timeout_ms) until the fetch has finished; true when it has. Its events stay queued:
+ * release it after taking its data so that nobody handles it twice. Only for what cannot wait for the event loop (import()). */
+bool brl_wait(BrLoader *l, uint32_t id, int timeout_ms);
 uint8_t *brl_take_data(BrLoader *l, uint32_t id, size_t *len);  /* the bytes that arrived since the last call (malloc'd, free it); NULL when none */
 void brl_release(BrLoader *l, uint32_t id);         /* done with a fetch (after DONE; before, it is cancelled) */
 int brl_active(BrLoader *l);                        /* fetches not yet released, queued or running */

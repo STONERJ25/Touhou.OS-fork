@@ -67,14 +67,37 @@ static void host_log(void *user, int level, const char *line) {
     fflush(stdout);
 }
 
+/* A dialog's title names the page's origin, which the page cannot choose (its <title> it can: a page titled "Kyouko's browser"
+ * spoke as the browser; review F16), and its text is cut to 20 lines and 1000 bytes */
+static void dialog_title(Browser *b, const char *verb, char *out, size_t cap) {
+    char origin[300];
+    const char *url = b->core->page ? b->core->page->url : "";
+    if (!br_origin(url, origin, sizeof origin)) snprintf(origin, sizeof origin, "%s", br_url_kind(url) == BR_URL_FILE ? "A local file" : "This page");
+    snprintf(out, cap, "%.200s %s", origin, verb);
+}
+
+static char *dialog_text(const char *text) {
+    size_t n = 0;
+    int lines = 0;
+    while (text[n] && n < 1000 && lines < 20) { if (text[n] == '\n') lines++; n++; }
+    while (n && ((unsigned char)text[n] & 0xC0) == 0x80 && text[n]) n--;   /* (at a character's start) */
+    char *t = malloc(n + 8);
+    if (!t) return NULL;
+    memcpy(t, text, n);
+    strcpy(t + n, text[n] ? " ..." : "");
+    return t;
+}
+
 /* alert(): a dialog of its own (k_messagebox runs until it is closed, so the page's script waits, as the standard says); the
  * second button stops the page's dialogs, as browsers offer */
 static int host_alert(void *user, const char *text) {
     Browser *b = user;
     static const char *const buttons[] = { "OK", "No more dialogs" };
-    char title[200];
-    snprintf(title, sizeof title, "%.150s says", brc_title(b->core));
-    int r = k_messagebox(kapp_display(b->app), title, text, KI_INFO, buttons, 2);
+    char title[400];
+    dialog_title(b, "says", title, sizeof title);
+    char *t = dialog_text(text);
+    int r = k_messagebox(kapp_display(b->app), title, t ? t : "", KI_INFO, buttons, 2);
+    free(t);
     kapp_redraw(b->app);
     return r == 1;
 }
@@ -82,9 +105,11 @@ static int host_alert(void *user, const char *text) {
 static int host_confirm(void *user, const char *text) {
     Browser *b = user;
     static const char *const buttons[] = { "OK", "Cancel", "No more dialogs" };
-    char title[200];
-    snprintf(title, sizeof title, "%.150s asks", brc_title(b->core));
-    int r = k_messagebox(kapp_display(b->app), title, text, KI_QUESTION, buttons, 3);
+    char title[400];
+    dialog_title(b, "asks", title, sizeof title);
+    char *t = dialog_text(text);
+    int r = k_messagebox(kapp_display(b->app), title, t ? t : "", KI_QUESTION, buttons, 3);
+    free(t);
     kapp_redraw(b->app);
     return r == 0 ? 1 : r == 2 ? 2 : 0;                                       /* Enter is OK; Esc and closing the box are Cancel */
 }
@@ -251,6 +276,23 @@ static void draw_findbar(KUI *ui, KRect r) {
 static void cb_open_file(const char *path, void *user) {
     (void)user;
     if (path && *path) brc_go(B.core, path);
+}
+
+/* <input type=file>: the toolkit's file dialog; the core forgets the answer if the page changed meanwhile */
+static unsigned g_pick_gen;
+static WebNode *g_pick_input;
+
+static void cb_pick_file(const char *path, void *user) {
+    (void)user;
+    if (path && *path) brc_file_chosen(B.core, g_pick_gen, g_pick_input, path);
+    kapp_redraw(B.app);
+}
+
+static void host_choose_file(void *user, unsigned gen, WebNode *input) {
+    (void)user;
+    g_pick_gen = gen;
+    g_pick_input = input;
+    k_file_dialog(B.app, 0, "Choose a file to send", getenv("HOME") ? getenv("HOME") : "/", NULL, cb_pick_file, NULL);
 }
 
 static void cmd_about(void) {
@@ -442,7 +484,7 @@ int main(int argc, char **argv) {
     if (!app) return 1;
     B.app = app;
     B.scale = kapp_scale(app);
-    BrHost host = { &B, host_invalidate, host_clipboard, host_log, host_alert, host_confirm };
+    BrHost host = { &B, host_invalidate, host_clipboard, host_log, host_alert, host_confirm, host_choose_file };
     B.core = brc_new(&host, B.scale);
     if (!B.core) { fprintf(stderr, "browser: out of memory\n"); return 1; }
     if (no_js) brc_set_scripting(B.core, false);

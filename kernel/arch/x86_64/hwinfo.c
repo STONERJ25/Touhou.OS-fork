@@ -4,7 +4,8 @@
  *   /proc/hwinfo   what the firmware told the loader (UEFI vendor and revision, Secure Boot, the graphics modes offered), the memory
  *                  map by type, the TSC rate, the ACPI tables with their OEM ids and the MADT summary, the interrupt set-up, and which
  *                  well-known devices the AML mentions (found by looking at the bytes, not by running anything)
- *   /proc/pcicaps  per PCI function: MSI and MSI-X capabilities and the PCIe link (speed and width, negotiated and possible)
+ *   /proc/pcicaps  per PCI function: MSI and MSI-X capabilities and the PCIe link (speed and width, negotiated and possible) on one line, then
+ *                  every capability of its list on lines of their own, starting with a tab (what `lspci -v` and `-vv` print)
  *
  * Everything the firmware leaves in memory that the page allocator later takes back (the ACPI tables are often in such memory) is read
  * once, early, by hwinfo_early(), called from kmain() right after acpi_init(); the text is generated from those records on every read.
@@ -22,6 +23,7 @@
 #include "cpuinfo.h"
 #include "irq.h"
 #include "vfs.h"
+#include "smp.h"
 
 /* ------------------------------------------------------------------ output */
 
@@ -54,7 +56,7 @@ static struct {
     AcpiTab tab[MAX_TAB];
     bool have_madt;
     u32  lapic_addr, madt_flags;
-    int  lapic_total, lapic_enabled, x2apic_total, x2apic_enabled, nmi;
+    int  lapic_total, lapic_enabled, lapic_slots, x2apic_total, x2apic_enabled, x2apic_slots, nmi;
     int  nioapic;
     struct { u8 id; u32 addr, gsi; } ioapic[MAX_IOAPIC];
     int  nover;                             /* overrides in the table */
@@ -125,7 +127,7 @@ static void parse_madt(const u8 *t) {
         u8 type = e[0], elen = e[1];
         if (elen < 2 || off + elen > len) break;
         switch (type) {
-        case 0:  if (elen >= 8) { H.lapic_total++; if (rd32(e + 4) & 3) H.lapic_enabled++; } break;      /* bit 0 enabled, bit 1 online capable */
+        case 0:  if (elen >= 8) { H.lapic_total++; if (rd32(e + 4) & 1) H.lapic_enabled++; else if (rd32(e + 4) & 2) H.lapic_slots++; } break;  /* bit 0 enabled, bit 1 online capable */
         case 1:  if (elen >= 12 && H.nioapic < MAX_IOAPIC) { H.ioapic[H.nioapic].id = e[2]; H.ioapic[H.nioapic].addr = rd32(e + 4); H.ioapic[H.nioapic].gsi = rd32(e + 8); H.nioapic++; } break;
         case 2:  if (elen >= 10) {
                      if (H.nover < MAX_OVER) { H.over[H.nover].bus = e[2]; H.over[H.nover].src = e[3]; H.over[H.nover].gsi = rd32(e + 4); H.over[H.nover].flags = rd16(e + 8); }
@@ -133,7 +135,7 @@ static void parse_madt(const u8 *t) {
                  }
                  break;
         case 3: case 4: H.nmi++; break;
-        case 9:  if (elen >= 16) { H.x2apic_total++; if (rd32(e + 8) & 3) H.x2apic_enabled++; } break;
+        case 9:  if (elen >= 16) { H.x2apic_total++; if (rd32(e + 8) & 1) H.x2apic_enabled++; else if (rd32(e + 8) & 2) H.x2apic_slots++; } break;
         default: break;
         }
         off += elen;
@@ -296,8 +298,8 @@ static void hw_acpi(Sink *s) {
     if (!H.have_madt) { put(s, "acpi.madt: not present\n"); return; }
     put(s, "acpi.madt.lapic_address: %#x\n", H.lapic_addr);
     put(s, "acpi.madt.pcat_compat: %s\n", (H.madt_flags & 1) ? "yes (dual 8259 present)" : "no");
-    put(s, "acpi.madt.lapics: %d (%d enabled)\n", H.lapic_total, H.lapic_enabled);
-    if (H.x2apic_total) put(s, "acpi.madt.x2apics: %d (%d enabled)\n", H.x2apic_total, H.x2apic_enabled);
+    put(s, "acpi.madt.lapics: %d (%d enabled%s)\n", H.lapic_total, H.lapic_enabled, H.lapic_slots ? ", the rest hot-plug slots" : "");
+    if (H.x2apic_total) put(s, "acpi.madt.x2apics: %d (%d enabled%s)\n", H.x2apic_total, H.x2apic_enabled, H.x2apic_slots ? ", the rest hot-plug slots" : "");
     put(s, "acpi.madt.nmi: %d\n", H.nmi);
     put(s, "acpi.madt.ioapics: %d\n", H.nioapic);
     for (int i = 0; i < H.nioapic; i++) put(s, "acpi.madt.ioapic.%d: id %u at %#x, interrupts from %u\n", i, H.ioapic[i].id, H.ioapic[i].addr, H.ioapic[i].gsi);
@@ -311,14 +313,14 @@ static void hw_acpi(Sink *s) {
 }
 
 static void hw_interrupts(Sink *s) {
-    /* What the kernel does today (kernel/arch/x86_64/irq.c, lapic.c, docs/HARDWARE_AUDIT.md C10): the 8259 pair is the interrupt controller,
-     * reached through the local APIC's virtual wire; every I/O APIC input is masked at start-up; devices are polled; one processor runs.
-     * Change these lines when MSI, I/O APIC routing or SMP arrive. */
+    /* What the kernel does today (kernel/arch/x86_64/irq.c, lapic.c, smp.c, docs/HARDWARE_AUDIT.md C10, docs/SMP.md): the 8259 pair is the interrupt
+     * controller, reached through the boot processor's local APIC virtual wire; every I/O APIC input is masked at start-up; devices are polled; the
+     * other processors are started and parked (SMP phase A). Change these lines when MSI, I/O APIC routing or a scheduler on every processor arrive. */
     put(s, "interrupts.controller: 8259 PIC through the local APIC virtual wire (LINT0 ExtINT)\n");
     u32 addrs[MAX_IOAPIC];
     put(s, "interrupts.ioapics: %d found, every input masked, none routed\n", acpi_ioapics(addrs, MAX_IOAPIC));
-    put(s, "interrupts.msi: not used (devices are polled)\n");
-    put(s, "interrupts.processors: %d in the MADT, only the boot processor is used\n", acpi_cpu_count());
+    put(s, "interrupts.msi: not used (devices are polled; /proc/pcicaps lists what each device offers)\n");
+    put(s, "interrupts.processors: %d in the MADT, %d parked beside the boot processor, which runs everything (/proc/cpus)\n", acpi_cpu_count(), smp_parked_count());
 }
 
 static size_t gen_hwinfo(char *buf, size_t cap) {
@@ -348,6 +350,79 @@ static void put_link(Sink *s, const char *key, unsigned speed, unsigned width) {
     else put(s, " %s=-", key);
 }
 
+static char pm_bit(u32 v, int bit) { return (v >> bit) & 1 ? '+' : '-'; }
+
+/*
+ * Every capability in the function's standard list (PCI Local Bus 3.0 6.7: present when status bit 4 is set, the first pointer at 34h, each entry
+ * an id and the next pointer; only 00h-FFh, which the 0xCF8/0xCFC mechanism reaches: the PCIe extended capabilities from 100h on need ECAM), one
+ * line each in the words of `lspci -v` (tab, "Capabilities: [offset] ..."), and lines with two tabs for the details `lspci -vv` adds. Decoded from
+ * the layouts of PCI Local Bus 3.0 (power management 01h, its PMC and PMCSR at +2 and +4; MSI 05h, message control at +2: enable bit 0, vectors asked
+ * 3:1 and granted 6:4 as powers of two, 64-bit address bit 7, per-vector masking bit 8; the bridge's subsystem ids 0Dh; vendor specific 09h) and the
+ * PCI Express base specification (10h: version 3:0 and port type 7:4 at +2, the device capabilities at +4, the link capabilities at +0Ch and its
+ * status at +12h for functions that have a link; MSI-X 11h: table size - 1 in 10:0, function mask bit 14 and enable bit 15 at +2, the table's and
+ * the pending bits' BAR (2:0) and offset at +4 and +8; SATA 12h; advanced features 13h). For the MSI question of SMP phase E (docs/SMP.md).
+ */
+static void put_caps(Sink *s, const PciDev *d) {
+    if (!(pci_read16(d, 6) & 0x10)) return;
+    static const char *const ptype[] = { "Endpoint", "Legacy Endpoint", "type 2", "type 3", "Root Port", "Upstream Port", "Downstream Port",
+                                         "PCI-Express to PCI/PCI-X Bridge", "PCI/PCI-X to PCI-Express Bridge", "Root Complex Integrated Endpoint",
+                                         "Root Complex Event Collector" };
+    u8 ptr = pci_read8(d, 0x34) & 0xFC;
+    for (int guard = 0; ptr >= 0x40 && guard < 48 && s->n + 200 < s->cap; guard++) {
+        u8 id = pci_read8(d, ptr);
+        u8 next = pci_read8(d, (u16)(ptr + 1)) & 0xFC;
+        switch (id) {
+        case PCI_CAP_PM: {
+            u16 pmc = pci_read16(d, (u16)(ptr + 2)), csr = pci_read16(d, (u16)(ptr + 4));
+            put(s, "\tCapabilities: [%02x] Power Management version %u\n", ptr, pmc & 7);
+            put(s, "\t\tFlags: D1%c D2%c PME(D0%c,D1%c,D2%c,D3hot%c,D3cold%c)  Status: D%u NoSoftRst%c PME-Enable%c PME%c\n", pm_bit(pmc, 9), pm_bit(pmc, 10),
+                pm_bit(pmc, 11), pm_bit(pmc, 12), pm_bit(pmc, 13), pm_bit(pmc, 14), pm_bit(pmc, 15), csr & 3, pm_bit(csr, 3), pm_bit(csr, 8), pm_bit(csr, 15));
+            break;
+        }
+        case PCI_CAP_MSI: {
+            u16 ctl = pci_read16(d, (u16)(ptr + 2));
+            bool wide = ctl & 0x80;
+            put(s, "\tCapabilities: [%02x] MSI: Enable%c Count=%u/%u Maskable%c 64bit%c\n", ptr, pm_bit(ctl, 0), 1u << ((ctl >> 4) & 7), 1u << ((ctl >> 1) & 7),
+                pm_bit(ctl, 8), pm_bit(ctl, 7));
+            u64 addr = pci_read32(d, (u16)(ptr + 4)) | (wide ? (u64)pci_read32(d, (u16)(ptr + 8)) << 32 : 0);
+            put(s, "\t\tAddress: %016lx  Data: %04x\n", (unsigned long)addr, pci_read16(d, (u16)(ptr + (wide ? 12 : 8))));
+            if (ctl & 0x100)
+                put(s, "\t\tMasking: %08x  Pending: %08x\n", pci_read32(d, (u16)(ptr + (wide ? 16 : 12))), pci_read32(d, (u16)(ptr + (wide ? 20 : 16))));
+            break;
+        }
+        case PCI_CAP_MSIX: {
+            u16 ctl = pci_read16(d, (u16)(ptr + 2));
+            u32 tbl = pci_read32(d, (u16)(ptr + 4)), pba = pci_read32(d, (u16)(ptr + 8));
+            put(s, "\tCapabilities: [%02x] MSI-X: Enable%c Count=%u Masked%c\n", ptr, pm_bit(ctl, 15), (ctl & 0x7FFu) + 1, pm_bit(ctl, 14));
+            put(s, "\t\tVector table: BAR=%u offset=%08x  PBA: BAR=%u offset=%08x\n", tbl & 7, tbl & ~7u, pba & 7, pba & ~7u);
+            break;
+        }
+        case PCI_CAP_PCIE: {
+            u16 caps = pci_read16(d, (u16)(ptr + 2));
+            u32 type = (caps >> 4) & 0xF, devcap = pci_read32(d, (u16)(ptr + 4));
+            put(s, "\tCapabilities: [%02x] Express (v%u) %s, MSI %02x\n", ptr, caps & 0xF, type < ARRAY_SIZE(ptype) ? ptype[type] : "type ?", (caps >> 9) & 0x1F);
+            put(s, "\t\tDevCap: MaxPayload %u bytes", 128u << (devcap & 7));
+            if (type != 9 && type != 10) {                              /* an integrated endpoint and an event collector have no link */
+                u32 lcap = pci_read32(d, (u16)(ptr + 0x0C));
+                u16 lsta = pci_read16(d, (u16)(ptr + 0x12));
+                const char *cs = link_speed(lcap & 0xF), *ss = link_speed(lsta & 0xF);
+                put(s, "  LnkCap: Port #%u, Speed %s, Width x%u  LnkSta: Speed %s, Width x%u", lcap >> 24, cs ? cs : "unknown", (lcap >> 4) & 0x3F,
+                    ss ? ss : "unknown", (lsta >> 4) & 0x3F);
+            }
+            put(s, "\n");
+            break;
+        }
+        case PCI_CAP_VENDOR: put(s, "\tCapabilities: [%02x] Vendor Specific Information: Len=%02x\n", ptr, pci_read8(d, (u16)(ptr + 2))); break;
+        case 0x03: put(s, "\tCapabilities: [%02x] Vital Product Data\n", ptr); break;
+        case 0x0D: put(s, "\tCapabilities: [%02x] Subsystem: %04x:%04x\n", ptr, pci_read16(d, (u16)(ptr + 4)), pci_read16(d, (u16)(ptr + 6))); break;
+        case 0x12: { u8 r = pci_read8(d, (u16)(ptr + 2)); put(s, "\tCapabilities: [%02x] SATA HBA v%u.%u\n", ptr, (r >> 4) & 0xF, r & 0xF); break; }
+        case 0x13: put(s, "\tCapabilities: [%02x] PCI Advanced Features\n", ptr); break;
+        default: put(s, "\tCapabilities: [%02x] #%02x\n", ptr, id); break;
+        }
+        ptr = next;
+    }
+}
+
 static size_t gen_pcicaps(char *buf, size_t cap) {
     Sink s = { buf, cap, 0 };
     buf[0] = 0;
@@ -361,6 +436,7 @@ static size_t gen_pcicaps(char *buf, size_t cap) {
             put_link(&s, "max", cap_reg & 0xF, (cap_reg >> 4) & 0x3F);
         }
         put(&s, "\n");
+        put_caps(&s, d);
     }
     return s.n;
 }

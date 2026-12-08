@@ -29,6 +29,7 @@
 
 #define BR_HIST_MAX 100
 #define BR_CONSOLE_LINES 256                                     /* the log lines the core keeps (brc_console_line) */
+#define BR_LOG_LINE_MAX 4096                                     /* a log line is cut there: the 256 kept hold at most 1 MiB (review F12) */
 
 typedef struct BrHost {
     void *user;
@@ -43,13 +44,23 @@ typedef struct BrHost {
     /* confirm(): the same with OK and Cancel; returns 1 for OK, 0 for Cancel, 2 for "no more dialogs". May be NULL (then the page
      * gets false, and a line in the log). */
     int (*confirm)(void *user, const char *text);
+    /* An <input type=file> of the page with generation `gen` was clicked: let the person choose a file, then (now or later)
+     * call brc_file_chosen with the same gen and input. May be NULL (file inputs then stay empty). */
+    void (*choose_file)(void *user, unsigned gen, WebNode *input);
 } BrHost;
 
 typedef enum { BR_NAV_LINK, BR_NAV_BACK, BR_NAV_FORWARD, BR_NAV_RELOAD, BR_NAV_REPLACE } BrNav;
 typedef enum { BR_PG_EMPTY, BR_PG_LOADING, BR_PG_DONE, BR_PG_FAILED } BrPageState;
 typedef enum { BR_PK_NONE, BR_PK_HTML, BR_PK_TEXT, BR_PK_IMAGE, BR_PK_GENERATED } BrPageKind;
 
-typedef struct BrHist { char url[BR_MAX_URL]; int scroll_y; } BrHist;
+/* A session history entry (HTML 7.4.1). Entries that one document made (a fragment navigation, history.pushState) carry its
+ * generation in `doc`: going back and forth between them stays in that document (popstate, hashchange) instead of loading. */
+typedef struct BrHist {
+    char url[BR_MAX_URL];
+    int scroll_y;
+    unsigned doc;                    /* the generation of the document the entry belongs to; 0 until it is shown */
+    char *state;                     /* history.pushState's state as JSON (malloc'd), or NULL */
+} BrHist;
 
 typedef struct BrDropdown {
     WebNode *select;
@@ -113,6 +124,14 @@ typedef struct BrPage {
     BrScript *script;                /* the page's scripting, NULL when it runs none */
     char *focus_value;               /* the focused field's value when it got the focus (a change event at the blur) */
     int press_clicks;                /* 1, 2 (double click), 3 */
+    char *hstate;                    /* history.state of the entry the document shows (JSON, malloc'd), or NULL */
+    unsigned hversion;               /* counts the changes of hstate (the prelude keeps the parsed state until it changes) */
+    char *hc_old, *hc_new;           /* a hashchange event waiting for brc_pump: the old and the new URL */
+    uint64_t hist_window_ms;         /* pushState/replaceState calls in the last 10 s: a page may make 200 */
+    int hist_calls;
+    struct BrChosen { WebNode *input; char *path; unsigned version; } *chosen;   /* the files chosen for <input type=file> */
+    int nchosen;
+    bool by_page;                    /* loaded because a page asked (a script, a click or form on it), not the person (review F9) */
 } BrPage;
 
 typedef struct BrCore {
@@ -139,9 +158,14 @@ typedef struct BrCore {
     /* scripts */
     bool scripting;                  /* HTML pages opened from now on run their scripts */
     int script_depth;                /* entries into a page's JavaScript on the C stack */
+    uint64_t pump_started;           /* while brc_pump runs: when it started (core_mono_ms); the scripts it runs share one budget (review F11) */
     bool nav_deferred;               /* a navigation a script asked for, carried out by brc_pump */
     BrNav nav_how;
     char nav_url[BR_MAX_URL];
+    int nav_delta;                   /* ... or history.go(delta) (nav_url empty) */
+    unsigned nav_gen;                /* ... for the page of this generation: dropped if another is on screen by then */
+    bool nav_by_script;              /* ... asked by a script (not by the person's click): the page it loads is marked by_page */
+    bool loading_for_page;           /* (while brc_pump carries such a navigation out) */
     bool nav_post;                   /* ... a form's POST: its body and type */
     char *nav_body;
     size_t nav_body_len;
@@ -150,10 +174,15 @@ typedef struct BrCore {
     unsigned console_total;          /* lines logged so far */
     struct BrStore *stores;          /* web storage areas (storage.c): localStorage per origin, sessionStorage per origin */
     bool stores_dirty;               /* a localStorage changed since it was last written */
+    uint64_t user_input_ms;          /* the last click or key of the person (monotonic): a script opens the file dialog only just after one */
+    char cookie_file[BR_MAX_URL];    /* where the cookies that outlive the browser are kept ("": nowhere) */
+    uint64_t cookies_saved;          /* brl_cookies_changes when the file was last written */
+    uint64_t cookies_saved_ms;
 } BrCore;
 
 /* ---- web storage (storage.c) ---- */
 #define BR_STORAGE_QUOTA (5u << 20)                               /* bytes of UTF-16 keys and values per origin */
+#define BR_STORAGE_ORIGINS 10                                     /* ... and all the stores the browser holds together: ten origins' worth */
 typedef struct BrStore BrStore;
 size_t brst_quota(void);
 BrStore *brst_get(BrCore *c, const char *origin, bool local);    /* local: localStorage (read from disk the first time); else sessionStorage */
@@ -178,6 +207,20 @@ unsigned brc_loads(const BrCore *c);                          /* how many pages 
 void brc_go(BrCore *c, const char *text);
 void brc_navigate(BrCore *c, const char *url, BrNav how);     /* an absolute URL */
 void brc_navigate_post(BrCore *c, const char *url, const char *body, size_t len, const char *type);   /* a form that posts */
+/* history.pushState / replaceState of the page on screen: the entry's URL (absolute, same origin: the caller checks) and state
+ * (JSON or NULL); no load, no event. 0, or -1 when p is not the page on screen. */
+int  brc_push_state(BrCore *c, BrPage *p, const char *url, const char *state, bool replace);
+/* history.go(delta) (back: -1, forward: 1, 0: reload): carried out after the running script returns */
+void brc_history_go(BrCore *c, int delta);
+int  brc_history_length(const BrCore *c);
+/* The file the person chose for an <input type=file> (BrHost.choose_file); dropped when the page is no longer that one. The page
+ * gets input and change events; the file is read when the form is sent or a script reads input.files. */
+void brc_file_chosen(BrCore *c, unsigned gen, WebNode *input, const char *path);
+const struct BrChosen *core_chosen(const BrPage *p, const WebNode *input);   /* NULL: none chosen */
+#define BR_MAX_UPLOAD (32u << 20)                                /* the largest file a form or a script sends */
+uint8_t *core_read_upload(const char *path, size_t *len, char *why, size_t cap);   /* (forms.c) a chosen file, whole; NULL and why */
+uint64_t core_mono_ms(void);                                                       /* a monotonic clock in ms */
+const char *core_mime_of(const char *path);                                        /* a type for a file, by its name */
 void brc_back(BrCore *c);
 void brc_forward(BrCore *c);
 void brc_reload(BrCore *c);
@@ -235,7 +278,14 @@ void core_invalidate(BrCore *c);
 void core_log(BrCore *c, int level, const char *text);                   /* a line of the browser's log */
 void core_activate(BrCore *c, BrPage *p, WebNode *node);                 /* a click's default action on node (after the click event) */
 void core_action(BrCore *c, BrPage *p, WebAction *a, bool events);       /* page_navigate_action; events false: no submit event (form.submit()) */
+/* a navigation (a POST when body is not NULL) the page p asked for: carried out by brc_pump, dropped if p is no longer on screen then */
+void core_navigate_later(BrCore *c, BrPage *p, const char *url, BrNav how, const char *body, size_t len, const char *type);
 uint32_t core_fetch(BrCore *c, BrPage *p, const char *url, BrFetchKind fk);   /* a subresource of p through the loader (0: refused) */
+uint32_t core_fetch_module(BrCore *c, BrPage *p, const char *url);           /* a module script: mode cors, credentials same-origin */
+/* ... and one that cannot wait for the event loop (a script's import() of a module nobody fetched): waits for it here (at most
+ * timeout_ms), returns its bytes (malloc'd, NULL on failure) with its result and its header fields (headers: malloc'd, NULL when
+ * none were kept), and counts it as done */
+uint8_t *core_fetch_now(BrCore *c, BrPage *p, uint32_t id, int timeout_ms, BrResult *r, size_t *len, char **headers);
 void core_set_title(BrCore *c);
 void page_scroll_clamp(BrCore *c, BrPage *p);
 void page_apply_scroll(BrCore *c, BrPage *p);

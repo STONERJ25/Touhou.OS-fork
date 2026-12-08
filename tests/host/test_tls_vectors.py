@@ -2337,6 +2337,24 @@ class Cookies(unittest.TestCase):
         self.assertEqual((len(got), got[0], got[-1]), (50, "c10=1", "c59=1"))                  # the ten oldest went
         T().one("http_cookie_reset")
 
+    def test_public_suffixes(self):
+        # RFC 6265 5.3 step 5 with cookie.c's short list of public suffixes (the browser's security review of 2026-12-08, F18): no
+        # cookie for co.uk, github.io or "com." (a host written with the root's dot); a host that is one keeps its cookie to itself
+        T().one("http_cookie_reset")
+        self.set("https://shop.example.co.uk/", "a=1; Domain=co.uk")                         # refused
+        self.set("https://shop.example.co.uk/", "b=1; Domain=example.co.uk")
+        self.set("https://alice.github.io/", "c=1; Domain=github.io")                        # refused
+        self.set("https://alice.github.io/", "d=1")
+        self.set("https://evil.com./", "e=1; Domain=com.")                                   # refused
+        self.set("https://github.io/", "f=1; Domain=github.io")                              # the host itself: host-only
+        self.assertEqual(self.get("https://other.example.co.uk/"), "b=1")
+        self.assertEqual(self.get("https://bob.github.io/").strip(), "")
+        self.assertEqual(self.get("https://alice.github.io/"), "d=1")
+        self.assertEqual(self.get("https://victim.com./").strip(), "")
+        self.assertEqual(self.get("https://github.io/"), "f=1")
+        self.assertEqual(self.get("https://x.github.io/").strip(), "")                       # (f is the host's alone)
+        T().one("http_cookie_reset")
+
 
 class RawHttp(threading.Thread):
     """A small HTTP server for libhttp's client: routes[path](request bytes) returns (response bytes, close_notify)."""

@@ -398,6 +398,90 @@ Its sweeps again on the fixed writer (`python3 tests/host/test_ext4_review.py sw
 | `--steps 300 --seed 242 --size 2048 --kind read --sample 4` (random operations, the kernel's cache, 2 GiB: the review's 69 of 1967) | 1164 | 1009 | 0 |
 | `--steps 300 --seed 243 --size 256 --kind alloc,read --sample 3 --mkfs "-t ext4"` (the same on a journaled volume, which the review did not sweep) | 1162 | 667 | 0 (6 before the journal's fixes below: 3 in the table of the running transaction, 3 in the unmount's commit) |
 
+## Making a volume (`mkfs.ext4`, 2026-12-08, branch `agent/mkfs-ext4`)
+
+TouhouOS makes its own ext4 volumes: `mkfs.ext4` (also `mkfs`, `mke2fs`, `mkfs.ext2`, `mkfs.ext3`; `mkoutside` for the unified root's volume) in `user/bin/mkfs/`: `main.c` is the
+command line and the rules about the device, `ext4mk.c` works out the volume and writes it through a callback (no system call in it), `ext4fmt.h` holds the format's
+offsets and bits (mkfs's own copy: the kernel keeps `ext4_priv.h`; one shared header would be worth it once neither side is moving). The same two C files build on
+the host, where `tests/host/test_mkfs_ext4.py` runs them beside e2fsprogs' `mke2fs`. Manual pages `mkfs.ext4(8)` and `mkoutside(8)`.
+
+```
+mkfs.ext4 -n /dev/vdb2                    say what would be made, write nothing
+mkfs.ext4 -L SCRATCH /dev/vdb2            make it (type "vdb2" when asked; -F does not ask)
+mount -t ext4 -o rw /dev/vdb2 /mnt        the kernel's driver writes it at once (lsblk names it after the next start)
+mkoutside /dev/nvme0n1p5                  the OUTSIDEWORLD volume, after checking that the kernel will take the partition (UNIFIED_ROOT.md, phase 4)
+```
+
+**What it makes: what `mke2fs -t ext4` of e2fsprogs 1.47 makes for the same size, byte for byte.** With the same UUID, hash seed and clock (`-U`, `-E hash_seed=`,
+`TOUHOU_MKFS_TIME` and mke2fs's `E2FSPROGS_FAKE_TIME`) the two images are equal apart from `s_kbytes_written` (each program counts its own writes) and the
+superblock checksums that cover it, in every superblock copy: for 20 sizes from 2 MiB to 200 GiB and 26 sets of options. So everything `dumpe2fs` prints is
+the same, and `e2fsck -fn` has nothing to say. The defaults (mke2fs.conf of e2fsprogs 1.47 as WSL's Ubuntu ships it): 4 KiB blocks, 256-byte inodes, an inode per 16 KiB
+(per 4 KiB below 512 MiB, per 8 KiB below 3 MiB, per 32 KiB from 4 TiB, per 64 KiB from 16 TiB), 5 % reserved for root, flex groups of 16, the reserved
+descriptor blocks of the resize inode, a journal (none below 2048 blocks), the features `has_journal ext_attr resize_inode dir_index filetype extent 64bit flex_bg
+sparse_super large_file huge_file dir_nlink extra_isize metadata_csum`, a random UUID and hash seed, `/` (root's, 0755) and `lost+found` (0700, 16 KiB), every
+checksum. Options: `-n -F -q -b -N -i -I -m -L -O [^]feature,... -j -J size= -U -E root_owner=,hash_seed=,assume_zeroed -t -T`, and a SIZE after the device.
+
+**Where the manual pages say nothing, the rules come from asking `mke2fs`** and reading its volumes with `dumpe2fs` and `debugfs`, size by size (the code was
+written from those observations; no code of e2fsprogs or Linux was read). They are in `ext4mk.c`'s header comment; in short: every group with a superblock copy
+starts with it, its descriptors and its reserved descriptor blocks; the first group of each flex group holds the block bitmaps of its 16 groups, then their inode
+bitmaps, then their inode tables, each run starting 16 blocks after the last (the volume's last flex group packs them by its group count when that is 2 to 15),
+every table at the first free run of its length; then `/` and `lost+found` take the first free blocks, the resize inode's double-indirect block the first free
+one after where group 0's data would begin without flex_bg, and the journal (1024 blocks below 32 Ki blocks, 4096 below 256 Ki, 8192 below 512 Ki, 16384 below
+4 Mi, then doubling at 8, 16 and 32 Mi blocks up to 256 Ki blocks) the first free blocks of the middle group (the first group of the middle flex group when there
+are more groups than 16, else the middle group or a neighbour with more free blocks), with a leaf block before it when it needs more than four extents.
+Groups have at most 65528 blocks and shrink by 8 blocks until the inodes fit a bitmap block (at most 64 Ki inodes less one block's worth, at least 8: then
+`lost+found` is group 1's first inode); a last group too small for its overhead plus 50 blocks is cut off (and the reserved blocks shrink in proportion); the
+default inode ratio is never below the block size (an explicit `-i` may be); groups without an inode in use are `INODE_UNINIT`, and `BLOCK_UNINIT` too when
+nothing but their own metadata is in them (never the last); every inode table is zeroed (`ITABLE_ZEROED`); uninitialised bitmaps are zeros; backup superblocks
+say "not clean" (a volume brought back from one gets a full check).
+Two of mke2fs's habits are copied only to keep the images equal: a split journal root keeps its old extents behind the index entry, and the reserved count of a
+cut volume is scaled from the first one.
+
+**The device.** A block device only when root asks, when neither it, nor a partition of it, nor the disk it is on is mounted (bind mounts count), when it is not
+a whole disk that holds partitions (a partition table is never overwritten) and not the EFI partition the system started from, and when the kernel lets it be
+written: under `blk.ro` an internal disk stays read-only unless `blk.rw=` names the partition, and mkfs never asks for more (no `BLKWRUNLOCK`, which is the
+installer's). It says what the device holds now and asks for the device's name typed back (`-F` does not ask; `-n` stops before). The old superblock is erased
+first (with the boot sector's first 2 KiB: an old FAT or NTFS mark goes with it), the inode tables, the journal and the backup groups' reserved descriptor
+blocks are zeroed, the metadata written in 1 MiB runs, the device's cache flushed, then the primary superblock written, flushed again and read back. A power cut
+in between leaves no superblock, never the old one over half a new volume. An image file is written without the question; a new one is made at SIZE.
+
+ext2 and ext3 (`mkfs.ext2`, `mkfs.ext3`, `-t`, `-j`) are made as `mke2fs -t ext2` and `-t ext3` make them: no flex groups (each group holds its own
+bitmaps and table), block-mapped directories, and ext3's journal block-mapped from the volume's first free blocks, each indirect block just before the first
+block it maps (the middle of the volume is only for extent-mapped journals).
+
+**Not made:** `meta_bg` (volumes whose
+descriptors would not fit: over about 180 TiB at 4 KiB blocks), lazy inode table initialisation (every table is zeroed: 256 MiB for 16 GiB), bad block lists
+(`-c`), external journals, an ext3 journal past the double-indirect range (a triple-indirect block: only 1 KiB-block ext3 volumes of 16 GiB and more, where
+mke2fs makes one; refused with a reason), and the features the kernel's writer refuses (`inline_data`, `bigalloc`, `casefold`, `encrypt`, `quota`,
+`project`, `mmp`, `orphan_file`, `sparse_super2`, `ea_inode` ...).
+
+**Tests.** Host (`python tools/hosttest.py discover -s tests/host -p "test_mkfs_ext4.py"`, 10 tests, about 30 s in WSL): the three sizes of the table below and a
+sweep of 20 sizes (2 MiB without a journal, 3 MiB, 8 MiB, 32 MiB, 100 MiB, 128/129/130 MiB where groups shrink, 256 MiB to 513 MiB across the usage types,
+1 GiB + 8 KiB where the last group is cut, 2 to 64 GiB, 200 GiB with a journal of eight extents and a leaf) and 26 option sets (`-b` 1024 to 65536, `-O
+^has_journal`, `^metadata_csum`, `uninit_bg`, `^64bit`, `^flex_bg`, `^resize_inode`, `metadata_csum_seed,large_dir`, `-N`, `-I 128`, `-m`, `-L`, `-i`, `-J size=`,
+`-T`) and ext2 and ext3 at four sizes, each against `mke2fs`: `e2fsck -fn` clean, `dumpe2fs -h` and the group listing equal, the images equal byte for byte but for the two masked
+fields; 60 random combinations of size, block size, inode size, ratio, `-N`, `-m` and features taken away (`TOUHOU_MKFS_RANDOM=400
+TOUHOU_MKFS_SEED=77` for more: where mke2fs makes a volume ours is the same byte for byte, where it refuses so does ours); a device full of old bytes and an old FAT boot sector (zeroed, clean); `-n` writes nothing; refusals leave the image alone; debugfs lists `/` and
+`lost+found` and can write into the new volume. Linux's own mount of a volume needs root in WSL (no `fuse2fs`): that test skips. QEMU
+(`python tools/qemu-slot.py --slots 3 -- python tests/run_all.py mkfs_,phase4_outside_world_made_by_mkoutside`): `mkfs_ext4_in_the_guest_mounts_rw_and_e2fsck_agrees`
+(refused under `blk.ro` on an NVMe disk, on a disk that holds partitions and on a mounted partition, all left unchanged; `-n`; a wrong name typed back writes
+nothing; a 16 GiB volume made, mounted `-o rw` by the kernel, written (files, a link, 64 MiB, 300 names), read back read-only; then `e2fsck -fn` on the host
+is clean and debugfs reads the files) and `phase4_outside_world_made_by_mkoutside` (UNIFIED_ROOT.md, phase 5).
+
+**Measured** (QEMU TCG, virtio-blk, a PC shared with other agents' guests): **a 16 GiB volume in 6.0 s** in the guest (9.0 s in a second run on a busier PC; 429 MiB written: 256 MiB of inode
+tables, the 128 MiB journal, the reserved descriptor blocks of the 10 backup groups (40 MiB), the metadata), then `dd` of 64 MiB onto it in 1.6 to 2.5 s; `mkoutside` of a 256 MiB partition in 0.9 s. On the host the
+program makes the same 16 GiB volume in about 0.1 s on a sparse file (nothing to zero: holes are punched instead, as mke2fs's discard does). A partition
+of 100 GiB would write about 1.6 GiB of inode tables and a 512 MiB journal: some 30 s at the guest's speed, less on the Dell's NVMe (not tried).
+
+| `dumpe2fs -h` (mke2fs's and ours are equal) | 64 MiB | 1 GiB | 16 GiB |
+|---|---|---|---|
+| Inode count / free | 16384 / 16373 | 65536 / 65525 | 1048576 / 1048565 |
+| Block count / free / reserved | 16384 / 14319 / 819 | 262144 / 249189 / 13107 | 4194304 / 4084441 / 209715 |
+| Overhead clusters | 2059 | 12949 | 109857 |
+| Groups (blocks / inodes / inode blocks per group) | 1 (32768 / 16384 / 1024) | 8 (32768 / 8192 / 512) | 128 (32768 / 8192 / 512) |
+| Reserved GDT blocks / descriptor size / flex size | 7 / 64 / 16 | 127 / 64 / 16 | 1024 / 64 / 16 |
+| Journal (blocks, features, sequence, start) | 1024 (4 MiB), none, 1, 0 | 8192 (32 MiB), none, 1, 0 | 32768 (128 MiB), none, 1, 0 |
+
 ## Safety rules
 
 * **Read only unless root asks, and the volume and the device allow it.** A mount without `rw` gives the parser no write callback (`Ext4Dev.write` is NULL), and every operation that would change something answers `EROFS` before it reaches the parser; the writer refuses to

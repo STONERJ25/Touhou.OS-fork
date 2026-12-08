@@ -46,8 +46,8 @@ class DOMException extends Error {
   get code() { return DOM_CODES[this.name] || 0; }
 }
 /* the natives that fail with a DOM error say its name first ("HierarchyRequestError: ..."): such errors become DOMExceptions */
-var DOM_ERR = new RegExp("^(HierarchyRequestError|NotFoundError|InvalidCharacterError|QuotaExceededError|SecurityError): ");
-["insert", "remove", "setAttr", "create", "createNS", "storage"].forEach(function (k) {
+var DOM_ERR = new RegExp("^(HierarchyRequestError|NotFoundError|InvalidCharacterError|QuotaExceededError|SecurityError|SyntaxError): ");
+["insert", "remove", "setAttr", "create", "createNS", "storage", "pushState", "navigate"].forEach(function (k) {
   var f = N[k];
   N[k] = function (a, b, c, d) {
     try { return f(a, b, c, d); }
@@ -349,7 +349,11 @@ function prepareScript(s) {
   var type = str(N.attr(s, "type")).trim().toLowerCase(), src = N.attr(s, "src");
   if (JS_TYPES.indexOf(type) < 0 || (src === null && N.text(s) === "")) return;
   STARTED.add(s);
-  if (type === "module") { N.log(1, "A script of type module was skipped: modules are not supported in pages yet"); return; }
+  if (type === "module") {
+    var murl = src === null ? null : N.resolve(src);
+    if ((src !== null && murl === null) || !N.moduleScript(s, murl, murl === null ? N.text(s) : null)) addTimer(function () { fire(s, "error", false, false); }, 0, [], false);
+    return;
+  }
   if (src !== null) {
     var url = N.resolve(src);
     if (url === null || !N.fetchScript(s, url)) addTimer(function () { fire(s, "error", false, false); }, 0, [], false);
@@ -1239,7 +1243,87 @@ class TextDecoder {
   }
 }
 
-/* FormData: the entry list of a form (HTML 4.10.21.4), text entries only */
+/* the File API (W3C): a Blob is bytes and a type, kept where the page cannot change them; a File adds a name and a date */
+var BLOBS = new WeakMap();
+function blobBytes(parts) {
+  var chunks = [], total = 0;
+  if (parts !== undefined && parts !== null) {
+    if (typeof parts !== "object" || typeof parts[Symbol.iterator] !== "function") throw new TypeError("Blob: the parts are not a sequence");
+    for (var p of parts) {
+      var u;
+      if (p instanceof Blob) u = BLOBS.get(p).bytes;
+      else if (p instanceof ArrayBuffer) u = new Uint8Array(p.slice(0));
+      else if (ArrayBuffer.isView(p)) u = new Uint8Array(p.buffer.slice(p.byteOffset, p.byteOffset + p.byteLength));
+      else u = new Uint8Array(N.utf8Encode(String(p)));
+      chunks.push(u);
+      total += u.length;
+    }
+  }
+  var all = new Uint8Array(total), o = 0;
+  chunks.forEach(function (u) { all.set(u, o); o += u.length; });
+  return all;
+}
+function blobType(t) {
+  t = t === undefined || t === null ? "" : String(t);
+  for (var i = 0; i < t.length; i++) { var c = t.charCodeAt(i); if (c < 32 || c > 126) return ""; }
+  return t.toLowerCase();
+}
+class Blob {
+  constructor(parts, options) { BLOBS.set(this, { bytes: blobBytes(parts), type: blobType(options && options.type) }); }
+  get size() { return BLOBS.get(this).bytes.length; }
+  get type() { return BLOBS.get(this).type; }
+  slice(start, end, type) {
+    var u = BLOBS.get(this).bytes, n = u.length;
+    function at(v, d) { if (v === undefined) return d; v = Math.trunc(+v) || 0; return v < 0 ? Math.max(n + v, 0) : Math.min(v, n); }
+    var a = at(start, 0), b = Math.max(at(end, n), a), r = Object.create(Blob.prototype);
+    BLOBS.set(r, { bytes: u.slice(a, b), type: blobType(type) });
+    return r;
+  }
+  arrayBuffer() { return Promise.resolve(BLOBS.get(this).bytes.slice().buffer); }
+  bytes() { return Promise.resolve(BLOBS.get(this).bytes.slice()); }
+  text() { return Promise.resolve(N.utf8Decode(BLOBS.get(this).bytes.slice().buffer)); }
+  stream() { throw new TypeError("Blob.stream: streams are not supported here"); }
+  get [Symbol.toStringTag]() { return "Blob"; }
+}
+class File extends Blob {
+  constructor(bits, name, options) {
+    if (arguments.length < 2) throw new TypeError("File: a name is needed");
+    super(bits, options);
+    var b = BLOBS.get(this);
+    b.name = String(name);
+    b.modified = options && options.lastModified !== undefined ? Number(options.lastModified) : Date.now();
+  }
+  get name() { return BLOBS.get(this).name; }
+  get lastModified() { return BLOBS.get(this).modified; }
+  get webkitRelativePath() { return ""; }
+  get [Symbol.toStringTag]() { return "File"; }
+}
+class FileList {
+  constructor(files) { BLOBS.set(this, files); for (var i = 0; i < files.length; i++) this[i] = files[i]; }
+  get length() { return BLOBS.get(this).length; }
+  item(i) { return BLOBS.get(this)[i >>> 0] || null; }
+  [Symbol.iterator]() { return BLOBS.get(this).slice()[Symbol.iterator](); }
+}
+/* input.files: the file the person chose for the input (the browser reads it again when another one is chosen) */
+var CHOSEN = new WeakMap();
+function filesOf(el) {
+  var v = N.chosenVersion(el), c = CHOSEN.get(el);
+  if (!v) return new FileList([]);
+  if (!c || c.v !== v) {
+    var f = N.chosenFile(el);
+    c = { v: v, list: new FileList(f ? [new File([f[1]], f[0], { type: f[2], lastModified: f[3] })] : []) };
+    CHOSEN.set(el, c);
+  }
+  return c.list;
+}
+function asEntryValue(v, filename) {
+  if (!(v instanceof Blob)) return String(v);
+  if (v instanceof File && filename === undefined) return v;
+  var b = BLOBS.get(v);
+  return new File([v], filename !== undefined ? String(filename) : v instanceof File ? b.name : "blob", { type: b.type, lastModified: b.modified });
+}
+
+/* FormData: the entry list of a form (HTML 4.10.21.4), its values strings or Files */
 class FormData {
   constructor(form) {
     this._list = [];
@@ -1251,7 +1335,13 @@ class FormData {
       if (!name || N.attr(el, "disabled") !== null || N.matches(el, "fieldset[disabled] *", false)) return;
       if (n === "input") {
         var t = inputType(el);
-        if (t === "submit" || t === "reset" || t === "button" || t === "image" || t === "file") return;
+        if (t === "submit" || t === "reset" || t === "button" || t === "image") return;
+        if (t === "file") {                                                    /* no file chosen: an empty one without a name */
+          var fl = filesOf(el);
+          if (fl.length) for (var i = 0; i < fl.length; i++) list.push([name, fl[i]]);
+          else list.push([name, new File([], "", { type: "application/octet-stream" })]);
+          return;
+        }
         if ((t === "checkbox" || t === "radio") && !N.checked(el)) return;
         list.push([name, str(N.value(el))]);
       } else if (n === "select") {
@@ -1259,13 +1349,13 @@ class FormData {
       } else if (n === "textarea") list.push([name, str(N.value(el))]);
     });
   }
-  append(n, v) { this._list.push([String(n), String(v)]); }
+  append(n, v, filename) { this._list.push([String(n), asEntryValue(v, filename)]); }
   delete(n) { n = String(n); this._list = this._list.filter(function (p) { return p[0] !== n; }); }
   get(n) { n = String(n); for (var i = 0; i < this._list.length; i++) if (this._list[i][0] === n) return this._list[i][1]; return null; }
   getAll(n) { n = String(n); return this._list.filter(function (p) { return p[0] === n; }).map(function (p) { return p[1]; }); }
   has(n) { n = String(n); return this._list.some(function (p) { return p[0] === n; }); }
-  set(n, v) {
-    n = String(n); v = String(v);
+  set(n, v, filename) {
+    n = String(n); v = asEntryValue(v, filename);
     var found = false;
     this._list = this._list.filter(function (p) { if (p[0] !== n) return true; if (found) return false; found = true; p[1] = v; return true; });
     if (!found) this._list.push([n, v]);
@@ -1276,15 +1366,21 @@ class FormData {
   entries() { return this._list.map(function (p) { return [p[0], p[1]]; })[Symbol.iterator](); }
   [Symbol.iterator]() { return this.entries(); }
 }
-/* multipart/form-data (HTML 4.10.21.8, RFC 7578) */
+/* multipart/form-data (HTML 4.10.21.8, RFC 7578): bytes, since files are */
 function crlf(s) { return s.split("\r\n").join("\n").split("\r").join("\n").split("\n").join("\r\n"); }
+function mpEscape(s) { return s.split("\r").join("%0D").split("\n").join("%0A").split("\"").join("%22"); }
 function multipart(fd, boundary) {
-  var out = "";
+  var parts = [];
   fd._list.forEach(function (p) {
-    var name = crlf(p[0]).split("\r").join("%0D").split("\n").join("%0A").split("\"").join("%22");
-    out += "--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + name + "\"\r\n\r\n" + crlf(p[1]) + "\r\n";
+    var head = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + mpEscape(crlf(p[0])) + "\"";
+    if (p[1] instanceof Blob) {
+      parts.push(head + "; filename=\"" + mpEscape(p[1].name) + "\"\r\nContent-Type: " + (p[1].type || "application/octet-stream") + "\r\n\r\n");
+      parts.push(p[1]);
+      parts.push("\r\n");
+    } else parts.push(head + "\r\n\r\n" + crlf(p[1]) + "\r\n");
   });
-  return out + "--" + boundary + "--\r\n";
+  parts.push("--" + boundary + "--\r\n");
+  return blobBytes(parts).buffer;
 }
 
 /* Fetch 5.2 "extract a body": [a string or an ArrayBuffer, the Content-Type it brings] */
@@ -1296,6 +1392,7 @@ function extractBody(body) {
     var b = "----KyoukoFormBoundary" + Math.floor(Math.random() * 1e16).toString(36) + Date.now().toString(36);
     return [multipart(body, b), "multipart/form-data; boundary=" + b];
   }
+  if (body instanceof Blob) { var bt = BLOBS.get(body); return [bt.bytes.slice().buffer, bt.type || null]; }
   var bytes = bytesOf(body);
   if (bytes) return [bytes.slice(0), null];
   return [String(body), "text/plain;charset=UTF-8"];
@@ -1400,10 +1497,15 @@ var BODY = {
   formData: function () {
     return this.text().then(function (t) { var fd = new FormData(); new URLSearchParams(t).forEach(function (v, k) { fd.append(k, v); }); return fd; });
   },
-  blob: function () { return Promise.reject(new TypeError("Blob is not supported here")); }
+  blob: function () {
+    var type = this.headers ? this.headers.get("content-type") : null;
+    return this.arrayBuffer().then(function (b) { return new Blob([b], { type: type || "" }); });
+  }
 };
 
-var METHODS = ["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"], MODES = { "cors": 0, "same-origin": 1, "no-cors": 2 }, CREDS = { "omit": 0, "same-origin": 1, "include": 2 };
+/* (objects without a prototype: "constructor" or what a page puts on Object.prototype is no mode; review F6) */
+var METHODS = ["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"], MODES = Object.assign(Object.create(null), { "cors": 0, "same-origin": 1, "no-cors": 2 }),
+    CREDS = Object.assign(Object.create(null), { "omit": 0, "same-origin": 1, "include": 2 });
 function normMethod(m) {
   m = String(m);
   if (!HEADER_NAME.test(m)) throw new TypeError("\"" + m + "\" is not a valid method");
@@ -1559,7 +1661,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     if (abs === null) throw new DOMException("\"" + String(url) + "\" is not a valid URL", "SyntaxError");
     this._stop();
     this._method = m; this._url = abs; this._headers = new Headers(); this._headers._guard = "request"; this._send = false;
-    this.status = 0; this.statusText = ""; this.responseURL = ""; this._resp = null; this._body = null; this._text = null; this._json = undefined; this._error = false;
+    this.status = 0; this.statusText = ""; this.responseURL = ""; this._resp = null; this._body = null; this._text = null; this._json = undefined; this._error = false; this._blob = undefined;
     if (this.readyState !== 1) { this.readyState = 1; fire(this, "readystatechange", false, false); }
   }
   setRequestHeader(name, value) {
@@ -1642,6 +1744,10 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
       return this._json;
     }
     if (t === "arraybuffer") return this._body ? this._body : new ArrayBuffer(0);
+    if (t === "blob") {
+      if (this._blob === undefined) this._blob = new Blob([this._body ? this._body : new ArrayBuffer(0)], { type: (this._resp && this._resp.get("content-type")) || "" });
+      return this._blob;
+    }
     return null;
   }
   get responseXML() { return null; }
@@ -1692,18 +1798,60 @@ function storageArea(area) {
 
 /* ================================================================ the window */
 
+/* HTML 7.2.4 the Location interface: a navigation it starts happens after the running script returns (core.c) */
 class Location {
   get href() { return N.info()[0]; }
-  set href(v) { navigationNote(v); }
-  assign(v) { navigationNote(v); }
-  replace(v) { navigationNote(v); }
-  reload() { navigationNote("(reload)"); }
+  set href(v) { N.navigate(str(v), 0); }
+  assign(v) { N.navigate(str(v), 0); }
+  replace(v) { N.navigate(str(v), 1); }
+  reload() { N.navigate("", 2); }
   toString() { return this.href; }
   get ancestorOrigins() { return []; }
 }
 urlParts(Location, function (l) { return l.href; });
+["protocol", "host", "hostname", "port", "pathname", "search", "hash"].forEach(function (k) {
+  var get = Object.getOwnPropertyDescriptor(Location.prototype, k).get;
+  Object.defineProperty(Location.prototype, k, { get: get, configurable: true, enumerable: true, set: function (v) {
+    var u = new URL(this.href);
+    u[k] = v;
+    N.navigate(u.href, 0);
+  } });
+});
 var LOCATION = new Location();
-function navigationNote(v) { N.log(1, "navigation from scripts is not supported yet: location was not changed to " + String(v)); }
+
+/* HTML 7.4.3 the History interface: the state is kept as JSON (what structured cloning keeps of plain data) */
+class PopStateEvent extends Event {
+  constructor(type, init) { super(type, init); this.state = init && init.state !== undefined ? init.state : null; this.hasUAVisualTransition = false; }
+}
+class HashChangeEvent extends Event {
+  constructor(type, init) { super(type, init); init = init || {}; this.oldURL = init.oldURL === undefined ? "" : String(init.oldURL); this.newURL = init.newURL === undefined ? "" : String(init.newURL); }
+}
+var HSTATE = null;
+function histState() {
+  var i = N.historyInfo();
+  if (!HSTATE || HSTATE.v !== i[2]) HSTATE = { v: i[2], value: i[1] === null ? null : JSON.parse(i[1]) };
+  return HSTATE.value;
+}
+function histPush(data, url, replace) {
+  var json;
+  try { json = data === undefined ? null : JSON.stringify(data); }
+  catch (e) { throw new DOMException("the state cannot be kept: " + e.message, "DataCloneError"); }
+  if (json === undefined) json = null;
+  if (json !== null && json.length > 1048576) throw new DOMException("the state is larger than 1 MiB", "DataCloneError");
+  N.pushState(json, url === undefined || url === null ? null : str(url), replace);
+}
+class History {
+  get length() { return N.historyInfo()[0]; }
+  get state() { return histState(); }
+  get scrollRestoration() { return "auto"; }
+  set scrollRestoration(v) { }
+  back() { N.historyGo(-1); }
+  forward() { N.historyGo(1); }
+  go(delta) { N.historyGo(delta | 0); }
+  pushState(data, unused, url) { histPush(data, url, false); }
+  replaceState(data, unused, url) { histPush(data, url, true); }
+}
+var HISTORY = new History();
 
 var TIMERS = new Map();
 function addTimer(fn, delay, args, repeat) {
@@ -1779,10 +1927,10 @@ function format(args) {
     i = j;
   }
   for (; i < args.length; i++) out.push(show(args[i], 0));
-  return out.join(" ");
+  return out.length === 1 ? out[0] : out.join(" ");                  /* (one string is passed on as it is: N.log copies only the start a log keeps) */
 }
 var GROUP = "", COUNTS = new Map(), TIMES = new Map();
-function logger(level) { return function () { N.log(level, GROUP + format(Array.prototype.slice.call(arguments))); }; }
+function logger(level) { return function () { var t = format(Array.prototype.slice.call(arguments)); N.log(level, GROUP ? GROUP + t : t); }; }
 var console = {
   log: logger(0), info: logger(0), debug: logger(0), trace: logger(0), dir: logger(0), dirxml: logger(0), table: logger(0),
   warn: logger(1), error: logger(2),
@@ -1864,14 +2012,14 @@ var nav = {
 expose("window", G); expose("self", G); expose("frames", G); expose("parent", G); expose("top", G);
 expose("opener", null); expose("closed", false); expose("name", ""); expose("length", 0);
 Object.defineProperty(G, "document", { value: DOCUMENT, enumerable: true, configurable: false, writable: false });
-Object.defineProperty(G, "location", { get: function () { return LOCATION; }, set: function (v) { navigationNote(v); }, configurable: true });
+Object.defineProperty(G, "location", { get: function () { return LOCATION; }, set: function (v) { LOCATION.href = v; }, configurable: true });
 [["innerWidth", 0], ["innerHeight", 1], ["outerWidth", 0], ["outerHeight", 1], ["scrollX", 2], ["scrollY", 3], ["pageXOffset", 2], ["pageYOffset", 3]].forEach(function (p) {
   Object.defineProperty(G, p[0], { get: function () { return N.view()[p[1]]; }, configurable: true });
 });
 expose("devicePixelRatio", 1);
 expose("screen", { width: 1024, height: 768, availWidth: 1024, availHeight: 768, colorDepth: 24, pixelDepth: 24 });
 expose("navigator", nav);
-expose("history", { length: 1, state: null, scrollRestoration: "auto", back: function () {}, forward: function () {}, go: function () {}, pushState: function () {}, replaceState: function () {} });
+expose("history", HISTORY);
 expose("console", console);
 expose("performance", { now: function () { return N.now(); }, timeOrigin: Date.now() - N.now(), mark: function () {}, measure: function () {},
                         getEntriesByType: function () { return []; }, getEntriesByName: function () { return []; } });
@@ -1935,7 +2083,8 @@ expose("CSS", { escape: function (s) { return String(s).replace(new RegExp("[^a-
  HTMLFormElement, HTMLAnchorElement, HTMLImageElement, HTMLButtonElement, HTMLScriptElement, HTMLLabelElement, NodeList, HTMLCollection,
  DOMTokenList, DOMRect, DOMException, Location, ValidityState, URL, URLSearchParams, MutationObserver, MutationRecord, Headers, Request, Response,
  XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload, ProgressEvent, AbortController, AbortSignal, FormData, TextEncoder, TextDecoder,
- Storage].forEach(function (C) { expose(C.name, C); });
+ Storage, History, PopStateEvent, HashChangeEvent, Blob, File, FileList].forEach(function (C) { expose(C.name, C); });
+def(HTMLInputElement, { files: [function () { return inputType(this) === "file" ? filesOf(this) : null; }] });
 expose("fetch", fetch);
 Object.defineProperty(G, "localStorage", { get: function () { return storageArea(0); }, configurable: true, enumerable: true });
 Object.defineProperty(G, "sessionStorage", { get: function () { return storageArea(1); }, configurable: true, enumerable: true });
@@ -1977,6 +2126,8 @@ return {
     if (!t.repeat) TIMERS.delete(id);
     t.fn.apply(G, t.args);
   },
+  popstate: function (json) { dispatch(G, trusted(new PopStateEvent("popstate", { state: histState() }))); },
+  hashchange: function (oldURL, newURL) { dispatch(G, trusted(new HashChangeEvent("hashchange", { oldURL: oldURL, newURL: newURL }))); },
   lifecycle: function (n) {
     READY = n === 1 ? "interactive" : "complete";
     fire(DOCUMENT, "readystatechange", false, false);

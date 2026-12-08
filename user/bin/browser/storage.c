@@ -6,7 +6,8 @@
  * Items are UTF-16 code units, as JavaScript strings are. (The natives in domapi.c hand strings over through UTF-8, the one form
  * libjs copies every string into, so a lone surrogate arrives here as U+FFFD; the file format keeps one should that change.)
  * The quota counts what the items take as UTF-16: keys and values, two bytes per unit, 5 MiB per origin
- * (BR_STORAGE_QUOTA, $BROWSER_STORAGE_QUOTA); a setItem past it fails with QuotaExceededError and changes nothing.
+ * (BR_STORAGE_QUOTA, $BROWSER_STORAGE_QUOTA), and all the stores the browser holds together ten times that (BR_STORAGE_ORIGINS:
+ * every port and subdomain is an origin of its own); a setItem past either fails with QuotaExceededError and changes nothing.
  *
  * On disk: one file per origin in ~/.config/kyouko/storage ($BROWSER_STORAGE_DIR for tests), named by the origin with every
  * byte outside [a-z0-9.-] written as %XX ("https%3A%2F%2Fexample.org.json"), holding one JSON object of strings
@@ -256,7 +257,7 @@ static bool save(BrStore *s) {
     if (!file_of(s, path, sizeof path) || !store_dir(dir, sizeof dir)) return false;
     if (s->n == 0) { unlink(path); return true; }                     /* an empty store is no file */
     make_dirs(dir);
-    snprintf(tmp, sizeof tmp, "%s.new", path);
+    snprintf(tmp, sizeof tmp, "%s.%ld.new", path, (long)getpid());    /* (two browsers at once write files of their own: review F21) */
     FILE *f = fopen(tmp, "wb");
     if (!f) return false;
     fputc('{', f);
@@ -316,6 +317,10 @@ bool brst_item(const BrStore *s, const uint16_t *k, size_t kl, const uint16_t **
 int brst_set(BrCore *c, BrStore *s, const uint16_t *k, size_t kl, const uint16_t *v, size_t vl) {
     long at = find(s, k, kl);
     if (at >= 0 && s->items[at].vl == vl && (vl == 0 || !memcmp(s->items[at].v, v, vl * 2))) return 0;   /* the same value: nothing changes */
+    size_t old = at >= 0 ? (s->items[at].kl + s->items[at].vl) * 2 : 0, all = 0;
+    for (BrStore *t = c->stores; t; t = t->next) all += t->bytes;      /* review F21: every port and subdomain is an origin of its own, so
+                                                                          * the stores together have a quota too, ten origins' worth */
+    if (all - old + (kl + vl) * 2 > brst_quota() * BR_STORAGE_ORIGINS) return -1;
     int rc = put(s, k, kl, v, vl, true);
     if (rc == 0 && s->local) { s->dirty = true; c->stores_dirty = true; }
     return rc;

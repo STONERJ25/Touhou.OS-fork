@@ -384,7 +384,10 @@ of `arguments` is a SyntaxError (the specification's check of the environments b
 * Calls: 10000 nested calls by default (`max_call_depth`); the VM value stack is 1 MiB by default; native
   recursion is bounded by `c_stack_size` (512 KiB) and ends in RangeError "Maximum call stack size exceeded".
 * Strings: up to 2^30 - 1 code units. Arrays: the specification's 2^32 - 1. Map/Set: 2^27 entries.
-* Interrupts: `js_runtime_set_interrupt_handler`; an interrupt cannot be caught by `try/catch`.
+* Interrupts: `js_runtime_set_interrupt_handler`; an interrupt cannot be caught by `try/catch`. The handler is asked every 10 000
+  backward jumps of the interpreter and, since 2026-12-08, every 10 000 element accesses of Array.prototype's generic algorithms
+  (`builtins_array.c` `a_step`: `indexOf.call({length: 2 ** 53 - 1})` or a native callback never jumps back; the browser's security
+  review, F11), besides JSON, regular expressions, BigInt and `Atomics.wait`.
 
 ## Tests, conformance and speed
 

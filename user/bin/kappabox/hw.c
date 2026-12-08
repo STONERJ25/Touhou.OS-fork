@@ -118,13 +118,66 @@ APPLET(lsblk) {
     return 0;
 }
 
+/* The capability lines of one function from /proc/pcicaps (the kernel reads them from configuration space: kernel/arch/x86_64/hwinfo.c): the lines with
+ * one leading tab after the function's own line, and with -vv the two-tab detail lines too. */
+static void lspci_caps(const char *caps, const char *bdf, int verbose) {
+    if (!caps) return;
+    size_t bl = strlen(bdf);
+    for (const char *p = caps; *p;) {
+        const char *e = strchr(p, '\n');
+        size_t len = e ? (size_t)(e - p) : strlen(p);
+        if (len > bl && !strncmp(p, bdf, bl) && p[bl] == ':') {
+            for (const char *q = e ? e + 1 : p + len; *q == '\t';) {
+                const char *qe = strchr(q, '\n');
+                size_t ql = qe ? (size_t)(qe - q) : strlen(q);
+                if (verbose >= 2 || q[1] != '\t') printf("%.*s\n", (int)ql, q);
+                q = qe ? qe + 1 : q + ql;
+            }
+            return;
+        }
+        p = e ? e + 1 : p + len;
+    }
+}
+
+static char *lspci_slurp(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return NULL;
+    size_t cap = 4096, n = 0;
+    char *b = malloc(cap);
+    for (size_t got; b && (got = fread(b + n, 1, cap - n - 1, f)) > 0;) {
+        n += got;
+        if (n + 1 == cap) { char *nb = realloc(b, cap *= 2); if (!nb) { free(b); b = NULL; } else b = nb; }
+    }
+    fclose(f);
+    if (b) b[n] = 0;
+    return b;
+}
+
+/* lspci [-v | -vv]: the functions of /proc/pci; -v adds their BARs and the capability list (MSI with its vector count, 64-bit and per-vector masking bits,
+ * MSI-X with its table size, PCI Express with the port type, power management), -vv the details of each capability. */
 APPLET(lspci) {
-    int verbose = argc > 1 && !strcmp(argv[1], "-v");
+    int verbose = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-v")) verbose = verbose > 1 ? verbose : 1;
+        else if (!strcmp(argv[i], "-vv") || !strcmp(argv[i], "-vvv")) verbose = 2;
+        else { kb_error("usage: lspci [-v | -vv]"); return 2; }
+    }
     FILE *f = fopen("/proc/pci", "r");
     if (!f) { kb_error("/proc/pci: %s", strerror(errno)); return 1; }
-    char line[256];
-    while (fgets(line, sizeof line, f)) if (verbose || isxdigit((unsigned char)line[0])) fputs(line, stdout);
+    char *caps = verbose ? lspci_slurp("/proc/pcicaps") : NULL;
+    char line[256], cur[16] = "";
+    while (fgets(line, sizeof line, f)) {
+        if (isxdigit((unsigned char)line[0])) {
+            if (cur[0]) lspci_caps(caps, cur, verbose);
+            sscanf(line, "%15s", cur);
+            fputs(line, stdout);
+        } else if (verbose) {
+            fputs(line, stdout);
+        }
+    }
+    if (cur[0]) lspci_caps(caps, cur, verbose);
     fclose(f);
+    free(caps);
     return 0;
 }
 

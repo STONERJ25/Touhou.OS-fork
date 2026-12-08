@@ -267,6 +267,7 @@ const char *http_strerror(int err) {
     case HTTP_E_CALLBACK: return "stopped";
     case HTTP_E_UNSUPPORTED: return "the response uses a transfer coding other than chunked";
     case HTTP_E_NOMEM: return "out of memory";
+    case HTTP_E_REQUEST: return "the request was refused: its header fields are too long or malformed";
     default: return "unknown error";
     }
 }

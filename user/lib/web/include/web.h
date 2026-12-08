@@ -117,6 +117,8 @@ typedef enum {
     WEB_RES_IMAGE,                   /* <img>, <input type=image>, background-image, list-style-image */
     WEB_RES_SCRIPT,                  /* <script src> (only requested when a WebScriptHost is set) */
     WEB_RES_FONT,                    /* reserved: @font-face is not implemented */
+    WEB_RES_MODULE_SCRIPT,           /* <script type=module src>: what the loader is asked for (HTML fetches it in mode cors, and only a
+                                      * JavaScript MIME type runs); web_doc_resource_done treats it as a script */
 } WebResourceKind;
 
 typedef struct WebLoader {
@@ -202,6 +204,9 @@ void    web_doc_free(WebDoc *doc);
 int     web_doc_status(const WebDoc *doc);                     /* WEB_OK or WEB_E_NOMEM */
 const char *web_doc_url(const WebDoc *doc);
 const char *web_doc_base_url(const WebDoc *doc);               /* after <base href> */
+/* The document's URL changes without a new document (HTML 7.4: a fragment navigation, history.pushState/replaceState): the base
+ * URL follows unless a <base href> set it. Each call keeps a copy in the document's memory. WEB_OK or WEB_E_NOMEM. */
+int     web_doc_set_url(WebDoc *doc, const char *url);
 const char *web_doc_title(WebDoc *doc);                        /* the <title> text, whitespace collapsed; "" when none */
 const char *web_doc_charset(const WebDoc *doc);                /* the encoding used: "UTF-8", "windows-1252", "Shift_JIS"... */
 /* A URL as the document resolves it (against its base URL, WHATWG URL parsing as for links): the absolute URL in a new string

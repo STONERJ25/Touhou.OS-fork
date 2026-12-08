@@ -10,8 +10,10 @@ tests/host/browsertool.c, built by test_browser.py with AddressSanitizer and UBS
 
     python tools/hosttest.py discover -s tests/host -p "test_browser_net.py" -v
 """
+import hashlib
 import http.server
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -254,7 +256,7 @@ js [g1, g2, g3, g4, g5, g6].join(" / ")
 console""")
         self.assertEqual(js(out)[-1], "TypeError / cors,true,GET,,true / TypeError / opaque 0 / error / cors,b=1,true", out)
         log = last(out, "console")
-        self.assertIn("another origin, and the request's mode is same-origin", log)
+        self.assertIn("a redirect to another origin, which this request may not follow", log)     # mode same-origin: refused before B is asked (review F5)
         nav = [s["headers"] for s in self.b.seen[before:] if s["path"] == "/cors-star.json"]
         self.assertIn("lax=1", nav[0].get("cookie", ""), nav)                     # the navigation: B's Lax cookie is in the jar
         hop = [s["headers"] for s in self.b.seen[before:] if s["path"] == "/echo-star"]
@@ -353,6 +355,172 @@ js localStorage.clear(); localStorage.length""")
         self.assertEqual(r[3], "-1", out)                                           # name and value over 4096 bytes: refused
         self.assertEqual(r[4], "100001 fffd", out)                                  # (the lone surrogate comes back as U+FFFD)
         self.assertEqual(r[-1], "64 36 AbortError", out)                            # 64 in flight at most (the aborted one gave its place back)
+
+
+UPLOAD_FORM = """<!doctype html><html><head><meta charset="utf-8"><title>Upload</title></head><body>
+<form id="uf" method="post" action="/upload" enctype="multipart/form-data"><input name="title" value="Offering &amp; prayer">
+<input type="file" name="doc" id="doc" style="position:absolute;left:10px;top:100px;width:200px;height:30px">
+<input type="submit" id="send" value="Send" style="position:absolute;left:10px;top:200px;width:100px;height:30px"></form></body></html>"""
+
+
+def parse_multipart(seen):
+    """the parts of a multipart/form-data request: name, file name, type, size and a hash of the bytes (and the text of a field)"""
+    ctype = seen["headers"].get("content-type", "")
+    boundary = ctype.split("boundary=", 1)[1].encode() if "boundary=" in ctype else b"-"
+    parts = []
+    for chunk in seen["body"].split(b"--" + boundary)[1:]:
+        if chunk.startswith(b"--"):
+            break
+        head, _, data = chunk[2:].partition(b"\r\n\r\n")
+        data = data[:-2]
+        h = head.decode("utf-8", "replace")
+        name = re.search(r'; name="([^"]*)"', h).group(1)
+        fn = re.search(r'filename="([^"]*)"', h)
+        ct = re.search(r"Content-Type: ([^\r\n]*)", h)
+        parts.append({"name": name, "filename": fn.group(1) if fn else None, "type": ct.group(1) if ct else None, "size": len(data),
+                      "sha": hashlib.sha256(data).hexdigest()[:16], "text": None if fn else data.decode("utf-8", "replace")})
+    return ctype.split(";")[0], parts
+
+
+class Uploads(NetBase):
+    """Blob, File and FormData uploads (the File API, HTML 4.10.21.8): from scripts, and from a form with enctype=multipart/form-data"""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.a.httpd.routes["/upload-form.html"] = lambda s: (200, [("Content-Type", "text/html; charset=utf-8")], UPLOAD_FORM.encode())
+        cls.a.httpd.routes["/upload"] = lambda s: as_json({"ok": True})
+        cls.a.httpd.routes["/blob.bin"] = lambda s: (200, [("Content-Type", "application/x-kyouko")], bytes(range(256)))
+        cls.dir = Path(tempfile.mkdtemp(prefix="kyouko-upload-"))
+        cls.data = bytes(range(256)) * 2
+        cls.file = cls.dir / "shrine data.bin"
+        cls.file.write_bytes(cls.data)
+
+    @classmethod
+    def tearDownClass(cls):
+        super().tearDownClass()
+        shutil.rmtree(cls.dir, ignore_errors=True)
+
+    def uploads(self, since):
+        return [parse_multipart(s) for s in self.a.seen[since:] if s["path"] == "/upload" and s["method"] == "POST"]
+
+    def test_blob_and_file(self):
+        out = self.run_page("""js var b = new Blob(["h\\u00e9llo", new Uint8Array([33]), new Blob(["?"])], {type: "Text/Plain"}); [b.size, b.type, b instanceof Blob, Object.prototype.toString.call(b)].join(" ")
+js b.slice(1, 3).text().then(t => window.sl = t); b.slice(-2).arrayBuffer().then(a => window.tail = new Uint8Array(a).join(",")); "sliced"
+js var f = new File(["x"], "a.txt", {type: "text/plain", lastModified: 5}); [f.name, f.size, f.lastModified, f instanceof Blob, f.slice(0, 1) instanceof File].join(" ")
+js fetch("/blob.bin").then(r => r.blob()).then(x => window.rb = x.size + " " + x.type); var x = new XMLHttpRequest(); x.responseType = "blob"; x.onload = () => window.xb = x.response.size + " " + x.response.type; x.open("GET", "/blob.bin"); x.send(); "asked"
+run 1500
+js [sl, tail, rb, xb].join(" | ")""")
+        r = js(out)
+        self.assertEqual(r[0], "8 text/plain true [object Blob]", out)
+        self.assertEqual(r[2], "a.txt 1 5 true false", out)
+        self.assertEqual(r[-1], "é | 33,63 | 256 application/x-kyouko | 256 application/x-kyouko", out)
+
+    def test_formdata_with_files_from_a_script(self):
+        before = len(self.a.seen)
+        out = self.run_page("""js var bytes = new Uint8Array(256); for (var i = 0; i < 256; i++) bytes[i] = i; var fd = new FormData(); fd.append("who", "Reimu"); fd.append("file", new File([bytes, bytes], "two\\"quotes\\".bin", {type: "application/octet-stream"})); fd.append("blob", new Blob(["plain words"], {type: "text/plain"})); fd.append("named", new Blob(["x"]), "chosen.txt"); [fd.get("file").name, fd.get("blob").name, fd.get("named").name].join(" ")
+js fetch("/upload", {method: "POST", body: fd}).then(r => window.done = r.status); fetch("/upload", {method: "POST", body: new Blob(["{}"], {type: "application/json"})}); "sent"
+run 1500
+js done""")
+        self.assertEqual(js(out)[0], 'two"quotes".bin blob chosen.txt', out)
+        ups = [u for u in self.uploads(before) if u[0] == "multipart/form-data"]          # (the two requests may arrive in either order)
+        ctype, parts = ups[0]
+        self.assertEqual([(p["name"], p["filename"], p["type"], p["size"]) for p in parts],
+                         [("who", None, None, 5), ("file", "two%22quotes%22.bin", "application/octet-stream", 512), ("blob", "blob", "text/plain", 11),
+                          ("named", "chosen.txt", "application/octet-stream", 1)], parts)
+        self.assertEqual(parts[1]["sha"], hashlib.sha256(self.data).hexdigest()[:16])   # the bytes, all 256 values, exactly
+        blob_post = [s for s in self.a.seen[before:] if s["path"] == "/upload" and s["headers"].get("content-type") == "application/json"]
+        self.assertTrue(blob_post and blob_post[0]["body"] == b"{}", "a Blob body did not go with its type")
+
+    def test_a_form_that_sends_a_file(self):
+        before = len(self.a.seen)
+        out = session("""size 800 600
+go %s/upload-form.html
+wait 10
+js window.ch = []; document.getElementById("doc").addEventListener("change", e => ch.push(e.target.files.length + " " + e.target.files[0].name + " " + e.target.files[0].size)); document.getElementById("doc").files.length
+pick %s
+click @doc
+js ch.join()
+js var fd = new FormData(document.getElementById("uf")); fetch("/upload", {method: "POST", body: fd}).then(r => window.sent = r.status); "sent"
+run 1000
+click @send
+wait 10""" % (self.a.base, self.file))
+        r = js(out)
+        self.assertEqual(r[0], "0", out)                                                # nothing chosen yet
+        self.assertEqual(r[1], "1 shrine data.bin 512", out)                           # the change event saw the file
+        ups = self.uploads(before)
+        self.assertEqual(len(ups), 2, ups)
+        for ctype, parts in ups:                                                        # sent by a script, then by the form itself
+            self.assertEqual(ctype, "multipart/form-data")
+            self.assertEqual(parts[0]["name"], "title")
+            self.assertEqual(parts[0]["text"], "Offering & prayer")
+            f = [p for p in parts if p["name"] == "doc"][0]
+            self.assertEqual((f["filename"], f["type"], f["size"], f["sha"]), ("shrine data.bin", "application/octet-stream", 512, hashlib.sha256(self.data).hexdigest()[:16]))
+
+    def test_a_form_without_a_chosen_file(self):
+        before = len(self.a.seen)
+        out = session("size 800 600\ngo %s/upload-form.html\nwait 10\npick %s\njs document.getElementById(\"doc\").click(); document.getElementById(\"doc\").files.length\n"
+                      "console\nclick @send\nwait 10\n" % (self.a.base, self.file))
+        self.assertEqual(js(out)[0], "0", out)                                          # input.click() without the person's click: no dialog
+        self.assertIn("without a click of the person: refused", last(out, "console"), out)
+        ctype, parts = self.uploads(before)[0]
+        self.assertEqual([(p["name"], p["filename"], p["type"], p["size"]) for p in parts],
+                         [("title", None, None, 17), ("doc", "", "application/octet-stream", 0)], parts)
+
+
+class CookieFile(unittest.TestCase):
+    """the cookies that outlive the browser: kept in a file (loader.c), read back by the next start"""
+
+    @classmethod
+    def setUpClass(cls):
+        routes = routes_a()
+        routes["/keep"] = lambda s: (200, [("Content-Type", "text/html"), ("Set-Cookie", "keep=1; Max-Age=3600; Path=/"), ("Set-Cookie", "session=1; Path=/"),
+                                           ("Set-Cookie", "gone=1; Max-Age=0"), ("Set-Cookie", "old=1; Expires=Wed, 21 Oct 2015 07:28:00 GMT"),
+                                           ("Set-Cookie", "http=2; HttpOnly; Max-Age=3600; SameSite=Strict; Path=/"),
+                                           ("Set-Cookie", "far=1; Max-Age=999999999; Path=/")], b"<title>Kept</title>")
+        cls.a = Site(routes, "127.0.0.1")
+        cls.dir = Path(tempfile.mkdtemp(prefix="kyouko-cookies-"))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.a.close()
+        shutil.rmtree(cls.dir, ignore_errors=True)
+
+    def test_kept_across_restarts(self):
+        f = self.dir / "sub" / "cookies.txt"
+        out = session("""size 800 600
+go %s/keep
+wait 10
+js document.cookie = "tab=a\\tb; Max-Age=600"; document.cookie
+""" % self.a.base, BROWSER_COOKIE_FILE=str(f))
+        self.assertIn("tab=a\tb", js(out)[0], out)
+        text = f.read_text()
+        lines = [l.split("\t") for l in text.splitlines() if not l.startswith("#")]
+        names = {l[7]: l for l in lines}
+        self.assertEqual(sorted(names), ["far", "http", "keep", "tab"], text)          # no session cookie, nothing expired
+        self.assertEqual(names["http"][:7][3:6], ["0", "1", "strict"], text)          # (secure, http-only, same-site)
+        self.assertEqual(names["tab"][8], "a\\tb", text)                               # a tab inside a field is written \t
+        self.assertLessEqual(int(names["far"][6]), time.time() + 400 * 86400 + 60, text)   # at most 400 days away (RFC 6265bis)
+        before = len(self.a.seen)
+        session("size 800 600\ngo %s/echo\nwait 10\n" % self.a.base, BROWSER_COOKIE_FILE=str(f))
+        sent = [s["headers"].get("cookie", "") for s in self.a.seen[before:] if s["path"] == "/echo"][0]
+        self.assertEqual(sorted(sent.split("; ")), ["far=1", "http=2", "keep=1", "tab=a\tb"], sent)
+
+    def test_a_damaged_or_hand_edited_file(self):
+        f = self.dir / "edited.txt"
+        f.write_text("# a comment\n127.0.0.1\t1\t/\t0\t0\tlax\t%d\tgood\tyes\n127.0.0.1\t1\t/\t0\t0\tlax\t1000\tstale\tx\n"
+                     "not a cookie at all\n127.0.0.1\t1\t/\t0\t0\tlax\tsoon\tbad\tx\n" % (time.time() + 3600))
+        before = len(self.a.seen)
+        out = session("size 800 600\ngo %s/page.html\nwait 10\nconsole\njs document.cookie = \"new=1; Max-Age=60\"; document.cookie\n" % self.a.base,
+                      BROWSER_COOKIE_FILE=str(f))
+        sent = [s["headers"].get("cookie", "") for s in self.a.seen[before:] if s["path"] == "/page.html"][0]
+        self.assertEqual(sent, "good=yes")                                             # the expired one is swept, the damaged ones skipped
+        self.assertIn("2 lines of %s are not cookies" % f, " ".join(out), out)
+        text = f.read_text()
+        self.assertIn("\tgood\tyes", text)
+        self.assertIn("\tnew\t1", text)
+        self.assertNotIn("stale", text)                                                # the next write leaves the expired one out
+        self.assertNotIn("not a cookie", text)
 
 
 class Storage(unittest.TestCase):

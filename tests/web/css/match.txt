@@ -85,6 +85,22 @@ foreignObject           => foreignObject#fo
 clipPath                => clipPath#cp
 svg > *                 => foreignObject#fo clipPath#cp
 
+=== combinators that backtrack (the matcher's statuses: a child or sibling step that fails may be tried again higher up, a descendant step that finds nothing ends the search)
+<div id=a class=x><div id=b><div id=c class=x><p id=p><span id=s></span></p></div></div></div><div id=d class=y><i id=i1></i><b id=b1></b><i id=i2></i><u id=u1></u></div>
+.x > div span           => span#s
+.x > .x span            => ""
+.x .x > p > span        => span#s
+body > div > div span   => span#s
+.x div div span         => span#s
+.x div div div span     => ""
+.x div                  => div#b div#c.x
+div:not(.y) > div > div > p span => span#s
+#d > i ~ u              => u#u1
+#d > i + b ~ u          => u#u1
+.y i + i                => ""
+.y b ~ i                => i#i2
+div:has(> p span)       => div#c.x
+
 === syntax errors
 <p id=x></p>
 p >                     => invalid

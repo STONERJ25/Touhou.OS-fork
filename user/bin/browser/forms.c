@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 
 /* the engine's implicit submission (Enter in a text field); declared in user/lib/web/src/forms.c, not in web.h */
 WebAction forms_implicit_submit(WebDoc *d, WebNode *field);
@@ -70,6 +71,149 @@ void scroll_into_view(BrCore *c, BrPage *p, WebNode *el) {
 
 void page_navigate_action(BrCore *c, BrPage *p, WebAction *a) { core_action(c, p, a, true); }
 
+/* ---------------------------------------------------------------- multipart/form-data (HTML 4.10.21.8, RFC 7578) */
+
+typedef struct { char *p; size_t n, cap; bool bad; } Out;
+
+static void out_put(Out *o, const void *s, size_t n) {
+    if (o->bad) return;
+    if (o->n + n + 1 > o->cap) {
+        size_t nc = o->cap ? o->cap : 4096;
+        while (nc < o->n + n + 1) nc *= 2;
+        char *np = realloc(o->p, nc);
+        if (!np) { o->bad = true; return; }
+        o->p = np;
+        o->cap = nc;
+    }
+    memcpy(o->p + o->n, s, n);
+    o->n += n;
+}
+static void out_str(Out *o, const char *s) { out_put(o, s, strlen(s)); }
+
+/* a name or file name in a part's header: ", CR and LF as %22, %0D, %0A (HTML: "escaping a multipart/form-data name") */
+static void out_quoted(Out *o, const char *s) {
+    for (; *s; s++) {
+        if (*s == '"') out_str(o, "%22");
+        else if (*s == '\r') out_str(o, "%0D");
+        else if (*s == '\n') out_str(o, "%0A");
+        else out_put(o, s, 1);
+    }
+}
+
+/* a value with its line breaks as CR LF */
+static void out_crlf(Out *o, const char *s, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] == '\r') { out_str(o, "\r\n"); if (i + 1 < n && s[i + 1] == '\n') i++; }
+        else if (s[i] == '\n') out_str(o, "\r\n");
+        else out_put(o, s + i, 1);
+    }
+}
+
+static const char *mime_of(const char *path) {
+    static const char *const map[][2] = { { ".txt", "text/plain" }, { ".html", "text/html" }, { ".htm", "text/html" }, { ".css", "text/css" },
+        { ".js", "text/javascript" }, { ".json", "application/json" }, { ".png", "image/png" }, { ".jpg", "image/jpeg" }, { ".jpeg", "image/jpeg" },
+        { ".gif", "image/gif" }, { ".bmp", "image/bmp" }, { ".pdf", "application/pdf" }, { ".zip", "application/zip" }, { ".xml", "application/xml" } };
+    const char *dot = strrchr(path, '.');
+    if (dot && !strchr(dot, '/'))
+        for (size_t i = 0; i < sizeof map / sizeof map[0]; i++) if (!strcasecmp(dot, map[i][0])) return map[i][1];
+    return "application/octet-stream";
+}
+
+/* reads a chosen file whole (at most BR_MAX_UPLOAD); NULL and why when it cannot */
+uint8_t *core_read_upload(const char *path, size_t *len, char *why, size_t cap) {
+    *len = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) { snprintf(why, cap, "%s cannot be read", path); return NULL; }
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    rewind(f);
+    if (size < 0 || (unsigned long)size > BR_MAX_UPLOAD) { fclose(f); snprintf(why, cap, "%s is larger than the %u MiB the browser sends", path, BR_MAX_UPLOAD >> 20); return NULL; }
+    uint8_t *b = malloc((size_t)size + 1);
+    size_t got = b ? fread(b, 1, (size_t)size, f) : 0;
+    fclose(f);
+    if (!b) { snprintf(why, cap, "out of memory"); return NULL; }
+    *len = got;
+    return b;
+}
+
+const char *core_mime_of(const char *path) { return mime_of(path); }
+
+uint64_t core_mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+/* The entries of a form that posts with enctype=multipart/form-data: the engine's entry list (it gives it urlencoded: decoded here)
+ * as text parts, then a file part for every file input of the form (the chosen file, or an empty part without a name when none
+ * was chosen, as HTML says). The files come after the text: a server reads the parts by their names. */
+static char *form_multipart(BrCore *c, BrPage *p, WebNode *form, const char *body, size_t len, size_t *out_len, char *ctype, size_t ccap) {
+    static unsigned counter;
+    char boundary[80];
+    snprintf(boundary, sizeof boundary, "----KyoukoFormBoundary%08x%08x", (unsigned)c->now_ms ^ 0x5bd1e995u, ++counter * 2654435761u);
+    snprintf(ctype, ccap, "multipart/form-data; boundary=%s", boundary);
+    Out o = { 0 };
+    for (size_t i = 0; i < len;) {                                       /* name=value&name=value, urlencoded */
+        size_t e = i;
+        while (e < len && body[e] != '&') e++;
+        char *pair = malloc(e - i + 1);
+        if (!pair) { o.bad = true; break; }
+        memcpy(pair, body + i, e - i);
+        pair[e - i] = 0;
+        for (char *q = pair; *q; q++) if (*q == '+') *q = ' ';
+        char *eq = strchr(pair, '=');
+        char *val = eq ? eq + 1 : pair + strlen(pair);
+        if (eq) *eq = 0;
+        br_percent_decode(pair);
+        size_t vl = br_percent_decode(val);
+        out_str(&o, "--");
+        out_str(&o, boundary);
+        out_str(&o, "\r\nContent-Disposition: form-data; name=\"");
+        out_quoted(&o, pair);
+        out_str(&o, "\"\r\n\r\n");
+        out_crlf(&o, val, vl);
+        out_str(&o, "\r\n");
+        free(pair);
+        i = e + 1;
+    }
+    int n = 0, err = 0;
+    WebNode **files = web_query_selector_all(form, "input[type=file]", &n, &err);
+    for (int k = 0; k < n; k++) {
+        const char *name = web_element_get_attr(files[k], "name");
+        if (!name || !*name || web_element_get_attr(files[k], "disabled")) continue;
+        const struct BrChosen *ch = core_chosen(p, files[k]);
+        size_t fl = 0;
+        char why[300] = "";
+        uint8_t *data = ch ? core_read_upload(ch->path, &fl, why, sizeof why) : NULL;
+        if (ch && !data) { char line[400]; snprintf(line, sizeof line, "The form sends no file for \"%s\": %s", name, why); core_log(c, 2, line); }
+        const char *base = ch && data ? strrchr(ch->path, '/') : NULL;
+        out_str(&o, "--");
+        out_str(&o, boundary);
+        out_str(&o, "\r\nContent-Disposition: form-data; name=\"");
+        out_quoted(&o, name);
+        out_str(&o, "\"; filename=\"");
+        if (data) out_quoted(&o, base ? base + 1 : ch->path);
+        out_str(&o, "\"\r\nContent-Type: ");
+        out_str(&o, data ? mime_of(ch->path) : "application/octet-stream");
+        out_str(&o, "\r\n\r\n");
+        if (data) out_put(&o, data, fl);
+        out_str(&o, "\r\n");
+        free(data);
+    }
+    if (files) web_free(p->doc, files);
+    out_str(&o, "--");
+    out_str(&o, boundary);
+    out_str(&o, "--\r\n");
+    if (o.bad) { free(o.p); return NULL; }
+    *out_len = o.n;
+    return o.p;
+}
+
+static bool form_is_multipart(WebNode *form) {
+    const char *e = form ? web_element_get_attr(form, "enctype") : NULL;
+    return e && !strcasecmp(e, "multipart/form-data");
+}
+
 /* What web_doc_activate (or a form's submit()) asked for. With `events`, a submission first fires the form's submit event,
  * and a handler that calls preventDefault keeps the page where it is (HTML 4.10.21.3 "form submission algorithm", step "fire
  * submit"; form.submit() skips it). A javascript: URL runs in the page. */
@@ -77,8 +221,18 @@ void core_action(BrCore *c, BrPage *p, WebAction *a, bool events) {
     switch (a->kind) {
     case WEB_ACT_NAVIGATE: case WEB_ACT_SUBMIT:
         if (a->kind == WEB_ACT_SUBMIT && events && a->node && !brs_event(p->script, a->node, "submit", true, true)) break;
-        if (a->kind == WEB_ACT_SUBMIT && a->post) {                    /* its entries, application/x-www-form-urlencoded, as the body */
-            if (a->url) brc_navigate_post(c, a->url, a->body ? a->body : "", a->body ? a->body_len : 0, "application/x-www-form-urlencoded");
+        if (a->kind == WEB_ACT_SUBMIT && a->post) {                    /* its entries as the body: urlencoded, or multipart with its files */
+            if (!a->url) break;
+            if (form_is_multipart(a->node)) {
+                char ctype[120];
+                size_t n = 0;
+                char *mp = form_multipart(c, p, a->node, a->body ? a->body : "", a->body ? a->body_len : 0, &n, ctype, sizeof ctype);
+                if (mp) core_navigate_later(c, p, a->url, BR_NAV_LINK, mp, n, ctype);
+                else brc_note(c, "The form could not be sent: out of memory");
+                free(mp);
+                break;
+            }
+            core_navigate_later(c, p, a->url, BR_NAV_LINK, a->body ? a->body : "", a->body ? a->body_len : 0, "application/x-www-form-urlencoded");
             break;
         }
         if (a->url) {
@@ -87,7 +241,7 @@ void core_action(BrCore *c, BrPage *p, WebAction *a, bool events) {
                 else brc_note(c, p->script ? "Scripts are off for this page" : "This page runs no scripts");
             }
             else if (!strncasecmp(a->url, "mailto:", 7)) brc_note(c, "The browser does not hand mailto: links to a mail program");
-            else brc_navigate(c, a->url, BR_NAV_LINK);
+            else core_navigate_later(c, p, a->url, BR_NAV_LINK, NULL, 0, NULL);   /* (never now: the caller still holds p) */
         }
         break;
     case WEB_ACT_TOGGLED: p->layout_dirty = true; core_invalidate(c); break;
@@ -113,6 +267,17 @@ static bool is_checkable(WebNode *n) {
 /* A click's default action (the click event was not cancelled): a link, a submission, a check box changed through its label */
 void core_activate(BrCore *c, BrPage *p, WebNode *node) {
     if (!p->doc || !node) return;
+    if (web_node_is(node, "input") && web_element_get_attr(node, "type") && !strcasecmp(web_element_get_attr(node, "type"), "file") &&
+        !web_element_get_attr(node, "disabled")) {                       /* a file input: the person chooses a file (BrHost.choose_file) */
+        if (c->script_depth > 0 && (!c->user_input_ms || core_mono_ms() - c->user_input_ms > 5000)) {   /* input.click() from a script, with no click of the person
+                                                                          * just before (HTML "transient activation"): no dialog */
+            core_log(c, 1, "A script asked for the file dialog without a click of the person: refused");
+            return;
+        }
+        if (c->host.choose_file) c->host.choose_file(c->host.user, p->gen, node);
+        else brc_note(c, "This browser window cannot choose files");
+        return;
+    }
     WebAction a = web_doc_activate(p->doc, node);
     if (a.kind == WEB_ACT_TOGGLED && a.node && is_checkable(a.node)) {
         brs_event(p->script, a.node, "input", true, false);
@@ -190,9 +355,12 @@ static void ensure_visible(BrCore *c, BrPage *p) {
     if (!v) v = "";
     bool multi = web_node_is(n, "textarea");
     int cw = g.content.x1 - g.content.x0, ch = g.content.y1 - g.content.y0;
+    size_t vlen = strlen(v);
+    if (p->caret > vlen) p->caret = vlen;                                 /* (a script may have shortened the value behind the caret: review F14) */
+    if (p->anchor > vlen) p->anchor = vlen;
     if (!multi) {
         bool pw = is_password(n);
-        int cx = value_prefix_width(c, g.font, v, p->caret, pw), total = value_prefix_width(c, g.font, v, strlen(v), pw), pad = 2 * c->scale;
+        int cx = value_prefix_width(c, g.font, v, p->caret, pw), total = value_prefix_width(c, g.font, v, vlen, pw), pad = 2 * c->scale;
         if (total <= cw) p->field_scroll = 0;
         else {
             if (cx - p->field_scroll > cw - pad) p->field_scroll = cx - cw + pad;

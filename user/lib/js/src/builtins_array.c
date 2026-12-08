@@ -13,12 +13,25 @@
 
 /* ================================================================== element access by a 64-bit index */
 
+/* Every generic loop walks an array-like whose length the script chose (up to 2^53 - 1) through the five accessors below, and
+ * none of it is the interpreter's own loop: so each access counts down the interpreter's interrupt counter and asks the host's
+ * handler when it runs out, as a backward jump does. Without it Array.prototype.indexOf.call({length: 2 ** 53 - 1}) never came
+ * back, whatever time limit the host set (the browser's security review of 2026-12-08, F11). Nonzero: the interrupt's
+ * uncatchable error is pending. */
+static int a_step(JSContext *ctx) {
+    JSRuntime *rt = ctx->rt;
+    if (kz_likely(--rt->interrupt_count > 0)) return 0;
+    kz_poll_interrupt(ctx);
+    return kz_has_exception(ctx) ? -1 : 0;
+}
+
 static JSValue idx_key(JSContext *ctx, uint64_t k) {
     if (k <= KZ_MAX_INDEX) return KZ_KEY_FROM_INDEX((uint32_t)k);
     return kz_key_from_value(ctx, jv_number((double)k));
 }
 
 static int a_has(JSContext *ctx, JSValue o, uint64_t k) {
+    if (a_step(ctx)) return -1;
     JSObject *p = JV_OBJ(o);
     if (k < p->elem_len && p->elems[k] != JS_HOLE && !(p->h.flags & OBJ_EXOTIC)) return 1;
     KZ_ROOT(ctx, key);
@@ -28,6 +41,7 @@ static int a_has(JSContext *ctx, JSValue o, uint64_t k) {
 }
 
 static JSValue a_get(JSContext *ctx, JSValue o, uint64_t k) {
+    if (a_step(ctx)) return JS_EXCEPTION;
     if (k <= KZ_MAX_INDEX) return kz_get_index(ctx, o, (uint32_t)k);
     KZ_ROOT(ctx, key);
     key = idx_key(ctx, k);
@@ -36,6 +50,7 @@ static JSValue a_get(JSContext *ctx, JSValue o, uint64_t k) {
 }
 
 static int a_set(JSContext *ctx, JSValue o, uint64_t k, JSValue v) {
+    if (a_step(ctx)) return -1;
     if (k <= KZ_MAX_INDEX) return kz_set_index(ctx, o, (uint32_t)k, v, true) < 0 ? -1 : 0;
     KZ_ROOTS(ctx, r, 2);
     r[0] = v;
@@ -45,6 +60,7 @@ static int a_set(JSContext *ctx, JSValue o, uint64_t k, JSValue v) {
 }
 
 static int a_del(JSContext *ctx, JSValue o, uint64_t k) {
+    if (a_step(ctx)) return -1;
     KZ_ROOT(ctx, key);
     key = idx_key(ctx, k);
     if (key == JS_EXCEPTION) return -1;
@@ -52,6 +68,7 @@ static int a_del(JSContext *ctx, JSValue o, uint64_t k) {
 }
 
 static int a_create(JSContext *ctx, JSValue o, uint64_t k, JSValue v) {
+    if (a_step(ctx)) return -1;
     if (k <= KZ_MAX_INDEX) return kz_create_data_property(ctx, o, KZ_KEY_FROM_INDEX((uint32_t)k), v);
     KZ_ROOTS(ctx, r, 2);
     r[0] = v;
@@ -999,6 +1016,7 @@ typedef struct SortCtx {
 /* SortCompare(items[a], items[b]) < 0 ? returns 1 when b must come before a (strictly greater), 0, or -1 */
 static int sort_greater(SortCtx *sc, uint32_t a, uint32_t b) {
     JSContext *ctx = sc->ctx;
+    if (a_step(ctx)) return -1;                                  /* (millions of string comparisons are not the interpreter's either) */
     if (sc->cmp == JS_UNDEFINED) {
         JSString *x = JV_STR(sc->keys[a]), *y = JV_STR(sc->keys[b]);
         return kz_str_cmp(x, y) > 0;

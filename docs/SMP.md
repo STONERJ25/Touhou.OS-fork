@@ -1,10 +1,10 @@
 # All four cores: the SMP plan (2026-12-01)
 
 **The goal (the owner's priority 2 of 2026-11-30):** TouhouOS uses every core of the Dell's Core i5-7500 (four cores, no second thread per core), and
-devices interrupt instead of being polled (the I/O APIC and MSI). Today one core runs everything and the other three sit in the wait-for-SIPI state from
-the first second of the boot to the last. This page is the plan the lead and the agents build from, the way [UNIFIED_ROOT.md](UNIFIED_ROOT.md) is; each
-phase gets its state section here as it lands. Nothing of it is built yet: the only new file besides this page is the census script,
-`tools/smp-census.py`, which counts what the plan has to change and is meant to be rerun after every phase (the numbers should fall).
+devices interrupt instead of being polled (the I/O APIC and MSI). On 2026-12-01 one core ran everything and the other three sat in the wait-for-SIPI
+state from the first second of the boot to the last. This page is the plan the lead and the agents build from, the way [UNIFIED_ROOT.md](UNIFIED_ROOT.md) is;
+each phase gets its state section here as it lands (**phase A is built: the others start, check themselves and park**, see "State" at the end). The
+census script, `tools/smp-census.py`, counts what the plan has to change and is meant to be rerun after every phase (the numbers should fall).
 
 The decisions the owner should make first are at the end ("Decisions"); the short form: **one big lock first, then split it where measurements say**;
 **per-CPU data through GS with SWAPGS, the way Windows itself does it**; **one run queue**; **the I/O APIC only for the four legacy lines, MSI for
@@ -444,6 +444,13 @@ in `user/test/smpstress.c`; the census is the progress meter:
 
 ## Decisions for the owner (before phase A)
 
+**Decided on 2026-12-08 by the owner: "Yes, as recommended".** That settles 1 to 5 as recommended below: one big lock first, split by
+measurement; per-CPU data through GS with SWAPGS; one run queue; SMP the default once phase C passes on the Dell (`smp=off` stays); phase E beside C.
+For 6, the `smp=N` argument of `tools/qemu.py` comes with phase A; whether the everyday suite moves to `-smp 2` is decided when phase C lands. For 7,
+the read-only look happened on 2026-12-01 (`docs/logs/real-machine-2026-12-01-evening.log`, the project notes): the MADT lists 4 local APICs, all enabled, and one
+I/O APIC (id 2 at `0xfec00000`, GSI base 0); TouhouOS's `lspci -v` prints no PCI capabilities, so phase A adds a capability listing and the devices'
+`msi=`/`msix=` are read on the Dell with it.
+
 1. **One big lock first (Giant behind `irq_save`), split later by measurement** (recommended), or fine-grained locks from the start (each of the 339
    sections analysed and given its own lock: several rounds more before anything runs on two cores, with more room for subtle mistakes).
 2. **Per-CPU data through GS with SWAPGS** (recommended; the user GS base, the TEB, is kept in `IA32_KERNEL_GS_BASE` while the kernel runs, exactly as on
@@ -463,7 +470,116 @@ make shootdowns of the kernel half necessary), the x2APIC above 255 processors, 
 
 ## State
 
-Nothing built. The census script exists (`tools/smp-census.py`, 2026-12-01); rerun it at the end of every phase and put its table here.
+### Phase A on the Dell (2026-12-08, the lead; `docs/logs/dell-cpus-lspci-2026-12-08.txt`)
+
+Pushed on trial (`984826c1`) and confirmed: the MADT's 4 enabled processors; CPUs 1-3 are APIC 2, 4 and 6 as the plan expected, each arrived 1.21 to
+1.34 ms after its start-up IPI (each needed the second SIPI: nothing ran 200 us after the first) and parked after about 3.3 ms; all three in 107 ms;
+TSC offset 0 with a window of about +-230 counts; MTRRs the same as CPU 0's; the restart that installed the build went through with parked processors.
+The on-device check: 96 of 96. **Phase E's question is answered** (`lspci -vv`): every device it cares about has MSI: xHCI 8086:a2af (up to 8
+vectors, 64-bit), NVMe 14a4:2200 (MSI, maskable, and MSI-X with 19 vectors), AHCI 8086:a282 (32-bit), HDA 8086:a2f0, the I219 8086:15e3 (64-bit).
+
+### Phase A: the others start, check themselves and park (2026-12-08, branch `agent/smp-a`)
+
+**What exists.** Every program still runs on CPU 0; the others are started late in the boot, set themselves up like CPU 0, compare their TSC with it
+and halt with interrupts off for the rest of the boot. Files: `kernel/arch/x86_64/smp.c` (the start, the processor's own set-up, its traps, the
+watcher, `/proc/cpus`, the self test), `trampoline.asm` (real mode to long mode), `smp_traps.asm` (a parked processor's IDT stubs and two guarded MSR
+accesses), `kernel/include/smp.h`; the MADT part of `acpi.c`, the IPIs and an application processor's own APIC in `lapic.c`; the call in `kmain`.
+
+* **The list.** `acpi.c` keeps every MADT processor entry (types 0 and 9: APIC id, UID, flags) and the local APIC NMI entries (types 4 and 10).
+  CPU 0 is the boot processor (its own APIC id), the others are the *enabled* entries in table order, each APIC id once, at most 16
+  (`SMP_MAX_CPUS`). `acpi_cpu_count()` now counts enabled entries once each, as `acpi.h` always said (it counted online-capable hot-plug slots and
+  a processor listed as both type 0 and type 9 twice). `maxcpus=N` starts N-1; `smp=off` (also `nosmp`, `maxcpus=1`) starts none and keeps the old
+  log line word for word ("... sent to wait-for-SIPI (only the boot processor is used; the spare puppets stay in their box)"). `smp.phantom=ID`
+  (a test word) adds a processor nobody answers for.
+* **The start** (`smp_start()`, just before `process_init`, after `fb_tune`): the trampoline is copied to the highest free page below 0x9F000 (the
+  firmware's map says "free"; the page allocator never hands out the first MiB; QEMU: 0x9e000, start-up vector 0x9e); a temporary PML4 below 4 GiB
+  (three pages, kept) maps the first 2 MiB 1:1 and shares the kernel's half. Per processor: INIT, 10 ms (`udelay`, interrupts on), a start-up IPI,
+  a second one only when the trampoline's first instruction has not marked the page after 200 us, at most 100 ms to reach `ap_main`, 500 ms for its
+  set-up, the TSC check, the park. CPU 0 has interrupts off from the start-up IPI to the park. A processor that does not get there is logged (which
+  step it missed), gets another INIT (so it cannot wake inside a page that is reused) and is left out; the boot goes on.
+* **On the processor** (`ap_main`): its own GDT (gdt.c's layout) and TSS with three IST stacks (#DF, NMI, #MC as in idt.c) carved from one kernel
+  stack, an IDT of its own (every vector to `ap_trap`: the kernel's `trap_handler` works on CPU 0's current task and would run the scheduler), CPU 0's
+  CR0 (an INIT leaves CD and NW set), CPU 0's CR4 bits of a known set (PAE, PGE, OSFXSR, OSXMMEXCPT, SMEP, SMAP, OSXSAVE with XCR0, FSGSBASE, UMIP,
+  DE, PSE, PCE; any other bit of CPU 0's is reported, not copied) **plus CR4.MCE**, the FPU's reset state, the PAT and the MTRRs (variable, fixed and
+  the default type) with the SDM 11.11.7.2 sequence when anything differs, `syscall_init()` (process.c's own function: the BSP calls it only in
+  `process_init`, after the start, so copying CPU 0's MSRs would copy the firmware's), FS and GS bases 0, `IA32_TSC_ADJUST` set to CPU 0's (guarded),
+  machine-check banks that hold an old error logged and cleared, the local APIC (`lapic_ap_setup`: enabled in CPU 0's mode, every LVT masked, LINT0
+  too, LINT1 the NMI input when the MADT says so, timer masked); then the TSC check and `cli; hlt` in a loop.
+* **The TSC check:** CPU 0 and the processor take turns, 10 000 rounds each way, each turn reading the other's last published TSC and its own
+  (`lfence; rdtsc; lfence`). `TSC_OFFSET` is 0 when no reading ever went backwards, else the largest step back (counts behind CPU 0; negative: ahead);
+  `TSC_WINDOW` is where the true offset must lie (minus the smallest step CPU 0 saw .. plus the smallest step the processor saw).
+* **Parked:** an NMI is counted (`/proc/cpus`), logged by the `smp-watch` kernel thread (every 500 ms: a parked processor never prints, the console
+  has no lock across processors yet) and the processor halts again; a machine check keeps its bank, status and address for the log, clears the banks
+  and `MCG_STATUS` (so a second one is not a shutdown) and parks again, or halts on the spot when RIPV says it cannot go on; an exception (a bug here)
+  stops it with its vector and address in the log. Power off and restart need nothing from them: S5 and every reset way take all processors.
+* **`/proc/cpus`**, one row per processor (`CPU APIC STATE ARRIVED TSC_OFFSET TSC_WINDOW TSC_ADJUST MTRR NMI MCE`: states running, parked, missing,
+  stopped, off; MTRR `same`, `copied(N)` with the number of registers that differed, `DIFFERENT(N)` if they still differ after the copy), then the
+  summary lines. `/proc/acpi` ("processors: 4 (the boot processor runs the kernel, 3 parked: /proc/cpus)") and `/proc/hwinfo`
+  (`interrupts.processors`, `acpi.madt.lapics` with enabled processors only) say the same. The boot log has one line per processor:
+  `[Alice] smp: CPU 1 (APIC 1) arrived 0.77 ms after its start-up IPI ... and parked after 17.94 ms: TSC 0 counts behind CPU 0 (10000 rounds, window
+  -607..+439), MTRRs copied(7), PAT set`.
+* **The PCI capability listing for phase E:** `/proc/pcicaps` lists every capability of each function's standard list on lines of their own,
+  `lspci -v` prints them in `lspci`'s words (`Capabilities: [d0] MSI: Enable- Count=1/1 Maskable- 64bit+`, `MSI-X: Enable- Count=5 Masked-`,
+  `Express (v1) Root Complex Integrated Endpoint, MSI 00`, `Power Management version 2`, SATA, subsystem, vendor-specific, advanced features) and
+  `lspci -vv` the details (the MSI address, data, mask and pending bits; the MSI-X table's and PBA's BAR and offset; DevCap and the link; the power
+  states). Only the first 256 bytes are reachable through 0xCF8/0xCFC: the PCIe extended capabilities (AER, ...) need ECAM.
+* **The harness:** `Qemu(smp=N)` in `tools/qemu.py` (default `TOUHOU_SMP`, else 1 as before; `--smp` for `run` and `boot`).
+
+**Measured in QEMU** (11.1, TCG, `-cpu max`, this PC shared with other agents): `-smp 2`: the processor arrived 0.77 ms after its start-up IPI and
+was parked after 18 ms, 36 ms in all. `-smp 4`: arrivals 0.18 to 1.14 ms, parked after 10 to 29 ms (most of it the 10 000 TSC rounds), 108 to 126
+ms for all three (30 of them the INIT waits). TSC offset 0 every time, windows about -960..+720 counts. Under TCG the trampoline often had not run
+200 us after the first start-up IPI (the virtual processor's thread wakes late), so the second one went out; harmless (a start-up IPI to a processor
+that left wait-for-SIPI is ignored). In QEMU the others' MTRRs differ from CPU 0's in 7 registers when they start (unverified whether QEMU's INIT or
+the firmware leaves them so; an INIT on real hardware keeps them), so every start in QEMU runs the copy; `-cpu max` offers no `TSC_ADJUST`.
+With `TOUHOU_CPU=Skylake-Client-noTSX-IBRS` (GenuineIntel, family 6 model 94, the model closest to the Dell) the same: arrivals 0.25 to 0.93 ms,
+parked after 12 to 22 ms, 105 ms for all, TSC offset 0, MTRRs copied(7), and no `TSC_ADJUST` under TCG either. QEMU's MADT: four type-0 entries
+(APIC ids 0-3, enabled), one local APIC NMI entry (all processors, LINT1), one I/O APIC.
+
+**What to expect on the Dell** (to try after the merge: `cat /proc/cpus`, `dmesg | grep smp:`, `lspci -vv`): the MADT lists four enabled
+processors (log of 2026-12-01); the plan expects APIC ids 0, 2, 4, 6 (Intel leaves room for a second thread per core); TSC offsets 0 (invariant TSC,
+`TSC_ADJUST` 0 on each, both to be confirmed); MTRRs `same` unless `fb_tune` added a write-combining range there (then `copied(2)`); arrivals well
+under a millisecond; the whole start about 35 ms (three INIT waits of 10 ms). Then `lspci -vv` answers phase E's MSI question for the NVMe, xHCI, AHCI,
+HDA and I219 functions. If the start hangs the machine, `smp=off` (or `maxcpus=1`) on the command line, and the update's trial start falls back by
+itself. Worth one careful try later, only with the owner's yes: `reboot acpi` (the SMI reset register froze the Dell with the others in
+wait-for-SIPI; parked in `hlt` they can answer an SMI).
+
+**Tests** (`tests/case_smp.py`, all pass): `smp_cores_start_and_park` (-smp 4), `smp_two_processors`, `smp_one_processor_says_so` (-smp 1),
+`smp_off_keeps_the_old_way` (also `nosmp`), `smp_maxcpus_two`, `smp_missing_processor_is_left_out` (`smp.phantom=9`: left out after 100 ms),
+`smp_nmi_on_parked_processors` (QMP `inject-nmi`, twice), `smp_machine_check_on_parked_processor` (HMP `mce`, twice: without CR4.MCE QEMU resets the
+machine), `smp_selftest` (-smp 4: the list over made-up MADTs, the TSC verdict, the trampoline's layout, the real start, an NMI through the ICR to each
+parked processor, a processor nobody answers for), `smp_power_off_with_parked_processors`, `smp_restart_starts_them_again` (QEMU allowed to reset:
+the next boot starts and parks them again), `smp_lspci_capabilities` (e1000e and HDA). With parked processors the other groups were run as
+`TOUHOU_SMP=4 python tests/run_all.py smp_,selftest,utest,clock_,threads_,power_`: 27 tests, 0 failed, none flaky (2026-12-08; the `selftest` there
+includes the SMP part's real start, so it runs with three parked processors too).
+
+**What phase A showed for phase B:**
+* `trap_handler` cannot be every processor's entry as it is: it ends in `task_on_trap_return` for every vector, the NMI included, and the NMI path
+  logs through the console. Phase B's NMI path must not touch the scheduler or take the console lock (the plan's sign test for GS is not enough).
+* The SYSCALL MSRs are set in `process_init`, after the start: phase B's per-CPU set-up should call the set-up functions on each processor (as
+  `ap_main` calls `syscall_init`), not copy CPU 0's registers at an arbitrary moment.
+* CPU 0's own CR4.MCE is whatever the firmware left (`cpu_init` does not set it), so a machine check on CPU 0 can still reset the machine; phase B
+  should set it there too and give CPU 0 the same machine-check record as the others.
+* QMP `inject-nmi` reaches a processor only through its LINT1 when its APIC is enabled (QEMU delivers it as LINT1): the plan's NMI test with a TEB in
+  GS needs LINT1 programmed on every processor (done here for the others; CPU 0 keeps the firmware's).
+* In QEMU the others start with MTRRs that differ from CPU 0's, so QEMU always exercises the copy; a `same` there would mean the copy was skipped.
+* The per-processor record (`Cpu` in smp.c: its GDT, TSS, stacks, APIC id, counters) is the start of phase B's `Cpu`; `ap_self()` finds it by the
+  CPUID APIC id, which GS replaces.
+
+**The census after phase A** (`python tools/smp-census.py`; `main` at `04109d81`, the tree phase A started from, against `agent/smp-a`; 229 files,
+70 592 lines of `kernel/`). The categories that moved, all from the new files:
+
+| category | main | phase A | why |
+|---|---:|---:|---|
+| `stated` | 30 in 20 files | 26 in 18 | the lines of `lapic.c`, `acpi.c` and `hwinfo.c` that said only the boot processor is used are gone, but for the `smp=off` log line, kept word for word on purpose |
+| `cpu_setup` | 16 in 3 | 27 in 5 | the application processor's set-up in smp.c (CR0, CR4, PAT, MTRRs, lgdt/lidt/ltr, FPU): the per-CPU set-up the plan wants there |
+| `msr_this_cpu` | 28 in 6 | 42 in 7 | smp.c's MSRs (MTRRs, TSC_ADJUST, machine-check banks), the APIC base in lapic.c |
+| `atomics` | 16 in 6 | 34 in 7 | the start's stages, the TSC turns and the parked processors' counters |
+| `globals`, `volatile` | 401, 219 | 421, 236 | smp.c's records and the TSC turn words |
+| `irq_save`, `cli_sti` | 345, 16 | 347, 19 | the IPI send and the start window; `cli; hlt` of the park and the trampoline |
+| `busy_wait`, `tlb_local`, `kthreads`, `cpu_count` | 93, 16, 24, 15 | 100, 18, 25, 19 | the start's bounded waits, the MTRR sequence's flushes, `smp-watch`, the processor counts in the new messages |
+
+Unchanged, as phase A leaves them to B: `sched_globals` 32, `cpu_tables` 36 (gdt.c's one GDT and TSS: the others' are smp.c's own), `current` 282,
+`refcount` 24, `pte_change` 25.
 
 ## Appendix: the interrupts-off sections that sleep or touch hardware (2026-12-01, `--sections`)
 

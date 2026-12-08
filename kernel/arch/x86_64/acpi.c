@@ -3,7 +3,7 @@
  *
  *   RSDP -> XSDT (or RSDT) -> FADT   power registers (PM1a/PM1b control blocks), the reset register
  *                          -> DSDT   the \_S5 object: the sleep type that means "soft off"
- *                          -> MADT   how many processors there are (only the boot one is used)
+ *                          -> MADT   the processors (their APIC ids, for the SMP start in smp.c) and the I/O APICs
  *
  * There is no AML interpreter: _S5 is found by scanning the DSDT for the byte pattern that every firmware uses.
  * Real machines (unlike QEMU's fixed ports) need this to power off, and many only reset through the FADT.
@@ -19,6 +19,7 @@
 #include "initcall.h"
 #include "input.h"
 #include "task.h"
+#include "smp.h"
 
 typedef struct {
     char sig[8]; u8 checksum; char oem[6]; u8 revision; u32 rsdt; u32 length; u64 xsdt; u8 ext_checksum; u8 reserved[3];
@@ -174,14 +175,54 @@ static void parse_fadt(const SdtHeader *t) {
     }
 }
 
+/* The MADT's processors (ACPI 6.5 5.2.12: type 0 "Processor Local APIC" with an 8-bit APIC id, type 9 "Processor Local x2APIC" with a 32-bit one) are kept with
+ * their APIC id, UID and flags for the SMP start (smp.c), and so are the local APIC NMI entries (types 4 and 10: which LINT pin of which processor is wired to
+ * the NMI). A processor counts when its "enabled" flag is set; "online capable" without it is a slot for a processor that may be plugged in later. A firmware may
+ * list a processor twice, as type 0 and as type 9: it counts once. */
+#define MADT_MAX_LAPICS 64
+#define MADT_MAX_NMI    16
+static AcpiLapic g_lapics[MADT_MAX_LAPICS];
+static int g_nlapics;                   /* entries seen; only the first MADT_MAX_LAPICS are kept */
+static struct { u32 uid; u16 flags; u8 lint; } g_lnmi[MADT_MAX_NMI];
+static int g_nlnmi;
+
+static void note_lapic(u32 apic_id, u32 uid, u32 flags, u8 type) {
+    if (flags & 1) {
+        bool seen = false;
+        for (int i = 0; i < g_nlapics && i < MADT_MAX_LAPICS; i++) seen |= g_lapics[i].apic_id == apic_id && (g_lapics[i].flags & 1);
+        if (!seen) A.cpus++;
+    }
+    if (g_nlapics < MADT_MAX_LAPICS) g_lapics[g_nlapics] = (AcpiLapic){ .apic_id = apic_id, .uid = uid, .flags = flags, .type = type };
+    g_nlapics++;
+}
+
 static void parse_madt(const SdtHeader *t) {
     const u8 *p = (const u8 *)t + 44, *end = (const u8 *)t + t->length;
     while (p + 2 <= end && p[1] >= 2 && p + p[1] <= end) {
-        if (p[0] == 0 && p[1] >= 8 && (*(const u32 *)(p + 4) & 3)) A.cpus++;               /* processor local APIC: enabled / online-capable */
-        else if (p[0] == 9 && p[1] >= 16 && (*(const u32 *)(p + 8) & 3)) A.cpus++;         /* x2APIC */
+        if (p[0] == 0 && p[1] >= 8) note_lapic(p[3], p[2], *(const u32 *)(p + 4), 0);                                     /* UID, APIC id, flags */
+        else if (p[0] == 9 && p[1] >= 16) note_lapic(*(const u32 *)(p + 4), *(const u32 *)(p + 12), *(const u32 *)(p + 8), 9);   /* x2APIC id, flags, UID */
         else if (p[0] == 1 && p[1] >= 12 && A.nioapic < 8) A.ioapic[A.nioapic++] = *(const u32 *)(p + 4);     /* I/O APIC: its register window */
+        else if (p[0] == 4 && p[1] >= 6 && g_nlnmi < MADT_MAX_NMI)                                                          /* UID (0xFF: all), flags, LINT# */
+            g_lnmi[g_nlnmi++] = (typeof(g_lnmi[0])){ .uid = p[2] == 0xFF ? 0xFFFFFFFFu : p[2], .flags = *(const u16 *)(p + 3), .lint = p[5] };
+        else if (p[0] == 10 && p[1] >= 12 && g_nlnmi < MADT_MAX_NMI)                                                        /* flags, UID (all ones: all), LINT# */
+            g_lnmi[g_nlnmi++] = (typeof(g_lnmi[0])){ .uid = *(const u32 *)(p + 4), .flags = *(const u16 *)(p + 2), .lint = p[8] };
         p += p[1];
     }
+}
+
+int acpi_lapic_entries(AcpiLapic *out, int max) {
+    for (int i = 0; i < g_nlapics && i < MADT_MAX_LAPICS && i < max; i++) out[i] = g_lapics[i];
+    return g_nlapics;
+}
+
+bool acpi_lapic_nmi(u32 uid, u8 *lint, u16 *flags) {
+    for (int i = 0; i < g_nlnmi; i++) {
+        if (g_lnmi[i].uid != uid && g_lnmi[i].uid != 0xFFFFFFFFu) continue;
+        *lint = g_lnmi[i].lint;
+        *flags = g_lnmi[i].flags;
+        return true;
+    }
+    return false;
 }
 
 /* The I/O APICs the firmware describes (physical addresses of their register windows); returns how many, at most `max`. */
@@ -367,7 +408,7 @@ static size_t proc_acpi(char *buf, size_t cap) {
     n += (size_t)snprintf(buf + n, cap - n, "rsdp:        %#lx\n", (unsigned long)A.rsdp);
     n += (size_t)snprintf(buf + n, cap - n, "revision:    %u\n", A.revision);
     n += (size_t)snprintf(buf + n, cap - n, "oem:         %s\n", A.oem);
-    n += (size_t)snprintf(buf + n, cap - n, "processors:  %d (only the boot processor is used)\n", A.cpus);
+    n += (size_t)snprintf(buf + n, cap - n, "processors:  %d (the boot processor runs the kernel, %d parked: /proc/cpus)\n", A.cpus, smp_parked_count());
     n += (size_t)snprintf(buf + n, cap - n, "pm1a_cnt:    %#x\n", A.pm1a_cnt);
     n += (size_t)snprintf(buf + n, cap - n, "pm1b_cnt:    %#x\n", A.pm1b_cnt);
     n += (size_t)snprintf(buf + n, cap - n, "poweroff:    %s\n", A.have_s5 ? "S5 (acpi)" : "legacy ports only");
