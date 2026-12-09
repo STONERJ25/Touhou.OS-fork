@@ -2,6 +2,7 @@
 """Runs a command while it holds one of a few shared "QEMU slots", so that parallel agents do not run more QEMU guests than this PC can host.
 
   python tools/qemu-slot.py [--slots 2] [--wait 7200] -- python tests/run_all.py update_
+  python tools/qemu-slot.py --first 3 --slots 2 -- ...      slots 3 and 4 only: the lead's own pair while the agents share 0 to 2 (the project's internal briefs)
 
 A guest slows down 2 to 5 times when the PC is overloaded, and timing-dependent tests then fail for no reason of their own: with a dozen agents at work, every QEMU test run (tests/run_all.py,
 tools/suite.py, anything that starts qemu-system-x86_64) goes through this wrapper. Host tests (tools/hosttest.py) and builds do not need it.
@@ -27,10 +28,10 @@ def slots_dir():
     return d
 
 
-def acquire(d, slots, wait, label):
+def acquire(d, slots, wait, label, first=0):
     start, last_said = time.time(), 0.0
     while True:
-        for i in range(slots):
+        for i in range(first, first + slots):
             f = d / f"slot{i}.lock"
             try:
                 if f.exists() and time.time() - f.stat().st_mtime > 90:
@@ -45,7 +46,7 @@ def acquire(d, slots, wait, label):
             sys.exit("qemu-slot: no slot became free in time")
         if time.time() - last_said > 60:
             holders = []
-            for i in range(slots):
+            for i in range(first, first + slots):
                 try:
                     holders.append((d / f"slot{i}.lock").read_text().strip())
                 except OSError:
@@ -63,13 +64,14 @@ def main(argv=None):
     k = argv.index("--")
     ap = argparse.ArgumentParser()
     ap.add_argument("--slots", type=int, default=2)
+    ap.add_argument("--first", type=int, default=0, help="the first slot's number (--first 3 --slots 2: slots 3 and 4)")
     ap.add_argument("--wait", type=int, default=7200)
     opts, cmd = ap.parse_args(argv[:k]), argv[k + 1:]
     if not cmd:
         print(__doc__)
         return 2
     d = slots_dir()
-    lock = acquire(d, opts.slots, opts.wait, " ".join(cmd)[:80])
+    lock = acquire(d, opts.slots, opts.wait, " ".join(cmd)[:80], opts.first)
     stop = threading.Event()
 
     def mine():

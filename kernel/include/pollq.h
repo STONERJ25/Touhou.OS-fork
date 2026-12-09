@@ -58,11 +58,9 @@ typedef struct PollEntry {
  * (-EINTR). Returns the number of ready entries; every revents is set. */
 long pollq_wait(PollEntry *e, int n, u64 deadline, unsigned flags);
 
-/* The same for the native poll(2) structure. */
-long pollq_poll(struct gpollfd *fds, u64 nfds, u64 deadline, unsigned flags);
-
-/* The longest vector one poll call takes (select builds at most this many entries too): a process has at most FD_HARD_MAX (4096) descriptors, but a vector may name
- * one several times, and the entries are kernel memory for the length of the call, so the bound is this and not the table's. */
-#define PQ_MAX_ENTRIES 1024
+/* poll(2) over a vector in the calling program's memory (struct gpollfd, which is Linux's struct pollfd as well: int fd, short events, short revents): the
+ * native poll and ppoll and the Linux personality's (kernel/linux/epoll.c) all end here. At most RLIMIT_NOFILE entries (EINVAL beyond, as poll(2) says; a vector
+ * may name one descriptor several times below that); the entries are kernel memory for the length of the call. Writes revents back. */
+long pollq_poll_user(u64 ufds, u64 nfds, u64 deadline, unsigned flags);
 
 #endif

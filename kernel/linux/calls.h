@@ -24,7 +24,8 @@ long lnx_fstatfs(TrapFrame *tf);
 long lnx_fchdir(TrapFrame *tf);
 long lnx_flock(TrapFrame *tf);
 long lnx_sync_file_range(TrapFrame *tf);
-long lnx_fsync(TrapFrame *tf);                                   /* fsync and fdatasync (fsops.c) */
+long lnx_fsync(TrapFrame *tf);                                   /* fsync (fsops.c) */
+long lnx_fdatasync(TrapFrame *tf);                               /* fdatasync (fsops.c) */
 long lnx_fchmod(TrapFrame *tf);
 long lnx_fchmodat(TrapFrame *tf);
 long lnx_fchmodat2(TrapFrame *tf);
@@ -97,12 +98,19 @@ long lnx_waitid(TrapFrame *tf);
 long lnx_wait4(TrapFrame *tf);
 
 /* kernel/linux/ids.c */
+long lnx_setuid(TrapFrame *tf);
+long lnx_setgid(TrapFrame *tf);
 long lnx_setreuid(TrapFrame *tf);
 long lnx_setregid(TrapFrame *tf);
 long lnx_setresuid(TrapFrame *tf);
 long lnx_getresuid(TrapFrame *tf);
 long lnx_setresgid(TrapFrame *tf);
 long lnx_getresgid(TrapFrame *tf);
+long lnx_setfsuid(TrapFrame *tf);
+long lnx_setfsgid(TrapFrame *tf);
+long lnx_capget(TrapFrame *tf);
+long lnx_capset(TrapFrame *tf);
+bool may_inspect(const Process *caller, const Process *p);      /* proc(5): may CALLER read P's maps, environ, descriptors (ptrace access, read mode) */
 
 /* kernel/linux/timers.c */
 long lnx_times(TrapFrame *tf);

@@ -210,9 +210,12 @@ static const char *base_name(const char *path) {
  * for it /tmp stays /tmp, the one name that works there. In the real tree /tmp and /home stay as they are written too: a Linux program sees them as directories (kernel/fs/vfs.c,
  * is_shared_place), so the name in maps and /proc/<pid>/exe is the same whichever personality started the program. */
 void path_canonical(VNode *root, const char *in, char *out, size_t n) {
-    char *work = kmalloc(4 * PATH_MAX);
-    if (!work) { strlcpy(out, in, n); return; }
-    char *cur = work, *rest = work + PATH_MAX, *tmp = work + 2 * PATH_MAX, *trial = work + 3 * PATH_MAX;
+    char *cur = kmalloc(PATH_MAX), *rest = kmalloc(PATH_MAX), *tmp = kmalloc(PATH_MAX), *trial = kmalloc(PATH_MAX);     /* four single pages, not one block of 16 KiB */
+    if (!cur || !rest || !tmp || !trial) {
+        strlcpy(out, in, n);
+        kfree(cur); kfree(rest); kfree(tmp); kfree(trial);
+        return;
+    }
     const Cred *cred = current->proc ? &current->proc->cred : NULL;
     bool real_tree = root ? root == vfs_root() : !(current->proc && current->proc->root);
     cur[0] = 0;
@@ -241,9 +244,9 @@ void path_canonical(VNode *root, const char *in, char *out, size_t n) {
             break;
         }
         if (S_ISLNK(v->mode) && v->ops && v->ops->readlink && links < 20) {
-            ssize_t r = v->ops->readlink(v, tmp, PATH_MAX - 1);
+            ssize_t r = v->ops->readlink(v, tmp, PATH_MAX);
             vnode_put(v);
-            if (r > 0) {
+            if (r > 0 && r < PATH_MAX) {                                /* (a target that fills the buffer may be cut: the link stays a name) */
                 tmp[r] = 0;
                 const char *remain = rest + ro;
                 while (*remain == '/') remain++;                        /* where the link would lead: an absolute target from the top, a relative one from its directory */
@@ -266,7 +269,10 @@ void path_canonical(VNode *root, const char *in, char *out, size_t n) {
         vnode_put(v);
     }
     strlcpy(out, cur[0] ? cur : "/", n);
-    kfree(work);
+    kfree(cur);
+    kfree(rest);
+    kfree(tmp);
+    kfree(trial);
 }
 
 /* One word of the new user stack, read through the new page tables (the address space has not been switched to yet). */
@@ -352,9 +358,9 @@ static int exec_file(Process *p, const char *path, char *const argv[], char *con
     if (!S_ISREG(f->vn->mode)) { file_put(f); return -EACCES; }
     if (vfs_access(f->vn, &p->cred, X_OK)) { file_put(f); return -EACCES; }
     if (vfs_deny_write_access(f->vn)) { file_put(f); return -ETXTBSY; }    /* execve(2): a file open for writing does not run (a script only for the exec, a program for its life) */
-    char abs[256];
-    path_normalize(p->cwd_path, path, abs, sizeof abs);
-    file_set_path(f, abs);                                              /* the segments we map from it are named after it in /proc/<pid>/maps */
+    char *abs = kmalloc(PATH_MAX);                                      /* (a heap page: exec_file recurses for #! scripts, and PATH_MAX is 4096) */
+    if (abs && path_normalize(p->cwd_path, path, abs, PATH_MAX) == 0) file_set_path(f, abs);   /* the segments we map from it are named after it in /proc/<pid>/maps */
+    kfree(abs);
 
     char head[160];
     memset(head, 0, sizeof head);
@@ -398,10 +404,13 @@ static int exec_file(Process *p, const char *path, char *const argv[], char *con
         w->root = w->abi == ABI_LINUX ? linux_exec_root(p) : NULL;     /* a Linux process keeps its root; a native one enters the Linux root, if there is one */
         w->decide = false;
     }
-    if (w->abi == ABI_LINUX) {                                          /* Linux names a mapped file by its canonical path (links resolved): /usr/lib/... where the program said /lib/... */
-        char canon[256];
-        path_canonical(w->lookup_root, abs, canon, sizeof canon);
-        file_set_path(f, canon);
+    if (w->abi == ABI_LINUX && f->path) {                               /* Linux names a mapped file by its canonical path (links resolved): /usr/lib/... where the program said /lib/... */
+        char *canon = kmalloc(PATH_MAX);
+        if (canon) {
+            path_canonical(w->lookup_root, f->path, canon, PATH_MAX);
+            file_set_path(f, canon);
+            kfree(canon);
+        }
     }
 
     AddrSpace nas;
@@ -411,13 +420,23 @@ static int exec_file(Process *p, const char *path, char *const argv[], char *con
     nas.exe_deny = f->vn;                                               /* the new address space keeps the file closed to writers while it runs it (uvm_destroy lets go) */
     u64 entry, sp, argv_u, envp_u;
     int argc;
-    u32 fmode = f->vn->mode, fuid = f->vn->uid, fgid = f->vn->gid;      /* for setuid/setgid programs */
+    /* The set-id step (execve(2), credentials(7)), for both personalities since 2026-12-08: a set-user-ID file makes its owner the effective user, a set-group-ID
+     * file its group the effective group, unless the process asked for no new privileges (prctl PR_SET_NO_NEW_PRIVS). The run is "secure" (AT_SECURE, which makes
+     * the C library ignore LD_PRELOAD and the like) when the new effective ids are not the real ones; such a process is not dumpable (its /proc/<pid> is root's),
+     * and neither is one whose program file its user may not read. The saved ids become the effective ones at every execve (below). Until 2026-12-08 a program of
+     * the Linux personality never got the ids, while its credential calls had no saved ids: docs/UNIFIED_ROOT.md, "State: Linux privileges".
+     * Where the bits count depends on the personality (F12 of docs/reviews/2026-12-08-phase4.md): TouhouOS's own set-id programs (eiki, su, passwd, pwcheck)
+     * come from the initrd, which is unpacked into the root tmpfs, so a native program's bits count there only; one on the OUTSIDEWORLD volume, HUMANVILLAGE,
+     * /BambooForest (/tmp) or a disk mounted by hand runs with the caller's ids, whatever its mode says. A Linux program follows Linux's rule wherever it lives:
+     * its bits count unless the process asked for no new privileges or the mount is nosuid (the ext4 glue hides them then). */
+    u32 fmode = f->vn->mode, fuid = f->vn->uid, fgid = f->vn->gid;
     u8 abi = w->abi;
-    if (abi == ABI_LINUX) fmode &= ~(u32)(S_ISUID | S_ISGID);         /* until phase 4 of docs/UNIFIED_ROOT.md a program under the Linux personality runs with the
-                                                                       * caller's ids, however its file got the bits (dpkg, cp): only TouhouOS's own set-id programs
-                                                                       * (eiki, su, passwd, pwcheck: native) change them (the lead's decision of 2026-12-01) */
-    LinuxImage img = { .secure = (fmode & (S_ISUID | S_ISGID)) != 0,
-                       .euid = (fmode & S_ISUID) ? fuid : p->cred.uid, .egid = (fmode & S_ISGID) ? fgid : p->cred.gid };
+    if (p->cred.no_new_privs) fmode &= ~(u32)(S_ISUID | S_ISGID);
+    if (abi != ABI_LINUX && f->vn->mount != vfs_root()->mount) fmode &= ~(u32)(S_ISUID | S_ISGID);
+    u32 neu = (fmode & S_ISUID) ? fuid : p->cred.uid, neg = (fmode & S_ISGID) ? fgid : p->cred.gid;
+    bool secure = neu != p->ruid || neg != p->rgid;
+    bool unreadable = vfs_access(f->vn, &p->cred, R_OK) != 0;
+    LinuxImage img = { .secure = secure, .euid = neu, .egid = neg };
     char **reordered = abi != p->abi ? path_for_personality(envp, abi == ABI_LINUX) : NULL;    /* a change of personality: PATH puts the new world's tools first */
     char *const *env = reordered ? reordered : envp;
     if (abi == ABI_LINUX) {                                             /* position-independent programs and interpreters too (kernel/linux/loader.c) */
@@ -451,6 +470,10 @@ static int exec_file(Process *p, const char *path, char *const argv[], char *con
     /* Point of no return: swap address spaces. */
     if (fmode & S_ISUID) p->cred.uid = fuid;                          /* the effective id becomes the file's owner; the real one stays */
     if (fmode & S_ISGID) p->cred.gid = fgid;
+    p->cred.suid = p->cred.uid;                                       /* every execve: the saved ids are the effective ones */
+    p->cred.sgid = p->cred.gid;
+    p->cred.undumpable = secure || unreadable;
+    if (secure && p->rlim.cur[RLIMIT_STACK] > 8u << 20) p->rlim.cur[RLIMIT_STACK] = 8u << 20;   /* a secure run starts with a sane stack limit, as Linux's (_STK_LIM) */
     AddrSpace old = p->as;
     p->as = nas;
     if (p->abi != abi) current->sig_blocked &= ~sigbit(SIGCANCEL);    /* signal 31 means "cancellation is off" to a native program and SIGSYS to a Linux one: a mask carries neither over */
@@ -473,13 +496,19 @@ static int exec_file(Process *p, const char *path, char *const argv[], char *con
     task_set_fs_base(current, 0);                                     /* the new program sets up its own TLS */
     task_set_gs_base(current, 0);                                     /* and no GS base (SYS_gsbase) */
     strlcpy(p->name, base_name(abi == ABI_LINUX ? w->comm_path : argv && argv[0] ? argv[0] : path), sizeof p->name);      /* a Linux program's comm is the last component of the path it was started by, as ps(1) shows it */
-    path_normalize(p->cwd_path, path, p->exe, sizeof p->exe);              /* /proc/<pid>/exe */
+    char *full = kmalloc(PATH_MAX);                                   /* /proc/<pid>/exe: worked out at full length, then kept in Process.exe (as much as it holds) */
+    bool whole = full && path_normalize(p->cwd_path, path, full, PATH_MAX) == 0;
     linux_root_adopt(p, w->root);                                     /* "/" is the Linux tree's top for a Linux program started from a native one, the real root for a native program */
-    if (abi == ABI_LINUX) {                                           /* a Linux program's /proc/<pid>/exe is the canonical path, as on Linux (the dynamic linker takes $ORIGIN from it) */
-        char exe[256];
-        path_canonical(NULL, p->exe, exe, sizeof exe);
-        strlcpy(p->exe, exe, sizeof p->exe);
+    if (whole && abi == ABI_LINUX) {                                  /* a Linux program's /proc/<pid>/exe is the canonical path, as on Linux (the dynamic linker takes $ORIGIN from it) */
+        char *canon = kmalloc(PATH_MAX);
+        if (canon) {
+            path_canonical(NULL, full, canon, PATH_MAX);
+            strcpy(full, canon);
+            kfree(canon);
+        }
     }
+    strlcpy(p->exe, whole ? full : path, sizeof p->exe);
+    kfree(full);
     p->arg_start = a_start;
     p->arg_end = a_end;
     p->env_start = e_start;

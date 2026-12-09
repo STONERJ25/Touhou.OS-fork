@@ -1,12 +1,17 @@
-/* hakurei-session: starts the window server and the desktop shell, and ends when either of them does. */
+/* hakurei-session: starts the window server and the desktop shell, and ends when either of them does. In a desktop (not the login screen) it also
+ * starts the Wayland bridge, when the installed Linux root has libwayland-client, so the Linux programs started from the desktop find
+ * $XDG_RUNTIME_DIR/wayland-0 from the first moment (docs/WAYLAND.md, "State: W1": why at login and not on demand). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <gensokyo.h>
+
+#define BRIDGE "/ScarletDevilMansion/bin/wayland-bridge"
 
 static pid_t spawn(const char *path) {
     pid_t pid = fork();
@@ -17,11 +22,22 @@ static pid_t spawn(const char *path) {
     return pid;
 }
 
-/* hakurei-session            the desktop: window server + hakurei-shell
+/* Does the Linux root have what a Wayland program links against? Without it there is nobody to serve, and the bridge is not started. */
+static bool wayland_wanted(void) {
+    static const char *const libs[] = { "/usr/lib/x86_64-linux-gnu/libwayland-client.so.0", "/usr/lib64/libwayland-client.so.0",
+                                        "/usr/lib/libwayland-client.so.0" };
+    struct stat st;
+    if (stat(BRIDGE, &st) < 0) return false;
+    for (unsigned i = 0; i < sizeof libs / sizeof libs[0]; i++) if (stat(libs[i], &st) == 0) return true;
+    return false;
+}
+
+/* hakurei-session            the desktop: window server + hakurei-shell (+ the Wayland bridge, see above)
  * hakurei-session --greeter  the login screen: window server + hakurei-greeter (run by init as root) */
 int main(int argc, char **argv) {
     const char *front = "/ScarletDevilMansion/bin/hakurei-shell";
     if (argc > 1 && !strcmp(argv[1], "--greeter")) front = "/ScarletDevilMansion/bin/hakurei-greeter";
+    else gap_session_env((unsigned)getuid(), "wayland");      /* a desktop is a Wayland session for what it starts, also one started by hand from a text console (docs/WAYLAND.md) */
     gap_setname("session");
     pid_t server = spawn("/ScarletDevilMansion/bin/fairyd");
     if (server < 0) { perror("hakurei-session: fork"); return 1; }
@@ -33,6 +49,9 @@ int main(int argc, char **argv) {
         usleep(50000);
         waited++;
     }
+    bool desktop = !(argc > 1 && !strcmp(argv[1], "--greeter"));
+    pid_t bridge = desktop && wayland_wanted() ? spawn(BRIDGE) : -1;
+    int bridge_restarts = 0;
     pid_t shell = spawn(front);
     int rc = 0;
     for (;;) {
@@ -41,7 +60,17 @@ int main(int argc, char **argv) {
         if (pid < 0) break;
         if (pid == shell) { rc = WIFEXITED(status) ? WEXITSTATUS(status) : 1; break; }
         if (pid == server) { rc = 3; break; }
+        if (pid == bridge) {                                                    /* a crash: start it again, three times at most */
+            bridge = -1;
+            if (WIFEXITED(status) && WEXITSTATUS(status) == 0) gap_log("the Wayland bridge ended");   /* by itself: fairyd went away */
+            else if (bridge_restarts++ < 3) {
+                gap_log("the Wayland bridge ended; starting it again");
+                sleep(1);
+                bridge = spawn(BRIDGE);
+            } else gap_log("the Wayland bridge ended a fourth time; the session goes on without it");
+        }
     }
+    if (bridge > 0) kill(bridge, SIGTERM);
     if (rc != 3) kill(server, SIGTERM);
     kill(shell, SIGTERM);
     for (int i = 0; i < 40; i++) {                                              /* give them a moment, then insist */

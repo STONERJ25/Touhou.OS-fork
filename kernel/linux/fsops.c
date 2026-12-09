@@ -239,9 +239,12 @@ long lnx_utimensat(TrapFrame *tf) {
     return with_path_vnode((int)A0(tf), A1(tf), (flags & LNX_AT_SYMLINK_NOFOLLOW) != 0, do_times, &t);
 }
 
-/* linkat(olddirfd, old, newdirfd, new, flags): a hard link; both names must start from the same directory (the working directory in practice), as with renameat. */
+/* linkat(olddirfd, old, newdirfd, new, flags): a hard link, each name taken from its own directory; with AT_SYMLINK_FOLLOW a final symbolic link of old is followed
+ * and the file it leads to is linked (both were missing until 2026-12-08: two different directories answered ENOSYS and the flag was ignored). An empty old with
+ * AT_EMPTY_PATH is ENOENT here (at_path): linking an open file by its descriptor is not done. */
 long lnx_linkat(TrapFrame *tf) {
-    if ((int)A4(tf) & ~(LNX_AT_SYMLINK_FOLLOW | LNX_AT_EMPTY_PATH)) return -EINVAL;
+    int flags = (int)A4(tf);
+    if (flags & ~(LNX_AT_SYMLINK_FOLLOW | LNX_AT_EMPTY_PATH)) return -EINVAL;
     char *a, *b;
     VNode *ba, *bb;
     File *ha, *hb;
@@ -249,7 +252,7 @@ long lnx_linkat(TrapFrame *tf) {
     if (rc) return rc;
     rc = at_path((int)A2(tf), A3(tf), &b, &bb, &hb);
     if (rc) { at_done(a, ha); return rc; }
-    rc = (ba == bb || b[0] == '/') ? vfs_link(a, b, &me()->cred, ba) : -ENOSYS;
+    rc = vfs_link(ba, a, bb, b, &me()->cred, (flags & LNX_AT_SYMLINK_FOLLOW) != 0);
     at_done(a, ha);
     at_done(b, hb);
     return rc;
@@ -395,19 +398,23 @@ long lnx_flistxattr(TrapFrame *tf) { return (int)A0(tf) < 0 ? -EBADF : listxattr
 /* posix_fadvise and msync are hints: the page cache and the write-back do not exist, so there is nothing to advise or flush. */
 long lnx_hint(TrapFrame *tf) { (void)tf; return 0; }
 
-/* fsync(fd) and fdatasync(fd) (fsync(2)): the filesystem of the file writes back what it holds for it (VNodeOps.sync: ext4 commits its journal, which on this
- * driver covers the whole volume; FAT writes the file's clusters and its directory entry); a filesystem without the operation keeps nothing back (tmpfs).
- * EBADF for a descriptor that is not open, EINVAL for one with no file behind it (a pipe or a socket), as Linux answers. fdatasync is fsync here: the metadata a
- * fdatasync could leave out is committed with the rest anyway. */
-long lnx_fsync(TrapFrame *tf) {
+/* fsync(fd) and fdatasync(fd) (fsync(2)): the filesystem of the file writes back what it holds for it (VNodeOps.sync: ext4 commits its journal when the file
+ * changed in the running transaction; FAT writes the file's clusters and its directory entry); a filesystem without the operation keeps nothing back (tmpfs).
+ * fdatasync asks VNodeOps.datasync when the filesystem has it (ext4: a file whose only change is its times needs no commit), else sync. EBADF for a descriptor
+ * that is not open, EINVAL for one with no file behind it (a pipe or a socket), as Linux answers. */
+static long fsync_common(TrapFrame *tf, bool datasync) {
     File *f = fd_get_ref(me(), (int)A0(tf));
     if (!f) return -EBADF;
     long rc = 0;
     if (!f->vn) rc = -EINVAL;
+    else if (f->vn->ops && datasync && f->vn->ops->datasync) rc = f->vn->ops->datasync(f->vn);
     else if (f->vn->ops && f->vn->ops->sync) rc = f->vn->ops->sync(f->vn);
     file_put(f);
     return rc;
 }
+
+long lnx_fsync(TrapFrame *tf) { return fsync_common(tf, false); }
+long lnx_fdatasync(TrapFrame *tf) { return fsync_common(tf, true); }
 
 long lnx_getpgrp(TrapFrame *tf) { (void)tf; return me()->pgid; }
 

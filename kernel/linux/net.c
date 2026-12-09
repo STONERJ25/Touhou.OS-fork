@@ -12,6 +12,7 @@
  * System V x86-64 ABI for the structure layouts (netabi.h); the behaviour is checked against a real Linux by tests/linux/src/net_*.c and net2_*.c.
  */
 #include "linux.h"
+#include "initcall.h"
 #include "kernel.h"
 #include "cpu.h"
 #include "irq.h"
@@ -287,7 +288,12 @@ static long cmsg_collect(const struct lnx_msghdr *mh, File *sf, File ***fds, int
         } else if (inet && h.cmsg_level == (v6 ? LNX_SOL_IPV6 : LNX_SOL_IP)) {
             rc = cmsg_inet(v6, &h, data, dlen, o);
         }
-        off += LNX_CMSG_ALIGN((size_t)h.cmsg_len);
+        /* The last message's padding may lie beyond msg_controllen: libwayland sends CMSG_LEN, not CMSG_SPACE, of its descriptors (20 bytes for
+         * one). Stepping past the end would make total - off wrap and the next header be read from beyond the buffer: a kernel #GP in memcpy
+         * (GTK 3's first wl_shm.create_pool did it, 2026-12-08). Linux's CMSG_NXTHDR ends the walk there too. */
+        size_t step = LNX_CMSG_ALIGN((size_t)h.cmsg_len);
+        if (step > total - off) break;
+        off += step;
     }
     kfree(ctl);
     if (rc) {
@@ -557,6 +563,17 @@ long lnx_recvmsg(TrapFrame *tf) {
     file_put(f);
     return rc;
 }
+
+/* The native personality's sendmsg and recvmsg (SYS_sendmsg, SYS_recvmsg, 2026-12-08: the descriptor passing a Wayland bridge needs, docs/WAYLAND.md phase W0) are
+ * these same two handlers, not a second copy: the native struct msghdr, struct cmsghdr, struct iovec and struct ucred (user/libc/include/sys/socket.h) have Linux's
+ * layout, and SOL_SOCKET, SCM_RIGHTS, SCM_CREDENTIALS, SO_PASSCRED and the MSG_ flags have Linux's values (shared/netabi.h), as the native sockets' other numbers
+ * always had. What a personality changes is decided further down by the caller's own ABI, as for recv (unix_recv_msg: a stream whose peer closed with data unread
+ * gives a Linux program ECONNRESET once, a native one end of file). Registered here, as l3.c registers the native mknod, because the work is here. */
+static void native_msg_init(void) {
+    syscall_register(SYS_sendmsg, lnx_sendmsg);
+    syscall_register(SYS_recvmsg, lnx_recvmsg);
+}
+INITCALL(native_msg_init);
 
 /* sendmmsg(fd, msgvec, vlen, flags): the messages one after the other; the result is how many went out, an error only if the first one failed. */
 long lnx_sendmmsg(TrapFrame *tf) {

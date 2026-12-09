@@ -55,6 +55,9 @@ ssize_t recvfrom(int fd, void *buf, size_t n, int flags, struct sockaddr *from, 
     return (ssize_t)__ret(__sc6(SYS_recvfrom, fd, (long)buf, (long)n, flags, (long)from, (long)fromlen));
 }
 
+ssize_t sendmsg(int fd, const struct msghdr *msg, int flags) { return (ssize_t)__ret(__sc3(SYS_sendmsg, fd, (long)msg, flags)); }
+ssize_t recvmsg(int fd, struct msghdr *msg, int flags) { return (ssize_t)__ret(__sc3(SYS_recvmsg, fd, (long)msg, flags)); }
+
 int getsockname(int fd, struct sockaddr *addr, socklen_t *len) { return (int)__ret(__sc3(SYS_getsockname, fd, (long)addr, (long)len)); }
 int getpeername(int fd, struct sockaddr *addr, socklen_t *len) { return (int)__ret(__sc3(SYS_getpeername, fd, (long)addr, (long)len)); }
 

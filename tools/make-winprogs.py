@@ -28,8 +28,9 @@ PROGRAMS = {
     "called_import": (0x140000000, []),
     "reloc": (0x140000000, []),
     "reloc_low": (0x400000, []),          # reloc.c again, at the address of winrun's own program: winrun has to move it
-    "otherdll": (0x140000000, ["user32"]),
+    "otherdll": (0x140000000, ["gdi32"]),
     "files": (0x140000000, []),
+    "mscrt": (0x140000000, ["msvcrt"]),  # windows-proc: msvcrt.dll as MinGW programs call it (the system's on Windows, the built-in one under winrun)
 }
 SOURCE = {"reloc_low": "reloc"}
 CRT = Path("tests/win/crt")
@@ -44,6 +45,7 @@ W4_PROGRAMS = {
     "view": ([], []),
     "moves": ([], []),
     "console": ([], ["ntdll"]),           # windows-console: the C runtime's kernel32 calls, RtlUnwindEx's consolidation and longjmp, the stack overflow
+    "spawn": ([], []),                    # windows-proc: CreateProcessW, pipes, exit codes, jobs
 }
 # W4: the test DLLs (tests/win/dllsrc, freestanding, DllMain is the entry): name -> (base, extra objects of tests/win/crt, more lld-link options). All at
 # one base: whichever is loaded second has to be moved. lld-link writes the import library NAME.lib next to NAME.dll.
@@ -85,7 +87,7 @@ def stale(out, deps):
 def main():
     clang, lld, dlltool = tool("clang"), tool("lld-link"), tool("llvm-dlltool")
     (ROOT / OUT / "obj").mkdir(parents=True, exist_ok=True)
-    for lib in ("kernel32", "user32", "ntdll", "shell32", "ole32"):
+    for lib in ("kernel32", "gdi32", "ntdll", "shell32", "ole32", "msvcrt"):
         d, l = Path("tests/win") / f"{lib}.def", OUT / f"{lib}.lib"
         if stale(l, [d]):
             run([dlltool, "-m", "i386:x86-64", "-d", d.as_posix(), "-l", l.as_posix()])

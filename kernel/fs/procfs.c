@@ -402,27 +402,29 @@ static void describe_file(const File *f, char *out, size_t n) {
 
 static ssize_t proclink_readlink(VNode *v, char *buf, size_t n) {
     const ProcLink *pl = v->priv;
-    char tmp[256];
+    char *tmp = kmalloc(PATH_MAX);                              /* a working directory or an open file's path may be that long (256 bytes until 2026-12-08) */
+    if (!tmp) return -ENOMEM;
     tmp[0] = 0;
+    const size_t tmpsz = PATH_MAX;
     u64 f = irq_save();                                         /* the process cannot exit while we copy */
     Process *p = process_by_pid(pl->pid);
     if (p && p->state != PROC_ZOMBIE) {
         switch (pl->kind) {
-        case PL_CWD: strlcpy(tmp, p->cwd_path, sizeof tmp); break;
-        case PL_EXE: strlcpy(tmp, p->exe, sizeof tmp); break;
+        case PL_CWD: strlcpy(tmp, p->cwd_path, tmpsz); break;
+        case PL_EXE: strlcpy(tmp, p->exe, tmpsz); break;
         case PL_FD: {
             File *fl = (pl->fd >= 0 && pl->fd < fd_slots(p)) ? p->fds[pl->fd] : NULL;
-            if (fl) describe_file(fl, tmp, sizeof tmp);
+            if (fl) describe_file(fl, tmp, tmpsz);
             break;
         }
         }
     }
     irq_restore(f);
-    if (!tmp[0]) return -ENOENT;
-    size_t len = strlen(tmp);
-    if (len > n) len = n;
-    memcpy(buf, tmp, len);
-    return (ssize_t)len;
+    ssize_t len = tmp[0] ? (ssize_t)strlen(tmp) : -ENOENT;
+    if (len > (ssize_t)n) len = (ssize_t)n;
+    if (len > 0) memcpy(buf, tmp, (size_t)len);
+    kfree(tmp);
+    return len;
 }
 
 static void proclink_release(VNode *v) { kfree(v->priv); }

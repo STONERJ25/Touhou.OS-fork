@@ -7,8 +7,12 @@
 
 The hash field is one of:
 
+@ $6$_SALT_$_HASH_
+    SHA-512 crypt (5000 rounds; `$6$rounds=N$SALT$HASH` with N rounds), what passwd(1) writes since 2026-12-08: the scheme of the public specification "Unix crypt using SHA-256 and SHA-512", which the Linux distribution's su, sudo, login and passwd read and write too, so one password works for both. `$5$` (SHA-256 crypt) is read as well.
 @ $gap$_SALT_$_HEX_
-    A salted SHA-256: the hex digest of the salt followed by the password. This protects the residents from each other, not from an attacker who has a copy of the file and time to spare, and it makes no claim to more.
+    TouhouOS's older hash, a salted SHA-256 repeated 3001 times. It is still accepted; the next `passwd` replaces it with `$6$`.
+@ $y$...
+    yescrypt, the default of a stock Ubuntu: a valid line, but TouhouOS's own tools cannot check it. `linuxroot` sets the distribution to write `$6$` instead, so only a hash made elsewhere looks like this; set the password again with passwd(1).
 @ (empty)
     The account has no password: the empty password is accepted.
 @ !

@@ -261,7 +261,7 @@ WINAPI_ uint32_t winrun_process_start(void) {
     if (bad) {
         fflush(NULL);
         fprintf(stderr, "winrun: %s: DllMain refused DLL_PROCESS_ATTACH (0xc0000142, a DLL failed to initialize)\n", bad->name);
-        _exit(0x42);
+        winrun_exit(0xC0000142u);             /* STATUS_DLL_INIT_FAILED: a native parent sees 0x42 */
     }
     WinModule *exe = winrun_modules;
     tls_callbacks(exe, DLL_PROCESS_ATTACH);

@@ -292,6 +292,83 @@ unless the thread already runs on it (`kernel/sys/signal.c`, three lines in the 
 `winrun -v` also names every `GetProcAddress` that finds nothing built in, every `LoadLibrary` that fails, and, for an unhandled exception, RSP, the return address at
 RSP (a call through a null pointer) and the registers.
 
+## Starting other programs, and MinGW programs (windows-proc, 2026-12-08)
+
+**CreateProcessW** (`proc.c`) is a native `fork` and `execve`. The program is found as Microsoft documents it: the application name as given, or else the first
+token of the command line (quoted, or up to a blank; an unquoted name with blanks is tried at each blank, shortest first), with `.exe` added to a name that has no
+extension and no path, looked for in the parent program's directory, the current one, `C:\Windows\System32`, `C:\Windows\System`, `C:\Windows` and `PATH`; then once
+more without `.exe`, because native programs have no extension. **A Windows program** (the file starts with `MZ`) runs as `winrun --cmdline LINE --exit-fd N
+PROGRAM`: its `GetCommandLine` is the parent's string exactly (quotes, backslashes and all), and its winrun writes the **32-bit exit code** to the pipe on descriptor N
+when it ends (ExitProcess, an unhandled exception, a fast fail, TerminateProcess of itself: `winrun_exit`), so that `GetExitCodeProcess` gives 0x12345678 where a native
+status would keep 0x78. **Anything else** (a native or a Linux program, a script) is exec'd directly with the command line split by the Windows rules and the paths
+of its environment back in native form. The child gets `STARTF_USESTDHANDLES`' handles (or the parent's current standard handles, `SetStdHandle` included) as
+descriptors 0, 1 and 2. **Inherited handles:** with `bInheritHandles`, every file or pipe handle marked inheritable (`SECURITY_ATTRIBUTES.bInheritHandle` of
+`CreateFile` and `CreatePipe`, `DuplicateHandle`'s argument, `SetHandleInformation`'s `HANDLE_FLAG_INHERIT`, which `GetHandleInformation` reads back) keeps its
+descriptor open across the exec, and a Windows child's winrun is told the pairs of handle value and descriptor in `WINRUN_HANDLES` (removed before the program
+runs) and puts each at the same handle value, as Windows does, so that a value passed on the command line works in the child; with
+`EXTENDED_STARTUPINFO_PRESENT`, a `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` narrows that to the handles it names. Every other descriptor is
+closed in the child. Waitable objects (events, mutexes, threads, processes) live in winrun's memory and are not passed on. `lpEnvironment` (ANSI, or UTF-16
+with `CREATE_UNICODE_ENVIRONMENT`), `lpCurrentDirectory`, `CREATE_SUSPENDED` (the child waits on a pipe before its exec until `ResumeThread` of the thread
+handle) are honoured. The process handle is an object that a native thread of winrun signals when `waitpid`
+says the child is gone: `WaitForSingleObject`, `WaitForMultipleObjects`, `GetExitCodeProcess` (`STILL_ACTIVE` before), `TerminateProcess` (SIGKILL; the exit code is
+the one given), `GetProcessId`, `OpenProcess` (another handle to a child's process object, as Git's `waitpid` opens its child by id; any other process
+that exists stays running there: only children can be waited for). **Pipes:** `CreatePipe`, and `ReadFile` at the end of a pipe answers `FALSE` with `ERROR_BROKEN_PIPE` as on Windows (a file's end is
+still `TRUE` with 0 bytes); a write to a pipe nobody reads is `ERROR_NO_DATA` (winrun ignores SIGPIPE; its native children get the default back); `PeekNamedPipe` says
+whether data is there. **Job objects:** a job lists the processes assigned to it and `TerminateJobObject` ends them; limits are accepted and not enforced; the
+other attributes of `STARTUPINFOEX` are accepted and not used. `tests/win/crtsrc/spawn.c` (`windows_create_process`) prints what Windows 11 prints for all of it.
+
+**The environment in Windows form** (`paths.c`): at start winrun turns the native variables into what a Windows program expects: a list variable (a name ending in
+`PATH`, not `HOMEPATH`) whose elements are absolute native paths becomes their Windows forms joined by `;` (`PATH=/ScarletDevilMansion/bin:/usr/bin` is
+`C:\ScarletDevilMansion\bin;C:\usr\bin`), and a variable whose value is the absolute path of something that exists becomes its Windows form (`HOME`, `PWD`, `SHELL`).
+A native child gets them back (`;`-lists and drive paths to native ones). A Windows child keeps what its parent gave it: phase 2's variables (`USERPROFILE`, `TEMP`...)
+are set only by the first winrun.
+
+**The built-in msvcrt.dll** (`msvcrt.c`): the C runtime that programs built with MinGW-w64 import (the system's msvcrt.dll exists only in C:\Windows, which is
+never copied). About 400 functions and variables over the native libc: start and end (`__getmainargs` splits the command line by the Windows rules, `_initterm`, `atexit`/`_onexit`
+run by `exit` before `ExitProcess`, `_amsg_exit`, `signal`/`raise`/`abort` with msvcrt's message and status 3, `_beginthreadex`; the `_spawn` family and `_cwait` over CreateProcess: the
+arguments joined with single blanks as msvcrt does, without quoting them, `.com` and `.exe` tried, PATH searched by the `p` forms, `_P_WAIT`'s exit code or
+`_P_NOWAIT`'s handle; `system` has no command interpreter to run and says so); **streams** behind msvcrt's
+48-byte `FILE` (the program holds pointers into winrun's `_iob` table: `__iob_func`, `_iob`), buffered, with **text mode per descriptor**: LF goes out as CR LF and CR
+LF comes in as LF, the default as `_fmode` 0 says, `_setmode` and `_O_BINARY`/`_O_TEXT` switch it; the **printf family** with Microsoft's length modifiers (`l` is 32
+bits, `I64`, `I32`, `I`, `h` and `hh` alike), `%S`/`%C` for the other width, `%p` as 16 upper-case digits, floating point from **exact decimal digits** with msvcrt's
+rules (17 significant digits, then zeros; three-digit exponents, `1.234500e+003`; rounding half away from zero, `%.0f` of 2.5 is 3; `1.#INF00`, `-1.#IND00`), `%n`
+refused (the output stops and the call fails, as Windows 11's msvcrt.dll does), `_snprintf`'s -1 without a NUL when the text does not fit; **scanf**; the low-level
+calls (`_open`'s flags, `_read`/`_write` in text mode, `_lseeki64`, `_get_osfhandle`, `_open_osfhandle`, which hands the handle to the descriptor
+so that `_close` closes both, as Git's pipes to its children need, `_pipe`; a new file without `_S_IWRITE` is read-only but the descriptor that
+creates it may write, as on Windows: Git makes its object files so, and the kernel here refuses an open for writing of a file it creates read-only, so
+winrun makes it read-only after the open); names (`_stat64`'s layout, `_access`, `_mkdir`,
+`rename` that does not replace); strings and the "C" locale's `_pctype`; numbers with a 32-bit `long` (`strtol` clamps with `ERANGE`); msvcrt's own `rand`; `qsort`
+and `bsearch` with the program's `ms_abi` comparator (a merge sort of winrun's own); `errno` per thread with msvcrt's numbers and messages; time (`time_t` is 64
+bits; `strftime` of its own with every conversion msvcrt has); math. `tests/win/src/mscrt.c` calls msvcrt.dll the way a MinGW program does, without any C runtime of
+its own; on Windows 11 it uses the system's (the oracle) and under winrun the built-in one (`windows_msvcrt`).
+
+**user32, ws2_32 and crypt32** (`console.c`) are small built-ins now, because console programs import a few of their calls and use them only for some commands: a
+message box goes to standard error (IDOK), `WSAStartup` answers version 2.2, `WSAGetLastError` is the thread's last error, `gethostname`, the byte-order calls;
+crypt32 has no certificate store (opening one fails as for a store that does not exist: OpenSSL's libcrypto imports it for its Windows store loader); every other
+call of the three is a stub that names itself when it is called. (The load-time refusal test imports from GDI32.dll now: graphics stays out of scope.)
+
+**advapi32's security identifiers** (`security.c`): Git for Windows checks before every command in a repository that the directory belongs to the user who runs
+it (`safe.directory`): `GetNamedSecurityInfoW` gives the owner, the process token's `TokenUser` the user. A native owner becomes the SID
+S-1-5-21-1-2-3-(1000 + uid) and the token's user the same for the effective uid, so the check passes when the native owner is the user, as it does on Windows;
+`EqualSid`, `IsValidSid`, `GetLengthSid`, `CopySid`, `IsWellKnownSid` (Everyone, LocalSystem, Administrators, Users), `CheckTokenMembership` (no elevation),
+and for Git's message `ConvertSidToStringSidA` and `LookupAccountSidA`. `CreateSymbolicLink` fails with `ERROR_PRIVILEGE_NOT_HELD`, as for a user without
+Developer Mode (the development PC): `git init` tries one and then writes `core.symlinks = false`, as it does there. `CreateHardLink` is `link(2)`, as NTFS has hard links. `DeviceIoControl` answers
+`FSCTL_GET_REPARSE_POINT` with `ERROR_NOT_A_REPARSE_POINT` (the file systems here have none; Git's lock files follow links with it) and any other code with
+`ERROR_INVALID_FUNCTION`; `GetFileInformationByHandleEx` gives the basic, standard, attribute-tag and id classes from `fstat`;
+`GetLogicalProcessorInformationEx` describes the one processor `GetSystemInfo` reports (Git counts processors with it). ntdll's
+`NtQueryObject` gives a handle's basic information, its name (an anonymous pipe: the named-pipe device with nothing after it) and its type: Git asks the
+names of the pipes among its standard handles to recognise an MSYS2 terminal. `CreateFile` reads the specific
+rights of the access mask as well as the generic ones, and a handle with `FILE_APPEND_DATA` but not `FILE_WRITE_DATA` only appends (Git opens its reflogs so).
+
+**Running, with the same output as on Windows 11** (`windows_real_programs`): Git for Windows' MinGW tools with the DLLs that come next to them: `xz` (`--version`, and
+compressing and decompressing a file to the same MD5), `bzip2` and `brotli` (both ways), `xmlwf` (a document that is well-formed and one that is not), `envsubst`,
+`gettext`, OpenSSL 3.5 (`version`, `dgst -sha256`, `prime`, `base64`, `list`, AES-256-CBC with PBKDF2 and a fixed salt, to the same bytes and back), `odt2txt` (an
+OpenDocument file the test makes). **Git for Windows itself** (`windows_git`): `init`, `add`, `commit` with a fixed author and date (the same commit hash), `log`,
+`cat-file`, `status`, `gc`, `fsck` and `bundle create` print what they print on Windows and the bundle has the same bytes; the commit starts `git maintenance
+run --auto` as a child, `gc` starts the same eight children with the same command lines as on Windows (`pack-refs`, `reflog expire`, `repack`, whose two
+`pack-objects` talk to it through pipes, `prune`, `worktree prune`, `rerere gc`), `bundle create` a `pack-objects` that sends the pack back through a pipe, and
+**Scalar** (`scalar list`, another program of Git for Windows) starts `git config` to read its list.
+
 ## W4: the program's DLLs (`modules.c`)
 
 Every image is a module (`WinModule`: name, path, base and size, the entry, the `.pdata` and export directories, TLS): the program first, then its DLLs. **A DLL that is
@@ -341,9 +418,11 @@ has LockSemaphore and SpinCount); `RecursionCount` and `OwningThread` are kept u
 ## W2: the GS base, the TEB and the PEB
 
 **The kernel part** (2026-11-24, the only kernel change of the Windows work): `SYS_gsbase` (number 127, `shared/syscall.h`), in libc `gap_set_gsbase(base)` and
-`gap_get_gsbase()`. It sets the calling thread's `gs:` base: `Task.gs_base`, written to `IA32_GS_BASE` with `wrmsr` (not `WRGSBASE`: `CR4.FSGSBASE` stays off, so it
-works on the Kaby Lake Dell and under TCG alike) and loaded at every task switch next to the FS base (`kernel/sched/task.c`). The kernel itself never uses `gs` (no
-`swapgs`, no per-CPU area behind it; `gdt.c` loads a zero-based selector at boot), so the user value can simply stay loaded while the kernel runs. The rules: **fork
+`gap_get_gsbase()`. It sets the calling thread's `gs:` base: `Task.gs_base`, written with `wrmsr` (not `WRGSBASE`: `CR4.FSGSBASE` stays off, so it works on the
+Kaby Lake Dell and under TCG alike) and loaded at every task switch next to the FS base (`kernel/sched/task.c`). Since SMP phase B (2026-12-08, docs/SMP.md) the
+kernel has its own use for `gs`: while it runs, `IA32_GS_BASE` points at the CPU's per-CPU record, and the program's base waits in `IA32_KERNEL_GS_BASE`; `swapgs`
+on every way into the kernel from ring 3 and every way back exchanges the two, and NMI, #DF and #MC check which one is loaded (`kernel/include/percpu.h`,
+`isr.asm`). For a program nothing changed: its `gs:` is its TEB whenever it runs. The rules: **fork
 inherits** the base, **a new thread inherits** its creator's (both through `ThreadInit`), **execve clears** it, a **signal handler** runs with the thread's base and leaves it
 alone (signals do not touch it at all). A base at or above `0x800000000000` is `-EINVAL`. A Linux-personality clone does not inherit it (Linux programs use
 `arch_prctl`, which still has no `ARCH_SET_GS`). Test: `user/test/gstest.c` (`windows_gs_base_per_thread`): two threads with different bases read `gs:[0]` 3000 times
@@ -451,19 +530,23 @@ without unwind data, and the process ends as unhandled), C++ exceptions of a rea
 uses consolidation, which is tested by hand; no MSVC on this PC to build one), `RtlAddFunctionTable` (code made at run time), a DLL unloading the DLLs it pulled in,
 delay-loaded imports, `_resetstkoflw` (a guard made again after an overflow).
 
-**What blocks the next programs on this PC** (the survey of its 64-bit console programs, never C:\Windows): **creating processes** (`CreateProcessW`,
-`GetExitCodeProcess`, job objects: clang's driver, LLVM's tools that run others, every launcher), **MinGW programs** (they import `msvcrt.dll`, which only
-C:\Windows has: winrun would need its own), **MSYS2 and Git's tools** (`msys-2.0.dll`: fork emulation over shared sections and many `Nt*` calls), **Go programs**
-(`gh`, `tailscale`, `kopia`: I/O completion ports, `SuspendThread`/`GetThreadContext`/`SetThreadContext` for preemption, waitable timers), the GUI and
-`user32`, and for the bigger LLVM tools `version.dll`, COM (`CoCreateInstance` for the Visual Studio setup query) and `GetLogicalProcessorInformationEx`.
+**What blocks the next programs on this PC** (the survey of its 64-bit console programs, never C:\Windows; windows-proc did process creation and
+msvcrt.dll): **named pipes** (`CreateNamedPipe`, `ConnectNamedPipe`: Git's fsmonitor and credential helpers), **overlapped I/O and completion ports** (also
+what Go programs such as `gh` and `tailscale` need, with `SuspendThread`/`GetThreadContext` for their preemption), **Windows Sockets** beyond `WSAStartup`
+(winsock over the native sockets: curl, `openssl s_client`, Git's network commands), **MSYS2 and Git's usr/bin tools** (`msys-2.0.dll`: fork emulation over
+shared sections and many `Nt*` calls; `git clone` of a local path needs their `sh.exe` to start `git-upload-pack`), the GUI (also Tcl's `tclsh`, whose
+event loop wants a hidden window), and for the bigger LLVM tools (clang's driver, lld) `version.dll`, `oleaut32.dll`, COM (`CoCreateInstance` for the
+Visual Studio setup query), `InitOnce*` and `GetLogicalProcessorInformationEx`; CPython 3.11 (FreeCAD's `python.exe`, with the DLL C runtime) needs
+`version.dll`, `BCryptGenRandom`, the `PathCch*` calls and ws2_32 imported by ordinal before it starts.
 
 ## Next steps
 
 * named objects and `Open*`, abandoned mutexes, freeing an ended thread's TEB and stack (from the thread that waits for it, or a reaper), a wait that wakes only the
   threads concerned.
-* **Then:** `CreateProcessW` over the native fork and exec (with `winrun` as the image's interpreter, the handles a child inherits, `GetExitCodeProcess`, job objects
-  as process groups): it opens clang's driver and the launchers; a built-in `msvcrt.dll` for MinGW programs; a C++ program with exceptions built elsewhere as a test of
-  `__CxxFrameHandler4` over the consolidation path.
+* Named pipes, Windows Sockets over the native sockets, msvcrt's own handle inheritance (`_spawn*` passes the C runtime's descriptor table in
+  `STARTUPINFO.lpReserved2`); then clang's driver (which also needs version.dll and the Visual Studio query), CPython's `subprocess` (FreeCAD's 3.11) and
+  Git's network commands. A C++ program with exceptions built
+  elsewhere as a test of `__CxxFrameHandler4` over the consolidation path.
 
 ## Starting a Windows program by its name (W3's first step, done)
 

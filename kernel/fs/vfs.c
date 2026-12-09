@@ -55,14 +55,14 @@ VNode *vnode_alloc(const VNodeOps *ops, Mount *m, u32 mode) {
 
 void vnode_get(VNode *v) {
     u64 f = irq_save();
-    v->refs++;
+    __atomic_add_fetch(&v->refs, 1, __ATOMIC_ACQ_REL);
     irq_restore(f);
 }
 
 void vnode_put(VNode *v) {
     if (!v) return;
     u64 f = irq_save();
-    int r = --v->refs;
+    int r = __atomic_sub_fetch(&v->refs, 1, __ATOMIC_ACQ_REL);
     irq_restore(f);
     if (r > 0) return;
     if (r < 0) panic("vnode_put: refcount underflow (ino %lu)", (unsigned long)v->ino);
@@ -181,13 +181,16 @@ static void bind_path(const char *from, const Mount *under, char *out, size_t n)
     while (l > 1 && out[l - 1] == '/') out[--l] = 0;
 }
 
-static int bind_locked(const char *from, const char *target, u32 flags) {
+/* LOOKUP: how FROM is resolved. `mount -t bind` follows a link at its last name, as Linux's mount --bind does (LOOKUP_DIR); the kernel's own binds do not
+ * (vfs_bind: LOOKUP_NOFOLLOW, a link there is -ELOOP). */
+static int bind_locked(const char *from, const char *target, u32 flags, int lookup) {
     if (!g_root) return -ENOENT;
     if (g_nmounts >= (int)ARRAY_SIZE(g_mounts)) return -ENOMEM;
     if (from[0] != '/') return -EINVAL;                                 /* (the kernel's and the mount applet's paths are absolute) */
     VNode *src = NULL, *covered = NULL;
-    int rc = resolve(g_root, from, NULL, NULL, LOOKUP_DIR, false, &src, NULL, NULL);
+    int rc = resolve(g_root, from, NULL, NULL, lookup, false, &src, NULL, NULL);
     if (rc) return rc;
+    if (S_ISLNK(src->mode)) { vnode_put(src); return -ELOOP; }
     Mount *b = bind_at(src), *under = b ? b->bound : src->mount;
     if (!S_ISDIR(src->mode) || !under) { vnode_put(src); return -ENOTDIR; }
     rc = resolve(g_root, target, NULL, NULL, LOOKUP_DIR, false, &covered, NULL, NULL);
@@ -212,9 +215,21 @@ static int bind_locked(const char *from, const char *target, u32 flags) {
     return 0;
 }
 
+/* The kernel's bind (the OUTSIDEWORLD volume's places, kernel/fs/mountpolicy.c): a symbolic link at FROM's last name is never followed but refused with -ELOOP,
+ * and FROM must be a directory of the filesystem its parent directory is on. A volume's `etc -> /HumanVillage/reimu/notes` had made a resident's FAT directory
+ * /etc, which she could then write (docs/reviews/2026-12-08-phase4.md, F2); the policy checks the places itself as well, this keeps the bind from ever doing it. */
 int vfs_bind(const char *from, const char *target) {
     mutex_lock(&g_ns);
-    int rc = bind_locked(from, target, 0);
+    VNode *dir = NULL, *src = NULL;
+    char name[GNAME_MAX + 1];
+    int rc = resolve(g_root, from, NULL, NULL, 0, true, NULL, &dir, name);
+    if (!rc) {
+        rc = resolve(g_root, from, NULL, NULL, LOOKUP_NOFOLLOW, false, &src, NULL, NULL);
+        if (!rc && !S_ISLNK(src->mode) && src->mount != dir->mount) rc = -EXDEV;      /* another filesystem's directory shown there (a mount on it) */
+        if (src) vnode_put(src);
+        vnode_put(dir);
+    }
+    if (!rc) rc = bind_locked(from, target, 0, LOOKUP_NOFOLLOW);       /* (a link: -ELOOP; anything else that is not a directory: -ENOTDIR) */
     mutex_unlock(&g_ns);
     return rc;
 }
@@ -233,7 +248,7 @@ int vfs_mount_opts(const char *fstype, const char *source, const char *target, u
     if (!strcmp(fstype, "bind")) {                                     /* mount -t bind DIR TARGET */
         if (!source || !*source) return -EINVAL;
         mutex_lock(&g_ns);
-        int rc = bind_locked(source, target, flags);
+        int rc = bind_locked(source, target, flags, LOOKUP_DIR);
         mutex_unlock(&g_ns);
         return rc;
     }
@@ -423,25 +438,110 @@ static VNode *root_for(const Cred *c) {
     return g_root;
 }
 
+/* A symbolic link's target, read into buf (cap bytes) and ended with a NUL: its length, or an error. A target that fills the buffer may have been cut by the file
+ * system's readlink, so it is ENAMETOOLONG and never followed (until 2026-12-08 the first 1023 bytes of a longer one were followed as if they were all of it); an
+ * empty one leads nowhere (ENOENT, as on Linux). */
+static ssize_t read_target(VNode *link, char *buf, size_t cap) {
+    ssize_t tn = link->ops->readlink ? link->ops->readlink(link, buf, cap) : -EINVAL;
+    if (tn < 0) return tn;
+    if ((size_t)tn >= cap) return -ENAMETOOLONG;
+    if (tn == 0) return -ENOENT;
+    buf[tn] = 0;
+    return tn;
+}
+
+#define WALK_LINKS 8                    /* symbolic links one lookup follows; the ninth is ELOOP */
+#define WALK_SMALL 256                  /* the walk's own two buffers: a path, or a link's target, that fits takes no page */
+
+/* The texts of one lookup: seg is the one being walked (the path, or a link's target), and pend holds what followed each link whose target is being walked, newest
+ * last, each in the buffer it was read into. Nothing is joined into one string, so a path stays a path however long the targets and the rest after them are
+ * together, as on Linux, where PATH_MAX limits what a caller passes and each target, not where the walk leads. A text of up to WALK_SMALL bytes (most paths, and
+ * links like /tmp -> BambooForest or /bin -> usr/bin) goes into one of the two small buffers here; a longer one into a page of PATH_MAX bytes from the heap. So a
+ * usual lookup allocates nothing, as before PATH_MAX was 4096, and fails with ENOMEM no more often than then. */
+typedef struct Walk {
+    char *seg;
+    struct { char *buf; const char *at; } pend[WALK_LINKS];
+    int np;
+    char small[2][WALK_SMALL];
+    bool small_used[2];
+} Walk;
+
+/* A buffer for need bytes: one of the small ones when it fits and one is free, else a page (NULL: no memory). Its size is walk_cap() of it. */
+static char *walk_buf(Walk *w, size_t need) {
+    for (int i = 0; need <= WALK_SMALL && i < 2; i++)
+        if (!w->small_used[i]) { w->small_used[i] = true; return w->small[i]; }
+    return kmalloc(PATH_MAX);
+}
+
+static size_t walk_cap(const Walk *w, const char *b) { return b == w->small[0] || b == w->small[1] ? WALK_SMALL : PATH_MAX; }
+
+static void walk_free(Walk *w, char *b) {
+    for (int i = 0; i < 2; i++)
+        if (b == w->small[i]) { w->small_used[i] = false; return; }
+    kfree(b);
+}
+
+/* After a component that ends at end: whether the next character is a slash (the component must then be a directory) and whether a name comes after it. The text
+ * that follows is end, then the pending remainders, newest first. */
+static void what_follows(const char *end, const Walk *w, bool *slash, bool *more) {
+    const char *s = end;
+    int k = w->np;
+    bool first = true;
+    *slash = *more = false;
+    for (;;) {
+        for (; *s; s++) {
+            if (first) { *slash = *s == '/'; first = false; }
+            if (*s != '/') { *more = true; return; }
+        }
+        if (k == 0) return;
+        s = w->pend[--k].at;
+    }
+}
+
+static int walk(VNode *root, Walk *w, VNode *cwd, const Cred *c, int flags, bool want_parent, VNode **node_out, VNode **parent_out, char *name_out);
+
 /* root is the directory "/" means (NULL: for the caller's process, see root_for). Inside a Linux root (root != g_root) three rules apply: ".." does not leave it, the
- * overlay names are looked up in the real root, and the real root, reached by going up out of such a directory, reads as the Linux root again. */
+ * overlay names are looked up in the real root, and the real root, reached by going up out of such a directory, reads as the Linux root again.
+ *
+ * The path, and each link's target while what followed the link waits, are kept in the Walk: two small buffers, then pages of PATH_MAX bytes from the heap. On the
+ * 16 KiB kernel stack the three PATH_MAX buffers of the old resolve() took 12 KiB once PATH_MAX was Linux's 4096 (docs/COMPAT.md, "Paths ... PATH_MAX"). */
 static int resolve(VNode *root, const char *path, VNode *cwd, const Cred *c, int flags, bool want_parent,
                    VNode **node_out, VNode **parent_out, char *name_out) {
     if (!path || !*path) return -ENOENT;
-    char buf[PATH_MAX];
-    if (strlcpy(buf, path, sizeof buf) >= sizeof buf) return -ENAMETOOLONG;
+    size_t len = strnlen(path, PATH_MAX);
+    if (len >= PATH_MAX) return -ENAMETOOLONG;
+    Walk w;
+    w.np = 0;
+    w.small_used[0] = w.small_used[1] = false;
+    if (!(w.seg = walk_buf(&w, len + 1))) return -ENOMEM;
+    memcpy(w.seg, path, len + 1);
+    int rc = walk(root, &w, cwd, c, flags, want_parent, node_out, parent_out, name_out);
+    walk_free(&w, w.seg);
+    for (int i = 0; i < w.np; i++) walk_free(&w, w.pend[i].buf);
+    return rc;
+}
+
+/* resolve() itself. The buffers in w are freed by the caller, whatever happens here. */
+static int walk(VNode *root, Walk *w, VNode *cwd, const Cred *c, int flags, bool want_parent, VNode **node_out, VNode **parent_out, char *name_out) {
     if (!root) root = root_for(c);
     bool jailed = root != g_root;
     bool linux_one_tree = !jailed && c && current && current->proc && current->proc->abi == ABI_LINUX;     /* see is_shared_place */
-    VNode *cur = (buf[0] == '/' || !cwd) ? root : cwd;
+    VNode *cur = (w->seg[0] == '/' || !cwd) ? root : cwd;
     if (!cur) return -ENOENT;
     vnode_get(cur);
-    char *p = buf;
+    char *p = w->seg;
     int links = 0;
 
     for (;;) {
         while (*p == '/') p++;
         if (!*p) {
+            if (w->np) {                                        /* a link's target is walked: on with what followed the link */
+                walk_free(w, w->seg);
+                w->np--;
+                w->seg = w->pend[w->np].buf;
+                p = (char *)w->pend[w->np].at;
+                continue;
+            }
             if (want_parent) { vnode_put(cur); return -EINVAL; }
             break;
         }
@@ -454,8 +554,9 @@ static int resolve(VNode *root, const char *path, VNode *cwd, const Cred *c, int
         comp[n] = 0;
         char *rest = end;
         while (*rest == '/') rest++;
-        bool last = *rest == 0;
-        bool slash = *end == '/';
+        bool slash, more;
+        what_follows(end, w, &slash, &more);
+        bool last = !more;
 
         if (want_parent && last) {
             if (!S_ISDIR(cur->mode)) { vnode_put(cur); return -ENOTDIR; }
@@ -526,25 +627,32 @@ static int resolve(VNode *root, const char *path, VNode *cwd, const Cred *c, int
         /* An overlay name is the real directory, never a link to it: the real /tmp is a symbolic link (to /BambooForest), which a Linux program must not see, or it reads
          * the link and then cannot find the target in its own tree (SQLite resolves every component of a path that way and could not create a database in /tmp). */
         if (S_ISLNK(child->mode) && (!last || slash || !(flags & LOOKUP_NOFOLLOW) || overlay_hop)) {
-            if (++links > 8) { vnode_put(child); vnode_put(cur); return -ELOOP; }
-            char target[PATH_MAX];
-            ssize_t tn = child->ops->readlink ? child->ops->readlink(child, target, sizeof target - 1) : -EINVAL;
-            vnode_put(child);
-            if (tn < 0) { vnode_put(cur); return (int)tn; }
-            target[tn] = 0;
-            char nb[PATH_MAX];
-            if (strlcpy(nb, target, sizeof nb) >= sizeof nb) { vnode_put(cur); return -ENAMETOOLONG; }
-            if (*rest && (strlcat(nb, "/", sizeof nb) >= sizeof nb || strlcat(nb, rest, sizeof nb) >= sizeof nb)) {
-                vnode_put(cur);
-                return -ENAMETOOLONG;
+            if (++links > WALK_LINKS) { vnode_put(child); vnode_put(cur); return -ELOOP; }
+            /* The target is walked next. What followed the link (slashes included: "link/" must lead to a directory) waits in pend; with nothing after the link
+             * its text is not needed any more and its buffer goes back. The link's size says how long its target is, so a short one goes into a small buffer;
+             * a size that understated it shows as a full buffer, and the target is read again into a page. */
+            if (!*end) { walk_free(w, w->seg); w->seg = NULL; }
+            char *t = walk_buf(w, (size_t)child->size + 1);
+            ssize_t tn = t ? read_target(child, t, walk_cap(w, t)) : -ENOMEM;
+            if (tn == -ENAMETOOLONG && walk_cap(w, t) < PATH_MAX) {
+                walk_free(w, t);
+                t = kmalloc(PATH_MAX);
+                tn = t ? read_target(child, t, PATH_MAX) : -ENOMEM;
             }
-            if (target[0] == '/') {
+            vnode_put(child);
+            if (tn < 0) { if (t) walk_free(w, t); vnode_put(cur); return (int)tn; }
+            if (w->seg) {
+                w->pend[w->np].buf = w->seg;
+                w->pend[w->np].at = end;
+                w->np++;
+            }
+            w->seg = t;
+            if (t[0] == '/') {
                 vnode_put(cur);
                 cur = root;
                 vnode_get(cur);
             }
-            strcpy(buf, nb);
-            p = buf;
+            p = w->seg;
             continue;
         }
 
@@ -629,14 +737,14 @@ void vfs_allow_write_access(VNode *v) {
 
 void file_get(File *f) {
     u64 fl = irq_save();
-    f->refs++;
+    __atomic_add_fetch(&f->refs, 1, __ATOMIC_ACQ_REL);
     irq_restore(fl);
 }
 
 void file_put(File *f) {
     if (!f) return;
     u64 fl = irq_save();
-    int r = --f->refs;
+    int r = __atomic_sub_fetch(&f->refs, 1, __ATOMIC_ACQ_REL);
     irq_restore(fl);
     if (r > 0) return;
     filelock_released(f);                                            /* its open-file locks (flock, F_OFD_SETLK) go with it (kernel/fs/filelock.c) */
@@ -669,36 +777,40 @@ int vfs_open(const char *path, int flags, u32 mode, const Cred *c, VNode *cwd, F
 /* open(2): O_CREAT without O_EXCL through a symbolic link whose target does not exist creates the file the link names (`ln -s missing link; touch link` makes
  * `missing`). When the last component of path is such a link, *out gets the path to create: the link's text, a relative one taken from the link's directory,
  * through at most 8 links in a row. -ENOENT when the last component is no symbolic link (the ordinary create), -ELOOP after 8. The ShrineC session found the
- * old EEXIST on 2026-11-30. */
-static int dangling_target(VNode *root, const char *path, VNode *cwd, const Cred *c, char *out, size_t cap) {
-    char cur[PATH_MAX];
-    if (strlcpy(cur, path, sizeof cur) >= sizeof cur) return -ENAMETOOLONG;
+ * old EEXIST on 2026-11-30. The path to create is a heap buffer of PATH_MAX bytes that the caller frees (*out is NULL on every error). */
+static int dangling_target(VNode *root, const char *path, VNode *cwd, const Cred *c, char **out) {
+    char *cur = kmalloc(PATH_MAX), *next = kmalloc(PATH_MAX);
+    int rc = -ENOMEM;
+    *out = NULL;
+    if (!cur || !next) goto done;
+    rc = -ENAMETOOLONG;
+    if (strlcpy(cur, path, PATH_MAX) >= PATH_MAX) goto done;
     for (int hops = 0; ; hops++) {
         VNode *l = NULL;
         if (vfs_lookup_root(root, cur, cwd, c, LOOKUP_NOFOLLOW, &l) != 0) break;      /* the last name is not there: create it under this path */
-        if (!S_ISLNK(l->mode)) { vnode_put(l); if (!hops) return -ENOENT; break; }       /* (the name exists: the create below says EEXIST) */
-        if (hops >= 8) { vnode_put(l); return -ELOOP; }
-        char target[PATH_MAX];
-        ssize_t n = l->ops->readlink ? l->ops->readlink(l, target, sizeof target - 1) : -EINVAL;
+        if (!S_ISLNK(l->mode)) { vnode_put(l); if (!hops) { rc = -ENOENT; goto done; } break; }   /* (the name exists: the create below says EEXIST) */
+        if (hops >= 8) { vnode_put(l); rc = -ELOOP; goto done; }
+        ssize_t n = read_target(l, next, PATH_MAX);
         vnode_put(l);
-        if (n <= 0) return n < 0 ? (int)n : -ENOENT;
-        target[n] = 0;
-        char next[PATH_MAX] = "";
-        if (target[0] != '/') {                                         /* relative to the directory that holds the link */
-            char *slash = strrchr(cur, '/');
-            if (slash) {
-                size_t dn = (size_t)(slash - cur) + 1;
-                if (dn >= sizeof next) return -ENAMETOOLONG;
-                memcpy(next, cur, dn);
-                next[dn] = 0;
-            }
+        if (n < 0) { rc = (int)n; goto done; }
+        char *slash = next[0] != '/' ? strrchr(cur, '/') : NULL;     /* a relative target is taken from the directory that holds the link */
+        if (slash) {
+            size_t dn = (size_t)(slash - cur) + 1;
+            if (dn + (size_t)n >= PATH_MAX) { rc = -ENAMETOOLONG; goto done; }
+            memmove(next + dn, next, (size_t)n + 1);
+            memcpy(next, cur, dn);
         }
-        if (strlcat(next, target, sizeof next) >= sizeof next) return -ENAMETOOLONG;
-        strcpy(cur, next);
-        if (hops == 0 && strcmp(cur, path) == 0) return -ELOOP;
+        char *t = cur;                                                  /* the new path is the current one; the old buffer takes the next target */
+        cur = next;
+        next = t;
+        if (hops == 0 && strcmp(cur, path) == 0) { rc = -ELOOP; goto done; }
     }
-    if (strlcpy(out, cur, cap) >= cap) return -ENAMETOOLONG;
-    return strcmp(cur, path) == 0 ? -ENOENT : 0;
+    rc = strcmp(cur, path) == 0 ? -ENOENT : 0;
+    if (rc == 0) { *out = cur; cur = NULL; }
+done:
+    kfree(cur);
+    kfree(next);
+    return rc;
 }
 
 /* A final symbolic link is not followed with O_NOFOLLOW (ELOOP below), nor with O_CREAT|O_EXCL: POSIX makes a name that is a symbolic link EEXIST "regardless of
@@ -707,20 +819,19 @@ static int dangling_target(VNode *root, const char *path, VNode *cwd, const Cred
  * difference on 2026-11-30. */
 int vfs_open_root(VNode *root, const char *path, int flags, u32 mode, const Cred *c, VNode *cwd, File **out) {
     VNode *v = NULL;
-    bool exclusive = (flags & O_CREAT) && (flags & O_EXCL);
+    bool exclusive = (flags & O_CREAT) && (flags & O_EXCL), created = false;
     int rc = vfs_lookup_root(root, path, cwd, c, ((flags & O_NOFOLLOW) || exclusive) ? LOOKUP_NOFOLLOW : 0, &v);
 
     if (rc == -ENOENT && (flags & O_CREAT)) {
         VNode *dir;
         char name[GNAME_MAX + 1];
-        char made[PATH_MAX];
-        const char *where = path;
+        char *made = NULL;
         if (!(flags & (O_EXCL | O_NOFOLLOW))) {                       /* a dangling symbolic link: create the file it names (with either flag the lookup found the link itself) */
-            int d = dangling_target(root, path, cwd, c, made, sizeof made);
-            if (d == 0) where = made;
-            else if (d != -ENOENT) return d;
+            int d = dangling_target(root, path, cwd, c, &made);
+            if (d != 0 && d != -ENOENT) return d;
         }
-        rc = lookup_parent_root(root, where, cwd, c, &dir, name);
+        rc = lookup_parent_root(root, made ? made : path, cwd, c, &dir, name);
+        kfree(made);
         if (rc) return rc;
         rc = vfs_access(dir, c, W_OK | X_OK);
         if (rc == 0 && !dir->ops->create) rc = -EPERM;
@@ -730,6 +841,7 @@ int vfs_open_root(VNode *root, const char *path, int flags, u32 mode, const Cred
             mutex_unlock(&g_ns);
         }
         if (rc == 0 && c && !fs_owns_ids(v)) { v->uid = c->uid; v->gid = c->gid; }
+        created = rc == 0;
         vnode_put(dir);
     } else if (rc == 0 && exclusive) {
         vnode_put(v);
@@ -737,9 +849,12 @@ int vfs_open_root(VNode *root, const char *path, int flags, u32 mode, const Cred
     }
     if (rc) return rc;
 
+    /* The open that creates a file has the access it asked for, whatever mode the file was given (POSIX open: the mode applies to later opens): `open(p,
+     * O_CREAT|O_RDWR, 0444)` returns a descriptor that writes, and only the next open for writing is refused. Until 2026-12-08 the creating open was refused too
+     * (EACCES for a file it had just made), which Git meets with its read-only object files; winrun kept a workaround. */
     int want = ((flags & O_ACCMODE) == O_RDONLY) ? R_OK : ((flags & O_ACCMODE) == O_WRONLY) ? W_OK : (R_OK | W_OK);
     if (flags & O_TRUNC) want |= W_OK;
-    if (vfs_access(v, c, want)) { vnode_put(v); return -EACCES; }
+    if (!created && vfs_access(v, c, want)) { vnode_put(v); return -EACCES; }
     if (S_ISDIR(v->mode) && (flags & O_ACCMODE) != O_RDONLY) { vnode_put(v); return -EISDIR; }
     if ((flags & O_DIRECTORY) && !S_ISDIR(v->mode)) { vnode_put(v); return -ENOTDIR; }
     if (S_ISLNK(v->mode)) { vnode_put(v); return -ELOOP; }
@@ -1016,16 +1131,18 @@ int vfs_symlink(const char *target, const char *path, const Cred *c, VNode *cwd)
     return rc;
 }
 
-/* link(2): a second name for an existing file. The link is to the file itself, never to what a final symlink points at. The checks come in Linux's order
- * (tests/linux/src/vfs_edges.c): the old name; the new name's directory (ENOENT, ENOTDIR) and the new name itself (EEXIST); the mount (EXDEV); the owner rule
- * below (EPERM); write access to the new name's directory (EACCES); and only then a directory as the old name (EPERM), so `link dir existing` is EEXIST and
- * `link dir missing/x` ENOENT. (Until 2026-12-01 the directory came first; the ext4 agent found the difference.) */
-int vfs_link(const char *from, const char *to, const Cred *c, VNode *cwd) {
+/* link(2) and linkat(2): a second name for an existing file. from is looked up from fromdir and to from todir (the working directory, or linkat's two directory
+ * descriptors; until 2026-12-08 linkat with two different ones answered ENOSYS). A final symbolic link of from is linked itself, as link(2) does, unless follow
+ * (linkat's AT_SYMLINK_FOLLOW, which until 2026-12-08 was accepted and ignored): then the file it leads to gets the new name, and a dangling link is ENOENT.
+ * The checks come in Linux's order (tests/linux/src/vfs_edges.c): the old name; the new name's directory (ENOENT, ENOTDIR) and the new name itself (EEXIST); the
+ * mount (EXDEV); the owner rule below (EPERM); write access to the new name's directory (EACCES); and only then a directory as the old name (EPERM), so
+ * `link dir existing` is EEXIST and `link dir missing/x` ENOENT. (Until 2026-12-01 the directory came first; the ext4 agent found the difference.) */
+int vfs_link(VNode *fromdir, const char *from, VNode *todir, const char *to, const Cred *c, bool follow) {
     VNode *v, *dir;
     char name[GNAME_MAX + 1];
-    int rc = vfs_lookup(from, cwd, c, LOOKUP_NOFOLLOW, &v);
+    int rc = vfs_lookup(from, fromdir, c, follow ? 0 : LOOKUP_NOFOLLOW, &v);
     if (rc) return rc;
-    if ((rc = exists_check(to, cwd, c)) || (rc = vfs_lookup_parent(to, cwd, c, &dir, name))) { vnode_put(v); return rc; }
+    if ((rc = exists_check(to, todir, c)) || (rc = vfs_lookup_parent(to, todir, c, &dir, name))) { vnode_put(v); return rc; }
     if (!strcmp(name, ".") || !strcmp(name, ".."))
         rc = -EEXIST;                                                   /* (they always exist: exists_check has normally said so) */
     else if (dir->mount != v->mount)
@@ -1160,19 +1277,25 @@ int vfs_write_file(const char *path, const void *data, size_t size, u32 mode) {
 }
 
 int vfs_mkdir_p(const char *path, u32 mode) {
-    char buf[PATH_MAX];
-    if (strlcpy(buf, path, sizeof buf) >= sizeof buf) return -ENAMETOOLONG;
+    if (!*path) return -ENOENT;
+    if (strnlen(path, PATH_MAX) >= PATH_MAX) return -ENAMETOOLONG;
+    char *buf = kmalloc(PATH_MAX);                                      /* (not on the kernel stack: PATH_MAX is 4096) */
+    if (!buf) return -ENOMEM;
+    strcpy(buf, path);
+    int rc = 0;
     for (char *p = buf + 1; ; p++) {
         if (*p == '/' || *p == 0) {
             char save = *p;
             *p = 0;
-            int rc = vfs_mkdir(buf, mode, NULL, NULL);
-            if (rc && rc != -EEXIST) return rc;
+            rc = vfs_mkdir(buf, mode, NULL, NULL);
+            if (rc && rc != -EEXIST) break;
+            rc = 0;
             *p = save;
             if (!save) break;
         }
     }
-    return 0;
+    kfree(buf);
+    return rc;
 }
 
 void vfs_init(void) {

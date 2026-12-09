@@ -31,14 +31,16 @@ long lnx_mmap(TrapFrame *tf) {
     }
     u64 addr = A0(tf), len = A1(tf);
     u32 prot = (u32)A2(tf);
-    if (!len || len > ~0UL - PAGE_SIZE) return -EINVAL;
+    if (!len) return -EINVAL;
+    if (len > USER_TOP) return -ENOMEM;                     /* as the native mmap: Linux's answer to a length beyond the user half */
     len = ALIGN_UP(len, PAGE_SIZE);
     if (len / PAGE_SIZE > pmm_free_pages_count() / 2) return -ENOMEM;
     AddrSpace *as = &me()->as;
     mutex_lock(&as->lock);
     long rc = 0;
     if (flags & MAP_FIXED) {
-        if (addr & (PAGE_SIZE - 1)) rc = -EINVAL;
+        if (addr > USER_TOP - len) rc = -ENOMEM;            /* past the user half: nothing is unmapped */
+        else if (addr & (PAGE_SIZE - 1)) rc = -EINVAL;
         else uvm_unmap(as, addr, len);
     } else {
         addr = uvm_find_free(as, len);

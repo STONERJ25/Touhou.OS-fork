@@ -943,11 +943,7 @@ static WINAPI DWORD GetShortPathNameW(const WCHAR *s, WCHAR *buf, DWORD n) { ret
 
 /* ---------------------------------------------------------------- process: TerminateProcess, ntdll's last status */
 
-static WINAPI BOOL TerminateProcess(HANDLE p, DWORD code) {
-    if (p != (HANDLE)(intptr_t)-1 && p != (HANDLE)(uintptr_t)(DWORD)getpid()) { LAST_ERROR = ERROR_ACCESS_DENIED; return FALSE; }
-    fflush(NULL);
-    _exit((int)code);                           /* no DLL_PROCESS_DETACH, as Microsoft documents for TerminateProcess */
-}
+/* TerminateProcess: win32.c (windows-proc: children too) */
 static WINAPI DWORD RtlGetLastNtStatus(void) { return *(DWORD *)(win32_cur_teb() + 0x1250); }    /* the TEB's LastStatusValue: 0 here */
 /* RtlGetVersion: the version as it is, without the compatibility manifest's say (the LLVM tools call it through GetProcAddress without checking):
  * Windows 11's 10.0, the build of this development PC's Windows (26200), as RTL_OSVERSIONINFOW or the EX form */
@@ -1079,7 +1075,6 @@ const Win32Export crt_kernel32[] = {
     K(FreeEnvironmentStringsA), K(ExpandEnvironmentStringsA), K(ExpandEnvironmentStringsW),
     K(LocalAlloc), K(LocalFree), K(GlobalAlloc), K(GlobalFree), K(FormatMessageA), K(FormatMessageW),
     K(GetDriveTypeA), K(GetDriveTypeW), K(GetVolumePathNameW), K(GetLongPathNameW), K(GetLongPathNameA), K(GetShortPathNameW),
-    K(TerminateProcess),
     { NULL, NULL },
 };
 const Win32Export ntdll_more[] = { K(RtlGetLastNtStatus), K(RtlNtStatusToDosError), K(RtlGetVersion), { NULL, NULL } };

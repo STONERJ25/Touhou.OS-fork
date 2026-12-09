@@ -212,6 +212,8 @@ struct Ext4File {
     u64 goal;                                   /* where the next block of this file should go (the volume block after its last allocation) */
     bool orphan;                                /* on the orphan list (a journaled volume: doomed while somebody still has it open) */
     u32 orphan_next;                            /* the next inode of the list (stored in i_dtime while on it) */
+    u32 mtid, dtid;                             /* 1 + the transaction that last changed its metadata / what fdatasync needs of it (size, blocks; 0: none
+                                                   since it was opened): ext4_fsync commits only when it is the running one */
 };
 
 typedef struct Ext4DirEnt {                     /* what a directory walk returns */
@@ -244,8 +246,9 @@ typedef int (*Ext4XattrFn)(void *ctx, const Ext4Xattr *a);      /* nonzero: stop
 #define EOPNOTSUPP 95
 #endif
 
-typedef struct Ext4Slot { u64 blk; u8 *buf; bool dirty; } Ext4Slot;      /* dirty: changed by the writer; without a journal written back before the slot is reused and at
-                                                                         * every sync, with one handed to the running transaction (ext4_journal.c) */
+typedef struct Ext4Slot { u64 blk; u8 *buf; bool dirty; u8 ok; u32 okino; } Ext4Slot;
+/* dirty: changed by the writer; without a journal written back before the slot is reused and at every sync, with one handed to the running transaction
+ * (ext4_journal.c). ok: the E4_OK_* checks of metadata_csum this copy passed for inode okino since the slot was filled (e4_slot_ok). */
 
 /* jbd2, the journal's format (big-endian): block types, feature bits (s_feature_incompat at 0x28 of its superblock) and tag flags */
 #define JBD_MAGIC 0xC03B3998u
@@ -332,6 +335,18 @@ struct Ext4Vol {
     int err;                                    /* the first error the writer could not undo (e4_error): from then on nothing is changed or written */
     u64 sync_writes;                            /* n_writes after the last sync wrote the superblock (a sync with nothing new writes nothing) */
     u64 nchange;                                /* metadata blocks changed so far (an operation that fails after its first change cannot be undone) */
+    u64 n_checkpoints;                          /* the log's transactions written to their places (ext4_journal.c, lazy checkpointing) */
+    u64 flushed_writes;                         /* n_writes at the last flush of the device (a flush with nothing new written is left out) */
+    u32 stop_after;                             /* the test stop point (ext4.stopcommit=N): frozen after the Nth commit of the mount */
+    char stop_name[32];                         /* ... (ext4.stopcommit=NAME): after the first commit that follows a new name containing NAME */
+    bool stop_armed;                            /* (such a name was made) */
+    bool frozen;                                /* the stop point was reached: nothing more reaches the disk, as if the power had gone */
+    bool test_eager;                            /* ext4.eager (tests): every commit checkpointed at once, as before lazy checkpointing */
+    /* metadata_csum, verified (the review of 2026-12-08, F11; docs/EXT4.md, "Checksums") */
+    bool mcsum;                                 /* the volume has metadata_csum: the checksums below are verified where the structures are read */
+    u32 vseed;                                  /* crc32c of the uuid, or s_checksum_seed (metadata_csum_seed) */
+    bool sb_badsum;                             /* the superblock failed its checksum: no read-write mount */
+    u32 n_badsum;                               /* structures that failed their checksum since the mount (each answered EIO; a writer then marks the volume) */
 };
 
 /* ---- ext4_core.c ---- */
@@ -358,12 +373,25 @@ size_t ext4_feature_text(const Ext4Vol *v, char *buf, size_t cap);              
 int  ext4_probe_super(const void *sb, size_t len, char *fs, size_t fsn, char *label, size_t labeln);   /* is this 1024-byte superblock an ext2/3/4 one: its name and label (lsblk) */
 
 /* ---- ext4_core.c, for ext4_write.c (not for the glue) ---- */
-typedef struct { const u8 *p; u32 len; u64 base; } DirArea;
+typedef struct { const u8 *p; u32 len; u64 base, pblk; } DirArea;           /* pblk: the block (0: inline data) */
+#define E4_OK_DIR 1u                                    /* a directory block's tail */
+#define E4_OK_DX  2u                                    /* a hash-tree node's tail */
+#define E4_OK_EXT 4u                                    /* an extent node's tail */
+bool e4_slot_ok(const Ext4Vol *v, u64 blk, u32 kind, u32 ino);
+void e4_slot_mark(Ext4Vol *v, u64 blk, u32 kind, u32 ino);
 int  e4_devread(Ext4Vol *v, u64 off, void *buf, size_t len);
 int  e4_vread(Ext4Vol *v, u64 blk, u32 within, u8 *out, size_t len);
 int  e4_bget(Ext4Vol *v, u64 blk, const u8 **out);
 bool e4_has_super(const Ext4Vol *v, u32 g);
 int  e4_inode_ptr(Ext4Vol *v, u32 ino, const u8 **raw);
+int  e4_inode_blk(Ext4Vol *v, u32 ino, u64 *blk);                 /* the inode table block that holds it */
+/* metadata_csum verified (F11): true when the volume has none, or the checksum is right; a wrong one is counted (n_badsum) and logged once per volume */
+bool e4_ino_csum_ok(Ext4Vol *v, u32 ino, const u8 *raw);
+bool e4_ext_csum_ok(Ext4Vol *v, u32 ino, u32 gen, const u8 *node);
+bool e4_dirblk_csum_ok(Ext4Vol *v, u32 ino, u32 gen, const u8 *b);
+bool e4_gd_csum_ok(const Ext4Vol *v, u32 g, const u8 *d);
+bool e4_xattr_csum_ok(Ext4Vol *v, u64 blk, const u8 *b);
+void e4_badsum(Ext4Vol *v, const char *what, u64 where);
 u32  e4_dt_of_mode(u32 mode);
 int  e4_decode_inode(Ext4Vol *v, u32 ino, const u8 *raw, Ext4File *f);
 bool e4_blk_ok(const Ext4Vol *v, u64 b);
@@ -384,6 +412,10 @@ int  ext4_rw_begin(Ext4Vol *v);                                  /* the read-wri
 int  ext4_sync(Ext4Vol *v);                                      /* every changed inode and metadata block, the device's flush, then the superblock: counts, and "clean" when it may */
 int  ext4_rw_end(Ext4Vol *v);                                    /* the unmount: ext4_sync; the volume is not written after it */
 bool ext4_pending(Ext4Vol *v);                                   /* changes that are not on the disk yet (the glue's flusher asks) */
+int  ext4_fsync(Ext4File *f, bool datasync);                     /* fsync/fdatasync: the file's data and the metadata it needs (a journaled volume commits only when the
+                                                                    file changed in the running transaction; without a journal: ext4_sync) */
+int  ext4_checkpoint(Ext4Vol *v);                                /* commit, then the journal's log to its places (the glue's flusher when the volume is quiet) */
+bool ext4_log_live(Ext4Vol *v);                                  /* a journaled volume whose log holds transactions not at their places yet */
 int  ext4_inode_flush(Ext4File *f);                              /* the inode's fields (mode, owner, times, size, links ...) into its slot of the inode table */
 int  ext4_create(Ext4File *dir, const char *name, u32 mode, u32 uid, u32 gid, Ext4File **out);       /* a regular file, fifo or socket (mode says which); -EEXIST */
 int  ext4_mkdir(Ext4File *dir, const char *name, u32 mode, u32 uid, u32 gid, Ext4File **out);
@@ -409,13 +441,19 @@ int  e4j_check(Ext4Vol *v, char *why, size_t whyn);             /* can this driv
 int  e4j_open(Ext4Vol *v, char *why, size_t whyn);              /* the read-write mount: the journal loaded, a pending replay written to the disk, the journal empty */
 void e4j_close(Ext4Vol *v);
 int  e4j_replay_on_disk(Ext4Vol *v);                             /* (e4j_open) the in-memory replay's blocks to their places */
-int  e4j_commit(Ext4Vol *v);                                     /* the running transaction: journal, commit block, checkpoint, journal empty */
+int  e4j_commit(Ext4Vol *v);                                     /* the running transaction into the log: descriptors and copies, flush, commit block, flush */
+int  e4j_checkpoint(Ext4Vol *v);                                 /* the log's committed copies to their places, the log empty (the unmount; a full log; idle) */
+bool e4j_log_live(const Ext4Vol *v);                             /* the log holds committed transactions that are not at their places yet */
+const u8 *e4j_committed(const Ext4Vol *v, u64 blk);              /* the newest committed copy of a block the log holds (e4_bget reads it before the disk) */
+int  e4j_forget(Ext4Vol *v, u64 blk);                            /* a freed block: out of the transaction and the log's table, busy until the checkpoint */
+u32  e4j_tid(const Ext4Vol *v);                                  /* the running transaction's sequence number */
 void e4j_abort(Ext4Vol *v);                                      /* (e4_error) the running transaction is abandoned; the last commit's superblock gets the error bit */
 int  e4j_op_begin(Ext4Vol *v);                                   /* before an operation: commit a transaction that grew too big */
 void e4j_put(Ext4Vol *v, u64 blk, u8 *buf);                     /* a dirty block leaves its cache slot into the running transaction (buf is the transaction's now) */
 u8  *e4j_take(Ext4Vol *v, u64 blk);                              /* ... and comes back to a slot (NULL: not in the transaction) */
-void e4j_drop(Ext4Vol *v, u64 blk);                              /* a freed block leaves the transaction */
+void e4j_drop(Ext4Vol *v, u64 blk);                              /* a block that comes back new leaves the transaction */
 u32  e4j_pending(const Ext4Vol *v);                              /* blocks of the transaction outside the cache */
+bool e4j_running_has(const Ext4Vol *v, u64 blk);                  /* a block of the running transaction (dirty slot or its table) */
 int  e4j_busy_add(Ext4Vol *v, u64 start, u64 len);               /* freed in the running transaction: not handed out before its commit (-ENOMEM) */
 u64  e4j_busy_end(const Ext4Vol *v, u64 blk);                    /* blk when it is not busy, else the first block after its busy range */
 

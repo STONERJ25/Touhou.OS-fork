@@ -15,6 +15,12 @@
  * under trial the machine restarts by itself 30 seconds later, and after the second such start the loader brings the previous kernel and initrd back, docs/UPDATE.md).
  * A plain archive that is cut short or damaged was never treated like that and still is not (the files that came out are used, one line says what is wrong): only
  * something that is neither a gzip stream nor a tar archive at all is refused.
+ *
+ * Nothing is written through a symbolic link (docs/reviews/2026-12-08-phase4.md, F1): the archive's entries never need one (its programs go into the thematic
+ * directories, its /etc files into the RAM /etc; tools/build.py refuses bin/, sbin/, usr/, lib/ and lib64/), so an entry whose directory goes through a link is
+ * left out with a line, a link at the name of one of its files is removed first (O_NOFOLLOW besides), and anything else that is not a file there (a pipe, whose
+ * open for writing would wait for a reader for ever) is left alone. Once the files are out, the Linux distribution's volume gets the /etc ones
+ * (storage_outside_world_etc in kernel/fs/mountpolicy.c), before init exists.
  */
 #include "vfs.h"
 #include "kernel.h"
@@ -22,6 +28,8 @@
 #include "cpu.h"
 #include "irq.h"
 #include "mm.h"
+
+void storage_outside_world_etc(void);            /* (kernel/fs/mountpolicy.c) */
 
 #define INITRD_MAX_UNPACKED (256ull << 20)       /* a gzip stream that unpacks to more than this is a bomb (and an image that is bigger needs a better plan than this one) */
 
@@ -36,6 +44,27 @@ static void parent_of(const char *path, char *out, size_t n) {
     char *slash = strrchr(out, '/');
     if (slash && slash != out) *slash = 0;
     else strlcpy(out, "/", n);
+}
+
+/* Does the absolute PATH go through a symbolic link (any of its names, the last one included)? The directories that passed are remembered, as the archive lists a
+ * directory's entries together (boot only: one caller at a time). */
+static char g_passed[320];
+
+static bool through_link(const char *path) {
+    if (!strcmp(path, g_passed)) return false;
+    char buf[320];
+    if (strlcpy(buf, path, sizeof buf) >= sizeof buf) return true;
+    for (char *p = buf + 1;; p++) {
+        if (*p != '/' && *p) continue;
+        char save = *p;
+        *p = 0;
+        struct gstat st;
+        if (vfs_stat(buf, NULL, NULL, LOOKUP_NOFOLLOW, &st) == 0 && S_ISLNK(st.st_mode)) return true;
+        *p = save;
+        if (!save) break;
+    }
+    strlcpy(g_passed, path, sizeof g_passed);
+    return false;
 }
 
 /* ------------------------------------------------------------------------------------------------ the tar reader */
@@ -98,17 +127,26 @@ static void tar_entry(Tar *t) {
     while (len && n[len - 1] == '/') n[--len] = 0;
     if (*n && strcmp(n, ".")) {
         snprintf(t->path, sizeof t->path, "/%s", n);
-        if (type == '5') {
+        char parent[320];
+        parent_of(t->path, parent, sizeof parent);
+        if ((type == '5' || type == '0' || type == 0 || type == '2') && through_link(type == '5' ? t->path : parent)) {
+            klog("Keine", "initrd: %s is left out: its directory goes through a symbolic link, and nothing of the archive is written through one", t->path);
+        } else if (type == '5') {
             vfs_mkdir_p(t->path, mode & 0777);
-            vfs_chmod(t->path, mode & 07777, NULL, NULL);
+            vfs_chmod(t->path, mode & 07777, NULL, NULL);               /* (a real directory: through_link looked at its own name too) */
             t->dirs++;
         } else if (type == '0' || type == 0) {
-            char parent[320];
-            parent_of(t->path, parent, sizeof parent);
             vfs_mkdir_p(parent, 0755);
-            int rc = vfs_open(t->path, O_WRONLY | O_CREAT | O_TRUNC, mode & 07777, NULL, NULL, &t->file);
+            struct gstat st;
+            int there = vfs_stat(t->path, NULL, NULL, LOOKUP_NOFOLLOW, &st);
+            if (there == 0 && S_ISLNK(st.st_mode) && vfs_unlink(t->path, NULL, NULL) == 0) {
+                klog("Keine", "initrd: %s was a symbolic link: removed, the archive's file is written in its place", t->path);
+                there = -ENOENT;
+            }
+            int rc = there == 0 && !S_ISREG(st.st_mode) ? -EEXIST                       /* a directory, a pipe, a device node: never opened */
+                   : vfs_open(t->path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, mode & 07777, NULL, NULL, &t->file);
             if (rc) {
-                klog("Keine", "initrd: cannot write %s (%d)", t->path, rc);
+                klog("Keine", "initrd: cannot write %s (%d)%s", t->path, rc, rc == -EEXIST ? ": something that is not a file is there" : "");
                 t->file = NULL;
             }
             t->files++;
@@ -117,8 +155,6 @@ static void tar_entry(Tar *t) {
             char link[101];
             memcpy(link, h + 157, 100);
             link[100] = 0;
-            char parent[320];
-            parent_of(t->path, parent, sizeof parent);
             vfs_mkdir_p(parent, 0755);
             vfs_symlink(link, t->path, NULL, NULL);
             t->links++;
@@ -249,4 +285,5 @@ void initrd_unpack(const void *img, size_t size) {
     } else {
         klog("Keine", "initrd.img is a plain tar archive (%lu KiB), unpacked in %lu ms", (unsigned long)(size >> 10), ms);
     }
+    storage_outside_world_etc();                                 /* the /etc files into the Linux distribution's volume, when there is one (before init exists) */
 }

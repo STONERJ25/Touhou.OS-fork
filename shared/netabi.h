@@ -91,10 +91,17 @@
 
 /* ---- send/recv flags ---- */
 #define MSG_PEEK        0x2
+#define MSG_CTRUNC      0x8                 /* in msg_flags after recvmsg: control data was cut (no room for every descriptor) */
 #define MSG_TRUNC       0x20
 #define MSG_WAITALL     0x100
 #define MSG_DONTWAIT    0x40
 #define MSG_NOSIGNAL    0x4000
+#define MSG_CMSG_CLOEXEC 0x40000000         /* recvmsg: the descriptors that arrive are close-on-exec */
+
+/* ---- control messages of sendmsg and recvmsg on an AF_UNIX socket (level SOL_SOCKET; Linux's numbers) ---- */
+#define SCM_RIGHTS      1                   /* open files: an array of int descriptors (at most 253 in one message) */
+#define SCM_CREDENTIALS 2                   /* struct ucred of the sender (to a socket with SO_PASSCRED) */
+#define SO_PASSCRED     16
 
 struct gtimeval { int64_t tv_sec; int64_t tv_usec; };       /* SO_RCVTIMEO / SO_SNDTIMEO value */
 

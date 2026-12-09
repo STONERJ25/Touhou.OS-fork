@@ -1,7 +1,8 @@
 """Phase 4 of docs/UNIFIED_ROOT.md: the root on disk. The Linux distribution lives on its own ext4 volume, OUTSIDEWORLD (a GPT partition of type "Linux filesystem
 data" with that name, holding an ext4 filesystem with that label), which the kernel mounts on /.boundary/OutsideWorld when it is clean; its usr, var, opt, srv and etc
-are bind mounts on /usr, /var, /opt, /srv and /etc, made before the initrd's files arrive (kernel/fs/mountpolicy.c, the bind mounts in kernel/fs/vfs.c; init merges
-the accounts, user/sbin/init.c). linuxroot installs onto it, apt and dpkg write into it, and it all outlives a restart.
+are bind mounts on /usr, /var, /opt, /srv and /etc, made before init starts (usr ... srv before the initrd's files arrive, etc once TouhouOS's files are in it
+and read back: kernel/fs/mountpolicy.c, the bind mounts in kernel/fs/vfs.c; init merges the accounts, user/sbin/init.c). linuxroot installs onto it, apt and dpkg
+write into it, and it all outlives a restart. What a crafted or damaged volume does at boot is tests/case_review_phase4.py's.
 
 The test volume is made on the host by WSL's mkfs.ext4 with its own defaults (a journal, metadata checksums, 64bit ...: phase 3b writes them), 4 KiB blocks, on a
 disk image with a HUMANVILLAGE partition beside it; after each guest WSL's e2fsck reads it (recovering its journal first, as Linux's mount would: TouhouOS's poweroff
@@ -11,6 +12,7 @@ next start leaves alone; the power cut on a journaled one is replayed by the nex
     python tools/qemu-slot.py --slots 3 -- python tests/run_all.py phase4_
 """
 import contextlib
+import os
 import re
 import sys
 import tarfile
@@ -59,6 +61,20 @@ def e2fsck(img, off, length):
     return r.returncode, said, journal
 
 
+def replayed(img, off, length):
+    """The ext4 partition replayed by WSL's e2fsck (`e2fsck -y -E journal_only` on a copy: the journal and the orphan list, no repair), then e2fsck -fn of it:
+    (status of the check, what it said beyond its passes)."""
+    import ext4img
+    q = ext4img.sh_quote
+    keep = Path(__file__).resolve().parent.parent / "build" / "phase4-cut-volume.img"            # (the cut volume as it was, for a look when this fails)
+    r = ext4img.linux(f"T=$(mktemp); dd if={q(ext4img.lpath(img.path))} of=$T bs=4096 skip={off // 4096} count={length // 4096} status=none; "
+                      f"cp --sparse=always $T {q(ext4img.lpath(keep))}; "
+                      f"e2fsck -y -E journal_only $T >/dev/null 2>&1; e2fsck -fn $T; s=$?; rm -f $T; exit $s", check=False, capture_output=True, text=True,
+                      errors="replace", timeout=900)
+    said = [l for l in (r.stdout + r.stderr).splitlines() if l and not l.startswith(("e2fsck 1.", "Pass ")) and not (" files (" in l and " blocks" in l)]
+    return r.returncode, said
+
+
 def checked(img, off, length, when):
     """After a clean poweroff: the volume does not say needs_recovery (the shutdown unmounted it: storage_shutdown) and e2fsck -fn, with no replay, is clean."""
     rc, said, journal = e2fsck(img, off, length)
@@ -68,9 +84,10 @@ def checked(img, off, length, when):
 
 
 @contextlib.contextmanager
-def guest(img, name, mem="1536M"):
-    """A guest booted as root with the image as its disk and a network card for the inputs server."""
-    with Inputs() as srv, Qemu(cmdline="text bootlog=off user=root" + TRACE, name=name, net="virtio-net-pci", mem=mem, disk=img.path) as vm:
+def guest(img, name, mem="1536M", words=""):
+    """A guest booted as root with the image as its disk and a network card for the inputs server (words: more for the kernel's command line)."""
+    with Inputs() as srv, Qemu(cmdline="text bootlog=off user=root" + TRACE + (" " + words if words else ""), name=name, net="virtio-net-pci", mem=mem,
+                               disk=img.path) as vm:
         vm.expect(ROOT_PROMPT, timeout=300)
         yield srv, vm
 
@@ -104,8 +121,8 @@ def places_are_mount_points(vm, dev):
 
 @test
 def phase4_apt_install_survives_a_restart():
-    """The done-when of phase 4: the kernel mounts the OUTSIDEWORLD volume and binds its usr, var, opt, srv and etc on /usr ... /etc before the initrd's files
-    arrive (TouhouOS's shared files are written into the volume's etc, and so is the DHCP's resolv.conf); linuxroot installs the apt root onto the volume, and a
+    """The done-when of phase 4: the kernel mounts the OUTSIDEWORLD volume and binds its usr, var, opt, srv and etc on /usr ... /etc before init starts
+    (TouhouOS's shared files are written into the volume's etc, and so is the DHCP's resolv.conf); linuxroot installs the apt root onto the volume, and a
     Linux program sees a Linux-shaped root (/proc/mounts and mountinfo as mount(8) reads them, /usr/.. is /, realpath and /proc/self/exe say /usr/...; the volume
     cannot be unmounted under its binds); apt-get installs two packages from a local repository; after a poweroff WSL's e2fsck -fn finds the volume clean; after a
     restart the packages are there and run (a program, its configuration file in /etc, dpkg's database), the accounts have their two keepers (a resident added
@@ -244,10 +261,14 @@ def phase4_binds_and_top_links():
 
 @test
 def phase4_power_cut_during_apt_install_replays():
-    """The power goes in the middle of an apt install on the journaled volume (QEMU stopped as dpkg says it unpacks: no sync, no unmount). The next start's
-    read-write mount recovers the volume from its journal (the log says what it replayed), so the volume is used: the distribution is there (bash runs, dpkg reads
-    its database), dpkg finishes what it was doing (dpkg --configure -a, then apt-get install again), the package runs and dpkg's audit is clean; after a poweroff
-    WSL's e2fsck finds the volume clean"""
+    """The power goes in the middle of an apt install on the journaled volume, at a point that always leaves a transaction to replay: the first start runs with
+    `ext4.stopcommit=.dpkg-new` (docs/EXT4.md, "A stop point for tests"), so the ext4 driver freezes the volume right after the first commit that follows a name
+    with .dpkg-new in it (dpkg unpacking the first file of hello-gensokyo, and its fsync of it): from then on nothing reaches the disk, and QEMU is stopped once the
+    kernel says so. The volume then says needs_recovery and its journal holds that commit; a copy replayed by WSL's e2fsck is clean (the committed state is whole:
+    this check found the first per-file fsync committing blocks without the inodes that own them). The next start's read-write mount replays it (the log says how many
+    transactions), so the volume is used: the distribution is there (bash runs, dpkg reads its database), dpkg finishes what it was doing (dpkg --configure -a,
+    then apt-get install again), the package runs and dpkg's audit is clean; after a poweroff WSL's e2fsck finds the volume clean. (Until lazy checkpointing the
+    cut fell at a random moment of a write-and-sync loop, and the next start often found the journal empty: a replay was likely, not certain.)"""
     if skip_reason():
         print("SKIP:", skip_reason())
         return
@@ -255,8 +276,9 @@ def phase4_power_cut_during_apt_install_replays():
     repo = ("apt/repo/hello-gensokyo_1.0_all.deb", "apt/repo/shrine-bell_1.0_all.deb", "apt/repo/Packages", "apt/repo/Packages.gz")
     img, off, length = ow_image("phase4-cut")
     with img:
-        with guest(img, "t-phase4-cut1") as (srv, vm):
+        with guest(img, "t-phase4-cut1", words=("ext4.stopcommit=.dpkg-new " + os.environ.get("TOUHOU_EXT4_WORDS", "")).strip()) as (srv, vm):   # (more words for a look: ext4.eager)
             volume_taken(vm)
+            assert re.search(r"ext4: \S+: the test stop point is set \(ext4\.stopcommit=\.dpkg-new\)", vm.text()), "the kernel did not take the stop point word"
             fetch_root(vm, srv.port, APT_ROOT)
             run(vm, "mkdir -p /tmp/apt/repo")
             for n in repo:
@@ -266,19 +288,25 @@ def phase4_power_cut_during_apt_install_replays():
             out, rc = run(vm, "printf '#!/bin/sh\\nexit 101\\n' > /usr/sbin/policy-rc.d; chmod 755 /usr/sbin/policy-rc.d; "
                               "echo 'deb [trusted=yes] file:/tmp/apt/repo ./' > /etc/apt/sources.list.d/local.list; apt-get update 2>&1 | tail -n 1; sync", timeout=600)
             assert "Reading package lists" in out, f"apt-get update: {rc} {out!r}"
-            run(vm, "(i=0; while true; do echo $i > /var/tmp/cut$((i % 20)); sync; i=$((i+1)); done) > /dev/null 2>&1 &")   # commits all the time: the cut often
-            vm.send("apt-get install -y shrine-bell 2>&1\n")                                                                  # falls inside one (as in the ext4 tests)
-            vm.expect(r"Unpacking (hello-gensokyo|shrine-bell) \(1\.0\)", timeout=600)
-            # the power goes now, while dpkg unpacks (and fsyncs every file it writes)
+            assert "the test stop point (ext4.stopcommit)" not in vm.text(), "the stop point came before the install"
+            vm.send("apt-get install -y shrine-bell 2>&1\n")
+            stop = vm.expect(r"ext4: the test stop point \(ext4\.stopcommit\): transaction (\d+) is committed in the journal", timeout=600)
+            print("     " + re.search(r"ext4: the test stop point[^\n]*", vm.text()).group(0).strip())
+            # the power goes now: dpkg was unpacking hello-gensokyo, and the disk stopped right after the commit of its fsync
         rc, said, journal = e2fsck(img, off, length)
         print(f"     (after the power cut the volume says: {journal or 'no needs_recovery'})")
-        assert journal, "a power cut must leave the journaled volume saying needs_recovery"
+        start = re.search(r"Journal start:\s*(\d+)", journal)
+        assert start and int(start.group(1)) > 0, f"the stop point must leave a committed transaction in the journal: {journal!r}"
+        rc, said = replayed(img, off, length)
+        print(f"     (the cut image replayed by e2fsck, then e2fsck -fn: status {rc}{': ' + ' | '.join(said[:6]) if said else ''})")
+        assert rc == 0 and not said, f"the committed state at the stop point, replayed by e2fsck, is not clean: {rc} {said[:20]}"
         with guest(img, "t-phase4-cut2") as (srv, vm):
             volume_taken(vm)
-            rec = re.search(r"ext4: \S+ (needed journal recovery|was not unmounted cleanly, but its journal held nothing)[^\n]*", vm.text())
-            assert rec, "the next start did not recover the volume: " + "\n".join(l for l in vm.text().splitlines() if "ext4" in l or "Outside" in l)[-2000:]
+            rec = re.search(r"ext4: \S+ needed journal recovery[^\n]*", vm.text())
+            assert rec, "the next start did not replay the journal: " + "\n".join(l for l in vm.text().splitlines() if "ext4" in l or "Outside" in l)[-2000:]
             said = re.search(r"(\d+) committed transactions of its journal were written to their places \((\d+) blocks\)", rec.group(0))
-            print(f"     (after the power cut: {f'{said.group(1)} transaction(s) of {said.group(2)} blocks replayed by the mount' if said else 'the journal held nothing to replay (the cut fell between two commits)'})")
+            assert said and int(said.group(1)) >= 1, rec.group(0)
+            print(f"     (after the power cut: {said.group(1)} transaction(s) of {said.group(2)} blocks replayed by the mount)")
             out, rc = run(vm, "bash -c 'echo bash runs'; dpkg-query -W -f='${Package} ${Status}\\n' hello-gensokyo shrine-bell 2>&1")
             assert out.startswith("bash runs\n"), f"the distribution after the power cut: {out!r}"
             print("     (dpkg after the cut: " + "; ".join(out.splitlines()[1:]) + ")")

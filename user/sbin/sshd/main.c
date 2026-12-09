@@ -127,6 +127,7 @@ int serve(int fd) {
     int status = SERVE_NO_LOGIN;
     if (transport_start(c) == 0 && auth_run(c, &who) == 0) {
         session_run(c, &who);
+        if (who.uid) gap_rundir_release((unsigned)who.uid, 0);       /* the session's /run/user/UID, unless the user still has a process (docs/WAYLAND.md) */
         status = 0;
     }
     close(fd);

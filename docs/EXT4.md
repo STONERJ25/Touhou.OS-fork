@@ -64,13 +64,13 @@ The mount applet's `-t` defaults to `fat32` for `/dev/...` sources, so `-t ext4`
   * symbolic links (fast, in the inode; slow, in a block or by extents; inline), device, fifo and socket inodes (listed with the right mode and `st_rdev`, content operations answer `ENXIO`), hard links (one vnode per inode),
     `large_file` and `huge_file` (files over 2 GiB and 4 GiB, sparse, 48-bit block counts), times with the extra epoch and nanosecond bits (`extra_isize`), 32-bit user and group ids (the high halves), `dir_nlink`, `statfs`;
   * a journal this driver cannot replay (fast commits, unknown journal features, a damaged journal superblock) leaves the volume as it is on disk, with a log line that says why and what that can mean.
-* **Accepted and ignored** (safe for a reader): quotas, project ids, `metadata_csum` and every other checksum of the volume's metadata (**nothing is verified** but the journal's own checksums, and nothing that a checksum would have protected is trusted: see the safety rules),
+* **Accepted and ignored** (safe for a reader): quotas, project ids, the checksums of volumes without `metadata_csum` (`gdt_csum`; since 2026-12-08 `metadata_csum` is **verified**: "Hostile volumes"; before that nothing was but the journal's own checksums, and nothing a checksum would have protected is trusted: see the safety rules),
   `mmp`, `ea_inode`, `csum_seed`, `casefold` (names are looked up byte for byte), `verity`, `sparse_super`, `resize_inode` (the reserved descriptor blocks), `uninit_bg`/`gdt_csum` and the `INODE_UNINIT`/`BLOCK_UNINIT` group flags
   (a reader never looks at the bitmaps), every other *compat* and *ro_compat* bit, including ones that do not exist yet: the mount is read only, so a feature that only matters to a writer cannot hurt.
 * **Refused with an error, never a crash:** an *incompat* feature this driver does not know (`compression`, `dirdata`, an external journal device `journal_dev`, bits that did not exist when this was written: the mount fails with `EINVAL` and the log names them);
   a volume whose geometry does not add up (see below); an **encrypted** inode (`encrypt`: the file, directory or link answers `ENOKEY` for its content; it can be `stat`ed and named by its (encrypted) entry, nothing more);
   a name that contains `/` or a NUL (not listed; the first is logged); an inode of a reserved number (3 to 10 and 1: the journal, the resize inode, ...) reached through a directory entry (`EIO`, as for any corrupt volume).
-* **Not done, and out of scope:** writing a volume with a journal (phase 3b; the journal replay is in memory only) or with the features "Writing" lists as refused, verifying the checksums of the volume's metadata when reading, enforcing ACLs in permission checks (see "Extended attributes and ACLs"), changing attributes (`setxattr`
+* **Not done, and out of scope:** writing a volume with a journal (phase 3b; the journal replay is in memory only) or with the features "Writing" lists as refused, enforcing ACLs in permission checks (see "Extended attributes and ACLs"), changing attributes (`setxattr`
   and `removexattr` answer "not supported"), fast-commit replay, the hash of `casefold` directories (they are searched block by block), quotas, encryption, compression, external journals, `sb=` (a backup superblock), mounting at boot, `fsck`.
 
 ## The on-disk structures as implemented
@@ -131,7 +131,7 @@ last_tag (8) ends the descriptor.
   crc32 over a whole transaction (`journal_checksum` of old kernels, compat feature 1) is not verified.
 * **Not replayed** (the volume is shown as on disk, the log line says why): fast commits (`fast_commit`), unknown journal features, a journal superblock that does not fit its file, a log of more than 262 144 blocks (the table's ceiling, 4 MiB), `-o noload` and `-o norecovery`.
   An external journal (`journal_dev`) is refused as before.
-* **The superblock itself** is read from the disk, not from the journal: its free counts (what `df` shows) can lag behind the replayed group descriptors' sums only in the way they always do; an online resize that the journal holds is not seen.
+* **The superblock itself** is read from the disk, not from the journal (a read-write mount takes the journal's copy with the replay on the disk, after checking it: "Hostile volumes", F5): its free counts (what `df` shows) can lag behind the replayed group descriptors' sums only in the way they always do; an online resize that the journal holds is not seen.
 * **Checked against e2fsck.** A copy of a volume gets four transactions from `debugfs`'s jbd2 writer (e2fsprogs' own code): a committed one whose new block starts with the magic (stored escaped), a committed one, a committed revoke of that one's block, and one that is never committed.
   A second copy is recovered by `e2fsck -fy` (which writes the transactions to their places). The parser's walk of the first copy, replayed in memory, must equal its walk of the second, block for block of every file; with `--noreplay` it equals the volume before the journal was written.
   Six journals: ext3 without `64bit` (tags of 8, 10 and 16 bytes: no checksums, v2, v3) and ext4 with `64bit` (12, 14 and 16 bytes). Not checked: a journal that a real Linux kernel left behind (the WSL root of 2026-11-17 was mounted at the time and its log was not compared), wrapped logs,
@@ -305,12 +305,12 @@ descriptor's tail, the commit block's and the tags' are seeded with the crc32c o
 
 * **One running transaction.** Every metadata block the writer changes belongs to it: a dirty slot of the block cache, or, when its slot is wanted for another block, an entry of the transaction's own table (the cache takes
   it back from there on the next miss: the newest copy is always the one read). **Nothing of a transaction reaches its place before the transaction is committed.**
-* **The commit** (at `sync(2)`, at `fsync` and `fdatasync`, at the flusher's sync every 5 s or after a second of quiet, at the unmount, and before an operation when the transaction has grown past a quarter of the journal)
-  is synchronous and ends with the journal empty again: the journal superblock gets the transaction's start and sequence number; the descriptor blocks and the copies are written (escaped when a copy begins with the
-  journal's magic); **flush**; the commit block; **flush** (from here a crash replays the transaction); every block to its place (the checkpoint, adjacent blocks in one write); **flush**; the journal superblock says "empty"
-  with the next sequence number; **flush**. Four flushes per commit, and a commit of nothing (an `fsync` when nothing changed) only flushes the device.
-* **Why no revoke records**: the journal never holds a committed transaction when the next one starts, so a block that was journaled and then freed can never be replayed over what it became. The replay (in memory and
-  on the disk) still honours the revoke records of journals that Linux wrote.
+* **The commit** (at `sync(2)`, at an `fsync` or `fdatasync` of a file that changed in the running transaction, at the flusher's sync every 5 s or after a second of quiet, at the unmount, and before an operation when
+  the transaction has grown past a quarter of the journal) is synchronous: the descriptor blocks and the copies are written behind the transactions already in the log (escaped when a copy begins with the journal's
+  magic; the journal superblock is written too when the log was empty, with the transaction's start and sequence number); **flush**; the commit block; **flush** (from here a crash replays the transaction). Since
+  2026-12-08 that is all (**lazy checkpointing**, below): the blocks reach their places at the next checkpoint. Until then every commit also wrote every block to its place and emptied the journal: four flushes.
+* **Why no revoke records**: a block that the log holds a copy of and that is then freed is not handed out again before the checkpoint (so no replay can write the old copy over what the block became); until 2026-12-08
+  the journal never held a committed transaction when the next one started. The replay (in memory and on the disk) still honours the revoke records of journals that Linux wrote.
 * **Ordered mode.** File data goes to its blocks at `write()`, before the commit that makes the metadata point at them; the first flush of the commit makes it durable before the commit block. A block freed in the
   running transaction is **not handed out again before the commit** (the busy list): data written into it would otherwise overwrite what the committed state still says the block holds. An operation that finds the
   free space taken by such blocks on a nearly full volume commits first, so a deleted file's space comes back for the next write.
@@ -353,6 +353,58 @@ QEMU (`python tools/qemu-slot.py --slots 3 -- python tests/run_all.py ext4_journ
 | `ext4_journal_replayed_on_the_disk_by_a_rw_mount` | debugfs's transactions (escaped, revoked, uncommitted; csum v3) on a volume that needs recovery: `mount -o rw` writes three transactions to their places (the log says so); `e2fsck -fn` clean afterwards, every changed file as e2fsck's own recovery has it |
 | `ext4_journal_fsync_by_a_linux_program` | a Linux `dd conv=fsync` on a journaled volume, the power gone right after it returns (inside the flusher's second of quiet): after e2fsck's replay the file is there with its megabyte |
 | `ext4_journal_randomized_through_system_calls` | the guest's randomized run (`ext4ops_run`, Linux's answers) on a volume of mkfs.ext4's defaults: every commit through the journal, `e2fsck -fn` clean, debugfs equals the model |
+
+## Lazy checkpointing, fsync of one file, and a stop point for tests (2026-12-08)
+
+dpkg calls `fsync` for every file it unpacks and for its database files, and each `fsync` was a commit of the whole volume with a checkpoint: four flushes, every changed metadata block written twice, the
+journal emptied every time. Now (`kernel/fs/ext4_journal.c`, `ext4_write.c`, `ext4.c`):
+
+* **A commit writes the log only.** Descriptors and copies behind the transactions already there, flush, commit block, flush. The newest committed copy of every block stays in memory (the checkpoint table), and the
+  block cache reads it before the disk (`e4_bget`: the running transaction's own blocks first, then the table, then the disk), because the block's place is older until the checkpoint.
+* **The checkpoint** writes the table's blocks to their places (sorted, adjacent blocks in one write), flushes, and marks the log empty in the journal's superblock (start 0, the next sequence number), then flushes:
+  when the next transaction does not fit behind the others, when the table holds more than 4096 blocks, when the volume has been quiet for 30 s (the glue's flusher: one checkpoint, not a periodic write; so a crash
+  of an idle machine finds nothing to replay), at `sync(2)` and the shutdown's sync (after a `sync` the blocks are at their places, as before), at the unmount (before needs_recovery is cleared), and before a
+  transaction too big for the journal. A replay after a crash applies every committed transaction of the
+  log in order (this driver's replay at the read-write mount, or e2fsck's); the mount then takes the superblock as the log left it (its orphan list's head above all: the place still holds an older one).
+* **Freed blocks the log holds** (a directory's blocks after `rmdir`, extent tree blocks after a truncation) are kept out of the allocator until the checkpoint (a second busy list beside the running transaction's).
+  Otherwise a replay would write the old directory block over the data of the file that got the block: `Write`'s host test shows exactly that with the rule switched off (`EXT4TOOL_NOCBUSY`, host only).
+* **fsync of one file.** `fsync` commits only when the file changed in the running transaction (its inode went into its block in it: the open file remembers the transaction, `mtid`); `fdatasync` only when what reading
+  the data back needs changed there (mode, size, links, blocks, flags, the extent root: `dtid`), not for a change of the times. A file opened after its last change (`fsync` of a directory dpkg opens for that, a
+  file written and closed by one program and fsynced by another) has no such record: then its inode's block being part of the running transaction decides (a neighbour inode in that block can make it
+  commit for nothing; never the other way round). Otherwise it costs one flush of the device for the data `write()` put there, and none
+  when nothing was written since the last flush; other files' changes then stay for the flusher. The commit is the running transaction's, whatever is in it (one transaction for the volume, as jbd2
+  has), so before it every inode changed in memory goes into its block, as a sync does. The Linux personality's `fdatasync` calls the new optional `VNodeOps.datasync` (`kernel/include/vfs.h`; `sync` when a filesystem has none). Without a journal `fsync` stays a sync of the volume.
+* **Memory**: a commit allocates everything it needs before it changes anything; if the table cannot take a committed block, the transaction goes to its places at once (a checkpoint), as before.
+* **A stop point for tests**: `ext4.stopcommit=N` (the Nth commit of a read-write mount) or `ext4.stopcommit=NAME` (the first commit after a new name containing NAME) on the kernel command line freezes the volume
+  right after that commit block is on the disk: from then on nothing reaches the disk (the writes are dropped as if the power had gone, while the machine goes on), and the kernel logs
+  `ext4: the test stop point (ext4.stopcommit): transaction T is committed in the journal and not at its places`. A test that stops QEMU after that line always finds a committed transaction to replay.
+  `phase4_power_cut_during_apt_install_replays` boots with `ext4.stopcommit=.dpkg-new`: the volume freezes at dpkg's fsync of the first file it unpacks, and the next start must say how many transactions it replayed
+  (until now the cut fell at a random moment of a write-and-sync loop and the journal was often empty). `ext4.eager` (tests) makes every commit checkpoint at once, as before lazy checkpointing, to tell
+  the two apart when something goes wrong (`TOUHOU_EXT4_WORDS=ext4.eager` passes it to that test's first start).
+
+Tests: host `JournalWrite` (`python tools/hosttest.py discover -s tests/host -p "test_ext4.py" -k JournalWrite`): `test_fsync_writes_the_log_and_only_for_a_file_that_changed` (forty write+fsync rounds of one file: forty
+commits of two flushes, one checkpoint, the unmount's; an fsync with nothing new writes nothing; fdatasync after `utime` commits nothing, fsync does), `test_a_freed_block_the_log_holds_is_not_handed_out_before_the_checkpoint`
+(fails without the rule), `test_crash_cuts_across_checkpoints_of_a_full_log` (the log taken as 160 blocks: checkpoints inside commits, cut at 40 writes, both replays at a committed state), and the earlier ones, whose
+cuts now meet logs of several transactions (35 of 40 cuts left a transaction to replay, was a few), and `test_a_crash_while_single_files_are_fsynced` (dpkg's pattern: files fsynced one at a
+time while other files' writes wait: 16 commits by those fsyncs in a run of 422 operations, 39 of 40 cuts left a transaction to replay, every one replayed by both into a committed state
+of the model; it was not run against the unfixed code, WSL being taken by other agents' jobs for hours). QEMU: the stop point in phase 4's power cut, whose cut volume is now also replayed by e2fsck and checked before the next start uses it; that check
+found the one bug of the first version: a write leaves its inode (new extents, size, block count) in memory, and the per-file fsync flushed only its own file's inode before committing the
+running transaction, so a commit could hold other files' allocated blocks without the inodes that own them ("block bitmap differences" after a replay). fsync now puts every changed inode
+into its block before it commits, as a sync does; the test then passed (2026-12-08 14:11: frozen after transaction 5, the cut volume clean after e2fsck's replay, the next start replayed 2
+transactions of 27 blocks, dpkg finished the install, e2fsck clean after the poweroff). `ext4dpkg_fsync_costs_of_dpkg_and_apt` measures (QEMU's own block statistics of the data disk, medians of three rounds, the PC busy
+with other agents' work, so the seconds are rough):
+
+| On the OUTSIDEWORLD test volume | before (main, 04109d81) | 14:16 (a kernel of 13:20: not yet the fsync of a file opened afresh) | **after** (15:58, the final code: that fsync too, the checksums verified) |
+|---|---|---|---|
+| `dpkg -i hello-gensokyo_1.0_all.deb` | 1.26 s, 329 writes (2144 KiB), 105 flushes | 1.10 s, 89 writes (848 KiB), 24 flushes | 1.72 s, 131 writes (1192 KiB), 50 flushes |
+| `apt-get install -y shrine-bell` | 2.04 s, 408 writes (5640 KiB), 107 flushes | 3.34 s, 165 writes (4352 KiB), 22 flushes | 4.40 s, 213 writes (4768 KiB), 54 flushes |
+| `apt-get purge -y shrine-bell hello-gensokyo` | 3.56 s, 885 writes (7320 KiB), 252 flushes | 3.42 s, 294 writes (4164 KiB), 60 flushes | 4.85 s, 392 writes (4944 KiB), 126 flushes |
+
+The middle column was measured with a kernel built before the fix of 13:49 (an fsync of a file that dpkg opens again only to fsync it committed nothing: its data
+was not durable), so its counts are too low; the last column is the code as it stands. **The flushes fall to half, the writes to two fifths to a half.** The
+times did not fall: under TCG on a PC this busy (other agents' guests running beside it) a flush of the image file costs little next to the CPU time of dpkg and apt, and the
+runs met different loads; the gain shows on real disks (a stick's flush takes milliseconds), not in these seconds. The checksums cost CPU too (a crc32c of each
+metadata block read from the disk, once per reading); how much of the seconds they are was not separated from the load.
 
 ## Errors in the middle of an operation (the review of 2026-12-01)
 
@@ -482,6 +534,62 @@ of 100 GiB would write about 1.6 GiB of inode tables and a 512 MiB journal: some
 | Reserved GDT blocks / descriptor size / flex size | 7 / 64 / 16 | 127 / 64 / 16 | 1024 / 64 / 16 |
 | Journal (blocks, features, sequence, start) | 1024 (4 MiB), none, 1, 0 | 8192 (32 MiB), none, 1, 0 | 32768 (128 MiB), none, 1, 0 |
 
+## Hostile volumes: record lengths, the replayed superblock, checksums (the review of 2026-12-08)
+
+An independent review (`docs/reviews/2026-12-08-phase4.md`) fuzzed the reader, the writer and the replay with about 370 000 damaged images (`tests/host/ext4fuzz.c`, driven by
+`tests/host/test_ext4_fuzz.py`). Four of its findings were this driver's; its four expected failures are ordinary tests now
+(`python tools/hosttest.py discover -s tests/host -p "test_ext4_fuzz.py"`, about 5 minutes).
+
+* **F4, a record length that is not a multiple of four.** The writer's search of a directory block (`blk_find`) read 4 bytes past the block's cache slot
+  (AddressSanitizer). Every walk of a directory block in the writer (`blk_check`, `blk_insert`, `blk_find`) now checks that an 8-byte header fits in what is left of the
+  block before it reads a record, then that the record's length is a multiple of four, at least 8, inside the block (the checksum tail excluded) and long enough for
+  its name; the reader's walk (`e4_dirent_at`) did already. A block that fails answers `EIO`.
+* **F5, the superblock after the replay.** The replay on the disk was followed by the superblock from before it, so an orphan list that a commit had put in the
+  superblock was lost ("Deleted inode 39 has zero dtime" for e2fsck). Lazy checkpointing had already made the mount take the superblock as the log leaves it; now the
+  read-write check also reads that superblock before anything is written (from the replay held in memory) and refuses the mount when its geometry is not the one found
+  (block size and counts, group sizes, inode size and first inode, the uuid, the journal's inode, the hash seed, the descriptor size, the checksum type and
+  seed: 23 fields), when its features differ (apart from `needs_recovery` and the bits Linux sets by itself while it has a volume mounted: `ext_attr`,
+  `large_file`, `huge_file`, `dir_nlink`, which the replay then takes),
+  when its checksum is wrong or when it carries the error mark. Its orphan list is the one the mount then walks. `JournalWrite.test_the_superblock_the_replay_will_leave_is_checked_first`
+  puts a copy of block 0 into the journal with debugfs: `s_inodes_per_group` doubled is refused (the image unchanged), `dir_nlink` added is replayed.
+* **F10, a refused mount had written.** An orphan list looping through two removed files was found only while it was processed, after the replay had written the
+  volume (19 bytes changed by a mount that then failed). The orphan list that the replay will leave is now walked first (every inode on it inside the table, in use,
+  its checksum right, no more steps than there are inodes); the replay on the disk and the processing of the list come after every check has passed, so a refused
+  mount writes nothing (the fuzz test compares the image before and after).
+* **F11, `metadata_csum` was written and never verified.** Now verified, structure by structure. What Linux's driver does is said beside each (from its messages and
+  e2fsprogs' documentation; its code was not read):
+
+| Structure | Verified | A wrong checksum |
+|---|---|---|
+| superblock | at every open | **read only**: the mount works with one log line ("the superblock fails its checksum (metadata_csum): the volume can be mounted read only; run e2fsck on it"); `mount -o rw` is refused with the reason. Linux refuses every mount; here the reader checks every field it uses against the others and the device anyway, so the files can still be copied off |
+| group descriptors | all of them, at the read-write check | **`mount -o rw` refused**, naming the group; read only works (Linux does the same) |
+| the journal's superblock (checksums v2, v3) | at the replay and at the read-write check | **no replay, no read-write mount**, with the reason; read only shows the disk as it is (Linux refuses the mount) |
+| the superblock the journal holds | at the read-write check (F5) | **`mount -o rw` refused** |
+| inodes | at every open of an inode: a lookup, the journal's inode, the orphan list | **that file answers `EIO`** |
+| extent tree blocks | at every node read: the reader's mapping, the writer's changes | **that file answers `EIO`** |
+| directory blocks with the 12-byte tail | at every block read: listings, lookups, the writer's searches, inserts and splits | **that directory answers `EIO`** |
+| hash-tree index blocks (their 8-byte tail) | at every node read | the tree is given up for the reader (one log line; the leaves are then searched one by one, each verified); the writer's change **answers `EIO`** |
+| extended attribute blocks | at every read (listings, `getxattr`) and before the writer changes one (the removal of a user: its reference count) | **that file's attributes answer `EIO`**; freeing an inode that uses it fails and marks the volume (the removal of the name itself answers 0, as with Linux, whose eviction meets the error) |
+| block and inode bitmaps | when the writer takes one that this mount has not changed yet | **the operation fails with `EIO`**, the volume is marked |
+| the journal's own blocks (descriptor, commit and revoke blocks, the copies' tags) | at the replay (since the second round) | the log ends before the transaction that fails, or the copy is left out |
+
+For inodes, extent blocks and directory blocks the first failure says so in the log (`inode 12 fails its checksum (metadata_csum): the volume is marked with errors
+(nothing more is written to it); run e2fsck on the volume`, the part after the colon on a read-write mount), later ones are counted. A read-only mount goes on: the other files read as before. A
+read-write mount **marks the volume at the writer's next call** (or the flusher's sync, within a second): the error bit in the superblock, nothing more written, every later change answers `EROFS`, and the
+next `mount -o rw` is refused until `e2fsck` has checked it, as for any damage the writer notices ("Errors in the middle of an operation"; Linux's
+`errors=remount-ro`). The reader cannot do the marking itself: it has no way to write (`Source::test_the_reader_has_no_way_to_write`). A bitmap's checksum is the only
+way a writer can see a bitmap that lies after a bit flipped on the medium; a crafted bitmap with a matching checksum still passes (the safety rules: that is what
+`e2fsck` is for). A directory block, hash-tree node or extent node that passed stays verified while the block cache holds it (once per reading,
+as Linux keeps a buffer's verified mark; a block two inodes claim is verified for each), so a lookup does not compute the crc32c of the same blocks again. **Not verified:** `gdt_csum` (the crc16 of volumes with `uninit_bg` and without `metadata_csum`), the MMP block, quota inodes and the orphan
+file (not used by this driver).
+
+Tests: `Checksums` in `tests/host/test_ext4.py` (`-k Checksums`) changes one byte of mkfs.ext4's own volume where it means nothing (a reserved field, the slack of a
+directory block, an unused extent slot, a hash-tree root's unused flags, an attribute block's reserved words) and leaves the checksum as it was. The superblock, a group descriptor, the journal's
+superblock: `rwcheck` refuses with the reason, `cat` reads the file. An inode, a directory block, an extent block: `cat` fails with the log line, a read-write
+`ops` run answers `EIO` for the damaged file and `EROFS` for the next change, and dumpe2fs says "with errors". A block bitmap: the first allocation in its group
+answers `EIO`, then `EROFS`. A hash-tree root: the name is still found by the reader; the writer's insert answers `EIO`, then `EROFS`. An attribute block: the listing answers
+`EIO`; removing the file answers 0, freeing its inode fails and marks the volume (the transaction with the removal is dropped).
+
 ## Safety rules
 
 * **Read only unless root asks, and the volume and the device allow it.** A mount without `rw` gives the parser no write callback (`Ext4Dev.write` is NULL), and every operation that would change something answers `EROFS` before it reaches the parser; the writer refuses to
@@ -494,7 +602,7 @@ of 100 GiB would write about 1.6 GiB of inode tables and a 512 MiB journal: some
   Nothing recurses on volume data. Memory has fixed ceilings (a 1 MiB cache of metadata blocks, a 64 KiB read-ahead window per open file, the inline data of one inode, and for a directory of 128 KiB or more a name index of at most 8 MiB, freed with the vnode). A damaged file or directory gives `EIO` for that object; the volume stays mounted.
   **The writer keeps the same rule:** every bitmap, descriptor, extent node and directory block it changes is checked as it is read (an extent tree's depth, a node's counts, a record's length, a block inside the volume), a bitmap that
   contradicts its descriptor puts the group out of use, its loops are bounded (the extent tree's depth, a fixed number of split attempts, the hops of a hash) and its only recursion is down an extent tree of at most 5 levels.
-  `test_the_writer_on_damaged_volumes` gives damaged volumes to it read-write: refused or errors, never a crash. What it cannot see (a bitmap that calls a block free that a file uses) it may make worse: that is why a volume marked with
+  `test_the_writer_on_damaged_volumes` gives damaged volumes to it read-write: refused or errors, never a crash; `test_ext4_fuzz.py` (the review of 2026-12-08) does it with 300 damaged copies of each of six seed volumes and of the journaled ones cut inside a commit, per run. With `metadata_csum` the checksums are verified as the structures are read ("Hostile volumes"). What it cannot see (a bitmap that calls a block free that a file uses, with a checksum to match) it may make worse: that is why a volume marked with
   errors or not clean is refused, and what `e2fsck` is for.
 * **The mount policy never mounts it.** `mountpolicy.c` is not touched; nothing mounts `ext4` but root's `mount`. A device cannot be mounted twice, nor can a disk and one of its partitions.
 * **`blk.ro` stays the default for the internal disks.** This driver does not need it lifted. The detection of the filesystem name for `lsblk` only reads two sectors (the superblock's), of partitions that can hold a Linux filesystem (MBR type 0x83; GPT: Linux data, the
@@ -554,7 +662,7 @@ the tests here keep `linux PROGRAM`, the explicit override, and starting by path
 
 ## Tests
 
-Host (`python tools/hosttest.py discover -s tests/host -p "test_ext4.py"`, needs gcc, mke2fs, debugfs, e2fsck, all in WSL's Ubuntu; 5 to 8 minutes depending on the load of the PC; `-k Fuzz` runs one group, `TOUHOU_EXT4_FUZZ=N` sets the fuzz cases per image):
+Host (`python tools/hosttest.py discover -s tests/host -p "test_ext4.py"`, needs gcc, mke2fs, debugfs, e2fsck, all in WSL's Ubuntu; 5 to 8 minutes for the reader's groups and about 37 minutes with `Write` and `JournalWrite` (2026-12-08: 71 tests; `test_ext4_fuzz.py` 5 minutes, `test_ext4_review.py` 4); `-k Fuzz` runs one group, `TOUHOU_EXT4_FUZZ=N` sets the fuzz cases per image):
 
 | Group | What it shows |
 |-------|---------------|
@@ -562,7 +670,8 @@ Host (`python tools/hosttest.py discover -s tests/host -p "test_ext4.py"`, needs
 | `Walk` | **the walk equals the source tree**: type, mode, uid, gid, size, link count, content crc and link target of every file of ext2 (1 KiB blocks, block maps), ext3, ext4 (1 KiB, 4 KiB, 64 KiB blocks), no journal, inline data (256- and 128-byte inodes), 255-byte names, `meta_bg` (32- and 64-byte descriptors), `bigalloc`, no `flex_bg` and the other feature mixes of `FUNCTIONAL`, with whole-file reads and with 4 KiB reads (the window); hard links share an inode; a directory of 20 000 files (linear: `mke2fs -d` makes no hash tree, the trees are the `Hashed` group's) listed, looked up by name and read; a name index test (every name found in random order, absent names not found); a file of 5 GiB with holes on ext4 and on ext2 (the triple indirect range of 4 KiB blocks); modes with set-id and sticky bits, a user id and group id above 16 bits, a time before 1970 and times with epoch and nanosecond bits; `debugfs stat` agrees on mode, owner, size, links, blocks, flags and the time stamps of every inode |
 | `Geometry` | block size, counts, features, label and uuid against `dumpe2fs -h`; **the inode table, free blocks and free inodes of every block group against `dumpe2fs`** (also for `meta_bg` with 32- and 64-byte descriptors, `flex_bg`, `bigalloc` and a 5 GiB volume); `statfs` against the superblock |
 | `Mapping` | the extents of a file (one extent; 1200 islands that need index blocks, two levels on 1 KiB blocks; holes) against `debugfs ex`; every mapped block of ext2 files (direct, single, double and triple indirect) against `debugfs stat` |
-| `Features` | inline data (the inode's bytes, small directories, long links) and that debugfs agrees the inodes are inline; device nodes in the old and the new encoding, a fifo, a socket; symbolic links of 1 to 4000 bytes; names of 255 bytes; **unwritten extents read as zeros even where the volume holds other bytes**; **a hand-made extent tree of five levels** (found), of six, with a wrong depth in a node, and with a loop (errors) |
+| `Features` | inline data (the inode's bytes, small directories, long links) and that debugfs agrees the inodes are inline; device nodes in the old and the new encoding, a fifo, a socket; symbolic links of 1 to 4000 bytes; names of 255 bytes; **unwritten extents read as zeros even where the volume holds other bytes**; **a hand-made extent tree of five levels** (found; its nodes and its inode get the checksums the volume verifies), of six, with a wrong depth in a node, and with a loop (errors) |
+| `Checksums` | `metadata_csum` verified ("Hostile volumes", F11): one byte changed where it means nothing, the checksum left as it was, in the superblock, a group descriptor and the journal's superblock (no read-write mount, with the reason; read only works), an inode, a directory block and an extent block (`EIO`; on a read-write mount the next change marks the volume), a hash-tree root (the reader gives the tree up and still finds the names; the writer's insert answers `EIO`), an attribute block (`EIO`; freeing its file marks the volume), a block bitmap (the first allocation in its group answers `EIO` and marks the volume) |
 | `Hostile` | 26 damaged superblock fields, refusals with a reason, a volume cut short, group descriptors, 14 inode fields of a file and of the root (28 cases), directory blocks, a zeroed directory block, a directory that names its parent as a child, symbolic links with wrong sizes: an error or a partial listing, never a crash |
 | `Fuzz` | thousands of random mutations of whole volumes (bit flips, bytes and fields set to extremes, copies, rare truncation), three quarters of them in the used part of the metadata blocks that a walk of the intact volume read, on ten volumes (ext2, ext3, ext4 with 1 KiB and 4 KiB blocks, inline data, `meta_bg`, no `filetype`, and directories of 6000 entries on ext4 with 1 KiB and 64 KiB blocks and on ext2 with block maps), each opened and walked with every file read and every name looked up, under AddressSanitizer and UBSan, 20 s limit per case |
 | `Source` | the sources mention no way to write |
@@ -690,6 +799,8 @@ before it looks at the new name (`vfs_link`; Linux says `EEXIST` or `ENOENT` fir
 `exists_check` of the new name before the directory test in `vfs_link`; then `vfs_difference` can go. A third difference came with a longer run (15 000 operations): `PATH_MAX` is 1024 bytes here
 (`kernel/include/vfs.h`), 4096 on Linux, so a path between the two answers `ENAMETOOLONG` (the run had moved a deep tree under a long name, and every later operation inside it failed where Linux's worked). The
 guest's operations now keep their paths under 1000 bytes (`Gen(max_path=...)`, `GUEST_MAX_PATH`); a Linux program with deep trees (a `cp -a` of a source tree with long names) can meet the limit, a decision for the lead.
+**Since 2026-12-08 `PATH_MAX` is 4096, as on Linux** (the path buffers left the kernel stack: `vfs_conformance_long_paths_and_linkat`), so that difference is gone; `GUEST_MAX_PATH`
+can rise towards 4096 less the guest's mount point once the Linux side's base path is accounted for too (not done yet).
 
 ## State (2026-12-01, branch `agent/ext4-journal`, phase 3b: the journal)
 
@@ -717,3 +828,26 @@ changes a removed file held open brings (10 writes plainly, 20 held open, none o
 it required `mount -o rw` of its journaled volume to be refused, and a failed run then left that cached image with `needs_recovery` set; it now asks the refusal of the ext3 volume, and the
 image is made anew. Host, after the journal's last fixes (15:10): `test_ext4_review.py` 15 of 15; `test_ext4.py` 61 of 61 (1052 s); the review's sweeps as in the table of "Errors in
 the middle of an operation" (the journaled one on this code, the others on volumes without a journal, which the journal's fixes do not reach).
+
+## State (2026-12-08, branch `agent/ext4-lazy`: lazy checkpointing, fsync of one file, a stop point for tests)
+
+**Done:** see "Lazy checkpointing, fsync of one file, and a stop point for tests". `kernel/fs/ext4_journal.c`: commits into the log only, the checkpoint table (read by `e4_bget` before the disk), the
+checkpoint (full log, 4096 blocks, 30 s of quiet, `sync(2)`, the unmount), the second busy list, the raw path of `e4j_abort` (the log to its places before the error mark), the test stop point; `ext4_write.c`:
+`ext4_fsync` (per file: `mtid`/`dtid`), a flush left out when nothing was written since the last one, frees tell the journal (`e4j_forget`), the unmount checkpoints before it clears needs_recovery; `ext4_core.c`:
+the cache's second source; `ext4.c`: `VNodeOps.sync`/`datasync` per file, `ext4.stopcommit`, the flusher's idle checkpoint, `sync(2)` checkpoints, the unmount line counts checkpoints; the replay at the mount
+takes the log's superblock (its orphan list).
+
+**Files:** `kernel/fs/ext4_journal.c`, `ext4_write.c`, `ext4_core.c`, `ext4_priv.h`, `ext4.c`; the fsync entries: `kernel/linux/fsops.c` (`lnx_fdatasync`), `calls.h`, `syscall.c` (the fdatasync entry);
+**one line outside them:** `kernel/include/vfs.h` (`VNodeOps.datasync`, optional); tests: `tests/host/ext4tool.c` (ops `fsync`, `fdatasync`, `fsyncp`, `checkpoint`; the run's flushes, commits and
+checkpoints; `EXT4TOOL_NOCBUSY`), `tests/host/test_ext4.py` (three new `JournalWrite` tests; the escape and orphan tests follow the lazy log), `tests/case_ext4_dpkg.py` (new: the measurement),
+`tests/case_ext4.py` (the unmount line), `tests/case_phase4.py` (the power cut uses the stop point; `guest(words=...)`).
+
+**The review of 2026-12-08** (F4, F5, F10, F11: "Hostile volumes"), fixed before the rest as the lead asked: `agent/review-phase4` merged once (its fuzzer `tests/host/ext4fuzz.c`, `test_ext4_fuzz.py`, `case_review_phase4.py`, the review); every record length checked where the writer walks a directory block; the superblock the replay will leave and its orphan list checked before anything is written, and taken by the replay; `metadata_csum` verified per structure (`ext4_core.c`: `e4_ino_csum_ok`, `e4_ext_csum_ok`, `e4_dirblk_csum_ok`, the hash-tree tails, `e4_xattr_csum_ok`, `e4_gd_csum_ok`, the superblock at the open; `ext4_write.c`: the bitmaps, the read-write check, the volume marked at the writer's next call or by the flusher; `ext4_journal.c`: the journal's superblock and inode). The fuzzer's four expected failures are ordinary tests; `Checksums` is new.
+
+**Measured:** `ext4dpkg_fsync_costs_of_dpkg_and_apt` (QEMU block statistics, medians of three rounds), before (main) and after (the final code, 15:58): `dpkg -i` 329 writes and 105 flushes, then 131 and 50; `apt-get install` 408 and 107, then 213 and 54; `apt-get purge` 885 and 252, then 392 and 126 (the table in "Lazy checkpointing": an earlier "after" of 14:16 lacked the fsync of a file opened afresh and counted too few; the seconds are rough on this busy PC and did not fall).
+
+**Tests of the final code (2026-12-08, 14:59 to 16:09):** host `test_ext4.py` 71 tests, `test_ext4_fuzz.py` 6 (its four expected failures now pass), `test_ext4_review.py` 15: all pass. QEMU (`python tools/qemu-slot.py --slots 3 -- python tests/run_all.py "ext4_,phase4_,=review_ext4_an_idle_volume_is_left_alone,ext4dpkg_,review_phase4_damaged_volumes_at_boot"`): 24 of 24 pass on the final kernel. The power cut froze after transaction 6, the cut copy was clean after e2fsck's replay, the next start replayed 4 transactions of 26 blocks; `review_phase4_damaged_volumes_at_boot` now leaves the volume with "its journal holds a superblock of another shape (its byte 0x28 differs)" and "its orphan list is damaged at inode 25" before anything is written.
+
+**Not done:** revoke records (not needed: the second busy list); a checkpoint in the background while the volume is in use (it runs in the caller that needs room, or in the flusher after 30 s of quiet);
+`sync_file_range` stays a hint; a Linux kernel mounting a volume whose log holds several transactions (e2fsprogs replays them in every test); `gdt_csum` (the crc16
+of volumes without `metadata_csum`) is not verified; a superblock that fails its checksum still mounts read only here, where Linux refuses it.

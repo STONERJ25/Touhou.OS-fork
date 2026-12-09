@@ -111,7 +111,9 @@ static long lnx_sched_getaffinity(TrapFrame *tf) {
     return 8;
 }
 
-/* prctl(2): the process name (what ps shows) and a few switches programs set and never look at again; anything else is EINVAL. */
+/* prctl(2): the process name (what ps shows), the two switches of a process's credentials (no_new_privs: execve grants no ids from then on; dumpable: who may
+ * look into /proc/<pid>, kept in Cred and reset by the credential calls and execve, ids.c and exec.c), and the parent-death signal, which is accepted and never
+ * sent (a process here is not told that its parent died); anything else is EINVAL. */
 #define LNX_PR_SET_PDEATHSIG 1
 #define LNX_PR_GET_PDEATHSIG 2
 #define LNX_PR_GET_DUMPABLE  3
@@ -145,12 +147,21 @@ static long lnx_prctl(TrapFrame *tf) {
         int none = 0;
         return copy_to_user((void *)A1(tf), &none, sizeof none);
     }
-    case LNX_PR_SET_PDEATHSIG: case LNX_PR_SET_DUMPABLE: case LNX_PR_SET_NO_NEW_PRIVS:
+    case LNX_PR_SET_PDEATHSIG:
+        return 0;
+    case LNX_PR_SET_DUMPABLE:                                           /* 0 or 1 (SUID_DUMP_DISABLE, SUID_DUMP_USER); 2 is the administrator's sysctl value only */
+        if (A1(tf) > 1) return -EINVAL;
+        me()->cred.undumpable = A1(tf) == 0;
         return 0;
     case LNX_PR_GET_DUMPABLE:
-        return 1;
-    case LNX_PR_GET_NO_NEW_PRIVS:
+        return me()->cred.undumpable ? 0 : 1;
+    case LNX_PR_SET_NO_NEW_PRIVS:                                       /* only ever on: arg2 must be 1 and the others 0 */
+        if (A1(tf) != 1 || A2(tf) || A3(tf) || A4(tf)) return -EINVAL;
+        me()->cred.no_new_privs = true;
         return 0;
+    case LNX_PR_GET_NO_NEW_PRIVS:
+        if (A1(tf) || A2(tf) || A3(tf) || A4(tf)) return -EINVAL;
+        return me()->cred.no_new_privs ? 1 : 0;
     default:
         return -EINVAL;
     }
@@ -376,9 +387,9 @@ static long lnx_openat(TrapFrame *tf) {
     }
     rc = vfs_open(path, flags, (u32)A3(tf) & ~p->umask, &p->cred, base, &f);
     if (rc == 0) {
-        char abs[256];
-        path_normalize(hold && hold->path ? hold->path : p->cwd_path, path, abs, sizeof abs);        /* /proc/<pid>/fd/N shows this */
-        file_set_path(f, abs);
+        char *abs = kmalloc(PATH_MAX);                                  /* (a heap page: PATH_MAX is 4096; the 256 bytes this was cut paths that fchdir then took) */
+        if (abs && path_normalize(hold && hold->path ? hold->path : p->cwd_path, path, abs, PATH_MAX) == 0) file_set_path(f, abs);   /* /proc/<pid>/fd/N shows this */
+        kfree(abs);
         rc = fd_install(p, f, 0, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0);
         if (rc < 0) file_put(f);
     }
@@ -791,7 +802,7 @@ static const LinuxCall g_calls[LINUX_NSYSCALLS] = {
     [LNX_rename] = NATIVE(SYS_rename), [LNX_mkdir] = NATIVE(SYS_mkdir), [LNX_rmdir] = NATIVE(SYS_rmdir), [LNX_link] = NATIVE(SYS_link),
     [LNX_unlink] = NATIVE(SYS_unlink), [LNX_symlink] = NATIVE(SYS_symlink), [LNX_readlink] = NATIVE(SYS_readlink), [LNX_chmod] = NATIVE(SYS_chmod),
     [LNX_chown] = NATIVE(SYS_chown), [LNX_umask] = NATIVE(SYS_umask), [LNX_getrlimit] = NATIVE(SYS_getrlimit),
-    [LNX_getuid] = NATIVE(SYS_getuid), [LNX_getgid] = NATIVE(SYS_getgid), [LNX_setuid] = NATIVE(SYS_setuid), [LNX_setgid] = NATIVE(SYS_setgid),
+    [LNX_getuid] = NATIVE(SYS_getuid), [LNX_getgid] = NATIVE(SYS_getgid), [LNX_setuid] = OWN(lnx_setuid), [LNX_setgid] = OWN(lnx_setgid),
     [LNX_geteuid] = NATIVE(SYS_geteuid), [LNX_getegid] = NATIVE(SYS_getegid), [LNX_setpgid] = NATIVE(SYS_setpgid), [LNX_getppid] = NATIVE(SYS_getppid),
     [LNX_setsid] = NATIVE(SYS_setsid), [LNX_getpgid] = NATIVE(SYS_getpgid),
     [LNX_arch_prctl] = OWN(lnx_arch_prctl), [LNX_setrlimit] = NATIVE(SYS_setrlimit), [LNX_gettid] = NATIVE(SYS_gettid),
@@ -800,7 +811,7 @@ static const LinuxCall g_calls[LINUX_NSYSCALLS] = {
     [LNX_set_robust_list] = OWN(lnx_unsupported), [LNX_get_robust_list] = OWN(lnx_unsupported), [LNX_rseq] = OWN(lnx_unsupported),
     [LNX_prlimit64] = NATIVE(SYS_prlimit), [LNX_getrandom] = OWN(lnx_getrandom),
     [LNX_pread64] = OWN(lnx_pread64), [LNX_pwrite64] = OWN(lnx_pwrite64), [LNX_madvise] = OWN(lnx_madvise), [LNX_mremap] = OWN(lnx_mremap), [LNX_clone] = OWN(lnx_clone),
-    [LNX_flock] = OWN(lnx_flock), [LNX_fsync] = OWN(lnx_fsync), [LNX_fdatasync] = OWN(lnx_fsync), [LNX_getcwd] = NATIVE(SYS_getcwd),
+    [LNX_flock] = OWN(lnx_flock), [LNX_fsync] = OWN(lnx_fsync), [LNX_fdatasync] = OWN(lnx_fdatasync), [LNX_getcwd] = NATIVE(SYS_getcwd),
     [LNX_creat] = OWN(lnx_creat), [LNX_gettimeofday] = OWN(lnx_gettimeofday), [LNX_sync] = NATIVE(SYS_sync), [LNX_time] = OWN(lnx_time),
     [LNX_openat] = OWN(lnx_openat), [LNX_mkdirat] = OWN(lnx_mkdirat), [LNX_unlinkat] = OWN(lnx_unlinkat), [LNX_renameat] = OWN(lnx_renameat),
     [LNX_symlinkat] = OWN(lnx_symlinkat), [LNX_faccessat] = OWN(lnx_faccessat), [LNX_dup3] = OWN(lnx_dup3), [LNX_pipe2] = OWN(lnx_pipe2),
@@ -828,9 +839,10 @@ static const LinuxCall g_calls[LINUX_NSYSCALLS] = {
     [LNX_times] = OWN(lnx_times), [LNX_getrusage] = OWN(lnx_getrusage),
     [LNX_timer_create] = OWN(lnx_timer_create), [LNX_timer_settime] = OWN(lnx_timer_settime), [LNX_timer_gettime] = OWN(lnx_timer_gettime),
     [LNX_timer_getoverrun] = OWN(lnx_timer_getoverrun), [LNX_timer_delete] = OWN(lnx_timer_delete),
-    /* linux-signals: the id calls the C library's set-id broadcast is made of (ids.c), and the supplementary groups */
+    /* the credential calls (ids.c: saved ids, the file system ids, the capability sets), and the supplementary groups */
     [LNX_setreuid] = OWN(lnx_setreuid), [LNX_setregid] = OWN(lnx_setregid), [LNX_setresuid] = OWN(lnx_setresuid), [LNX_getresuid] = OWN(lnx_getresuid),
     [LNX_setresgid] = OWN(lnx_setresgid), [LNX_getresgid] = OWN(lnx_getresgid), [LNX_getgroups] = NATIVE(SYS_getgroups), [LNX_setgroups] = NATIVE(SYS_setgroups),
+    [LNX_setfsuid] = OWN(lnx_setfsuid), [LNX_setfsgid] = OWN(lnx_setfsgid), [LNX_capget] = OWN(lnx_capget), [LNX_capset] = OWN(lnx_capset),
     /* sockets (kernel/linux/net.c): the ones whose arguments and results are the native ones go straight to the native handlers */
     [LNX_socket] = OWN(lnx_socket), [LNX_socketpair] = OWN(lnx_socketpair), [LNX_connect] = NATIVE(SYS_connect), [LNX_accept] = NATIVE(SYS_accept),
     [LNX_accept4] = OWN(lnx_accept4), [LNX_bind] = NATIVE(SYS_bind), [LNX_listen] = NATIVE(SYS_listen), [LNX_shutdown] = NATIVE(SYS_shutdown),

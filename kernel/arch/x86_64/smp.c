@@ -20,7 +20,7 @@
  *
  * Its IDT is not the kernel's: trap_handler (trap.c) works on the boot processor's current task and would run its scheduler. Here every
  * vector goes to ap_trap(), which knows only this file's records. Phase B gives every processor the kernel's IDT, per-CPU data through GS and
- * the big lock (docs/SMP.md); this file's Cpu records are where that starts.
+ * the big lock (docs/SMP.md); since phase B each processor's per-CPU record (percpu.h's Cpu) holds its GDT, TSS and GS base.
  *
  * The TSC check: the boot processor and the new one take turns 10 000 times each. Each turn reads the other's last published reading,
  * reads its own TSC (between two LFENCEs, so the read cannot move ahead of the load that saw the turn) and publishes it. If the two TSCs
@@ -41,19 +41,10 @@
 #include "acpi.h"
 #include "process.h"
 #include "msrsafe.h"
+#include "percpu.h"
 #include "smp.h"
 
 /* ------------------------------------------------------------------ layouts */
-
-typedef struct PACKED {
-    u32 reserved0;
-    u64 rsp[3];
-    u64 reserved1;
-    u64 ist[7];
-    u64 reserved2;
-    u16 reserved3;
-    u16 iopb;
-} Tss;
 
 typedef struct PACKED {
     u16 off_lo;
@@ -113,9 +104,8 @@ enum { MTRR_UNCHECKED, MTRR_NONE, MTRR_SAME, MTRR_COPIED, MTRR_DIFFERENT };
 #define SETUP_US        500000          /* from ap_main to the TSC check: MTRRs and caches, the APIC */
 #define TURN_US         100000          /* one turn of the TSC check, at most */
 
-typedef struct Cpu {
-    u64 gdt[7];                         /* its own GDT (the layout of gdt.c: kernel code and data, user data and code, the TSS) */
-    Tss tss;
+typedef struct ApCpu {
+    Cpu *pc;                            /* its per-CPU record (percpu.h): GDT, TSS, GS base */
     int index;
     u32 apic_id, uid;
     int lint1_nmi;                      /* the MADT's NMI entry for its UID names LINT1 */
@@ -149,15 +139,15 @@ typedef struct Cpu {
     u32 mce_bank;
     u64 fault_vector, fault_rip, fault_error, fault_cr2;
     u32 seen_nmis, seen_mces, seen_faults, seen_strays;
-} ALIGNED(64) Cpu;
+} ALIGNED(64) ApCpu;
 
-static Cpu g_cpus[SMP_MAX_CPUS + 1];   /* one spare entry: the self test's processor that does not exist */
+static ApCpu g_cpus[SMP_MAX_CPUS + 1];   /* one spare entry: the self test's processor that does not exist */
 static int g_ncpus;                     /* listed, CPU 0 included */
 static int g_maxcpus = SMP_MAX_CPUS;
 static bool g_listed, g_started;
 static paddr_t g_tramp_page;
 static u64 g_total_ms;
-static Cpu g_lost;                      /* ap_trap on a processor it cannot find (never expected): records go here */
+static ApCpu g_lost;                      /* ap_trap on a processor it cannot find (never expected): records go here */
 
 static IdtGate g_ap_idt[256] ALIGNED(16);
 static u64 g_tsc_per_us;                /* timer_tsc_mhz(), read once for the processors that cannot ask */
@@ -187,9 +177,10 @@ static struct {
 #define CR4_PGE         BIT(7)
 #define CR4_OSXSAVE     BIT(18)
 /* The CR4 bits an application processor takes over from the boot processor: debugging extensions, PSE, PAE, PGE, RDPMC from ring 3,
- * FXSR/SSE and its exceptions, UMIP, FSGSBASE, XSAVE (with XCR0), SMEP, SMAP. Left out (and shown in /proc/cpus if CPU 0 has them): virtual-8086
- * extensions, TSD, VMX and SMX (they need more set-up than a bit), LA57 (cannot change in long mode), PCID, protection keys and CET. */
-#define CR4_COPIED      (BIT(3) | BIT(4) | CR4_PAE | CR4_MCE | CR4_PGE | BIT(8) | BIT(9) | BIT(10) | BIT(11) | BIT(16) | CR4_OSXSAVE | BIT(20) | BIT(21))
+ * FXSR/SSE and its exceptions, UMIP, XSAVE (with XCR0), SMEP, SMAP. Left out (and shown in /proc/cpus if CPU 0 has them): virtual-8086
+ * extensions, TSD, VMX and SMX (they need more set-up than a bit), LA57 (cannot change in long mode), PCID, protection keys, CET, and FSGSBASE,
+ * which must stay off everywhere (a program with WRGSBASE could fool the sign test of isr.asm). */
+#define CR4_COPIED      (BIT(3) | BIT(4) | CR4_PAE | CR4_MCE | CR4_PGE | BIT(8) | BIT(9) | BIT(10) | BIT(11) | CR4_OSXSAVE | BIT(20) | BIT(21))
 #define MSR_MTRRCAP     0xFE
 #define MSR_MTRR_DEF    0x2FF
 #define MSR_TSC_ADJUST  0x3B
@@ -254,7 +245,7 @@ static void list_processors(void) {
     long ph = cmdline_int("smp.phantom", -1);                           /* a test's processor that does not exist: it must be left out after 100 ms */
     if (ph >= 0 && g_ncpus < SMP_MAX_CPUS) { ids[g_ncpus] = (u32)ph; uids[g_ncpus] = 0xFFFFFFFEu; g_ncpus++; }
     for (int i = 0; i < g_ncpus; i++) {
-        Cpu *c = &g_cpus[i];
+        ApCpu *c = &g_cpus[i];
         c->index = i;
         c->apic_id = ids[i];
         c->uid = uids[i];
@@ -377,20 +368,13 @@ static void build_ap_idt(void) {
 
 /* Its GDT (gdt.c's layout, so the selectors in STAR and the kernel's code mean the same on it) and TSS: no I/O bitmap, the three IST stacks
  * carved from one kernel stack: #DF the lowest 4 KiB, #MC the next 4, NMI the upper 8. */
-static void build_tables(Cpu *c) {
-    c->gdt[0] = 0;
-    c->gdt[1] = 0x00AF9A000000FFFFULL;
-    c->gdt[2] = 0x00CF92000000FFFFULL;
-    c->gdt[3] = 0x00CFF2000000FFFFULL;
-    c->gdt[4] = 0x00AFFA000000FFFFULL;
-    u64 base = (u64)&c->tss, limit = sizeof(Tss) - 1;
-    c->gdt[5] = (limit & 0xFFFF) | ((base & 0xFFFFFF) << 16) | (0x89ULL << 40) | (((limit >> 16) & 0xF) << 48) | (((base >> 24) & 0xFF) << 56);
-    c->gdt[6] = base >> 32;
-    memset(&c->tss, 0, sizeof c->tss);
-    c->tss.iopb = sizeof(Tss);
-    c->tss.ist[0] = c->ist + 4096;
-    c->tss.ist[1] = c->ist + KSTACK_SIZE;
-    c->tss.ist[2] = c->ist + 8192;
+static void build_tables(ApCpu *c) {
+    c->pc = &g_percpu[c->index];
+    memset(c->pc, 0, sizeof *c->pc);
+    c->pc->self = c->pc;
+    c->pc->index = (u32)c->index;
+    c->pc->apic_id = c->apic_id;
+    gdt_build(c->pc, c->ist + 4096, c->ist + KSTACK_SIZE, c->ist + 8192);
 }
 
 /* ------------------------------------------------------------------ the TSC check (both sides) */
@@ -446,31 +430,16 @@ static u32 cpuid_apic_id(void) {
 }
 
 /* The record of the processor that runs this. By its APIC id from CPUID: that works before anything else is set up. */
-static Cpu *ap_self(void) {
+static ApCpu *ap_self(void) {
     u32 id = cpuid_apic_id();
     for (int i = 1; i <= g_ncpus && i <= SMP_MAX_CPUS; i++)
         if (g_cpus[i].apic_id == id && g_cpus[i].state != CPU_OFF) return &g_cpus[i];
     return &g_lost;
 }
 
-static void load_tables(Cpu *c) {
-    DescPtr g = { sizeof c->gdt - 1, (u64)c->gdt };
-    __asm__ volatile ("lgdt %0" : : "m"(g) : "memory");
-    __asm__ volatile (
-        "pushq $%c[cs]\n\t"
-        "leaq 1f(%%rip), %%rax\n\t"
-        "pushq %%rax\n\t"
-        "lretq\n\t"
-        "1:\n\t"
-        "movw $%c[ds], %%ax\n\t"
-        "movw %%ax, %%ds\n\t"
-        "movw %%ax, %%es\n\t"
-        "movw %%ax, %%ss\n\t"
-        "xorl %%eax, %%eax\n\t"
-        "movw %%ax, %%fs\n\t"
-        "movw %%ax, %%gs\n\t"
-        : : [cs] "i"(KERNEL_CS), [ds] "i"(KERNEL_DS) : "rax", "memory");
-    __asm__ volatile ("ltr %0" : : "r"((u16)TSS_SEL));
+static void load_tables(ApCpu *c) {
+    gdt_load(c->pc);
+    percpu_ap_enter(c->pc);                                             /* its GS base: its own record (after the selector loads, which could clear it) */
     DescPtr i = { sizeof g_ap_idt - 1, (u64)g_ap_idt };
     __asm__ volatile ("lidt %0" : : "m"(i) : "memory");
 }
@@ -478,7 +447,7 @@ static void load_tables(Cpu *c) {
 /* The per-processor part of cpu_init (cpu.c) as the boot processor ended up with it: CR0 (an INIT leaves the caches off, CD and NW set), the CR4
  * bits of CR4_COPIED plus MCE, XCR0 when XSAVE is on, the FPU's reset state and default MXCSR, task priority 0. EFER got LME, NXE and SCE in the
  * trampoline; anything else the boot processor has there is copied too. */
-static void ap_cpu_setup(Cpu *c) {
+static void ap_cpu_setup(ApCpu *c) {
     write_cr0(g_bsp.cr0);
     u64 cr4 = (g_bsp.cr4 & CR4_COPIED) | CR4_PAE | (g_bsp.has_mce ? CR4_MCE : 0);
     c->cr4_dropped = g_bsp.cr4 & ~CR4_COPIED;
@@ -495,7 +464,7 @@ static void ap_cpu_setup(Cpu *c) {
  * firmware gave every processor the same MTRRs, but fb_tune may have added a write-combining range on the boot processor since, and an INIT
  * left this one's PAT at its power-up value. The update sequence of 11.11.7.2, for this processor alone: caches into no-fill mode, write back and
  * invalidate, flush the TLB, MTRRs off, the registers, MTRRs on, flush again, caches back on. Skipped when nothing differs. */
-static void ap_cache_setup(Cpu *c) {
+static void ap_cache_setup(ApCpu *c) {
     MtrrSnap mine;
     mtrr_snap(&mine);
     u32 diff = g_bsp.mtrr.present ? mtrr_diff(&mine, &g_bsp.mtrr) : 0;
@@ -533,7 +502,7 @@ static void ap_cache_setup(Cpu *c) {
 
 /* IA32_TSC_ADJUST: a firmware that wrote a single core's TSC left the difference here (SDM vol. 3B 17.17.3); the boot processor's value makes the
  * counters agree again. Guarded: a CPUID bit is no promise under an emulator. */
-static void ap_tsc_adjust(Cpu *c) {
+static void ap_tsc_adjust(ApCpu *c) {
     if (!g_bsp.has_tsc_adjust) return;
     u64 v;
     if (ap_rdmsr_safe(MSR_TSC_ADJUST, &v)) return;
@@ -544,7 +513,7 @@ static void ap_tsc_adjust(Cpu *c) {
 }
 
 /* Machine-check banks that hold an error from before this processor was started (SDM 15.8: log, then clear): counted for the arrival line. */
-static void ap_mca_scan(Cpu *c) {
+static void ap_mca_scan(ApCpu *c) {
     if (!g_bsp.has_mca) return;
     u64 cap;
     if (ap_rdmsr_safe(MSR_MCG_CAP, &cap)) return;
@@ -566,7 +535,7 @@ static NORETURN void park(void) {
 }
 
 NORETURN void ap_main(u64 index) {
-    Cpu *c = &g_cpus[index <= SMP_MAX_CPUS ? index : 0];
+    ApCpu *c = &g_cpus[index <= SMP_MAX_CPUS ? index : 0];
     load_tables(c);                                                     /* first: an exception now has a handler (in the trampoline's GDT 0x08 is 32-bit code) */
     __atomic_store_n(&c->stage, STAGE_ENTERED, __ATOMIC_RELEASE);
     ap_cpu_setup(c);
@@ -589,7 +558,7 @@ NORETURN void ap_main(u64 index) {
 /* A machine check on a parked processor (SDM 15.10): the first valid bank is kept for the log, every valid one cleared, MCG_STATUS cleared (with
  * MCIP still set a second machine check would shut the processor down, which on a PC resets the whole machine). When RIPV says the interrupted
  * instruction can go on, it does (that is the park loop); otherwise the processor halts right here. */
-static void ap_machine_check(Cpu *c, TrapFrame *tf) {
+static void ap_machine_check(ApCpu *c, TrapFrame *tf) {
     u64 mcg = 0, cap = 0;
     if (g_bsp.has_mca && !ap_rdmsr_safe(MSR_MCG_STATUS, &mcg) && !ap_rdmsr_safe(MSR_MCG_CAP, &cap)) {
         bool first = true;
@@ -613,7 +582,7 @@ void ap_trap(TrapFrame *tf) {
     if (v == 13)                                                        /* a guarded MSR access (smp_traps.asm): carry on at its fixup */
         for (const u64 *f = ap_msr_fixups; f[0]; f += 2)
             if (tf->rip == f[0]) { tf->rip = f[1]; return; }
-    Cpu *c = ap_self();
+    ApCpu *c = ap_self();
     if (v == 2) {
         c->nmi_rip = tf->rip;
         __atomic_add_fetch(&c->nmis, 1, __ATOMIC_RELEASE);
@@ -637,7 +606,7 @@ void ap_trap(TrapFrame *tf) {
 static volatile TrampData *g_td;        /* the data block in the trampoline's page (through the direct map) */
 static u8 g_vector;
 
-static bool wait_stage(Cpu *c, u32 stage, u64 deadline) {
+static bool wait_stage(ApCpu *c, u32 stage, u64 deadline) {
     while (__atomic_load_n(&c->stage, __ATOMIC_ACQUIRE) < stage) {
         if (__atomic_load_n(&c->faults, __ATOMIC_ACQUIRE) || rdtsc() > deadline) return false;
         pause();
@@ -648,7 +617,7 @@ static bool wait_stage(Cpu *c, u32 stage, u64 deadline) {
 /* INIT, 10 ms, a start-up IPI, 200 us, a second one only if the first did not take (SDM 8.4.4.1), at most ARRIVE_US for ap_main; then its set-up,
  * the TSC check with this processor and the park. Interrupts are off from the start-up IPI on (the turns of the TSC check need this processor's
  * full attention; normally a few milliseconds). A processor that did not get all the way is sent an INIT again. */
-static void start_one(Cpu *c) {
+static void start_one(ApCpu *c) {
     c->state = CPU_STARTING;
     c->stage = STAGE_NONE;
     c->why = NULL;
@@ -697,6 +666,7 @@ static void start_one(Cpu *c) {
 
     if (ok) {
         c->state = CPU_PARKED;
+        c->pc->online = 1;
         return;
     }
     lapic_send_ipi(c->apic_id, ICR_INIT);                              /* back to wait-for-SIPI: it must not wake later in a reused trampoline */
@@ -706,7 +676,7 @@ static void start_one(Cpu *c) {
              !t_entered ? "it ran the trampoline but never reached the kernel" : "it arrived but did not finish its set-up in time";
 }
 
-static void mtrr_word(const Cpu *c, char *out, size_t n) {
+static void mtrr_word(const ApCpu *c, char *out, size_t n) {
     switch (c->mtrr) {
     case MTRR_NONE: snprintf(out, n, "none"); break;
     case MTRR_SAME: snprintf(out, n, "same"); break;
@@ -716,12 +686,12 @@ static void mtrr_word(const Cpu *c, char *out, size_t n) {
     }
 }
 
-static void tsc_window(const Cpu *c, char *out, size_t n) {
+static void tsc_window(const ApCpu *c, char *out, size_t n) {
     if (c->tsc_min_ap == INT64_MAX || c->tsc_min_bsp == INT64_MAX) snprintf(out, n, "-");
     else snprintf(out, n, "%ld..%+ld", (long)-c->tsc_min_bsp, (long)c->tsc_min_ap);
 }
 
-static void log_start(const Cpu *c) {
+static void log_start(const ApCpu *c) {
     if (c->state != CPU_PARKED) {
         if (c->state == CPU_STOPPED)
             klog("Alice", "smp: CPU %d (APIC %u) stopped by exception %lu at rip %#lx (error %#lx, cr2 %#lx) while it set itself up: left out", c->index, c->apic_id,
@@ -756,7 +726,7 @@ static void log_start(const Cpu *c) {
 
 /* ------------------------------------------------------------------ the watcher: a parked processor never prints */
 
-static void report_events(Cpu *c) {
+static void report_events(ApCpu *c) {
     u32 n = __atomic_load_n(&c->nmis, __ATOMIC_ACQUIRE);
     if (n != c->seen_nmis) {
         klog("Alice", "smp: CPU %d (APIC %u) took %u NMI%s while parked (the last at rip %#lx); parked again", c->index, c->apic_id, n - c->seen_nmis,
@@ -784,10 +754,29 @@ static void report_events(Cpu *c) {
     }
 }
 
+/* CPU 0's NMIs and machine checks (trap.c's nmi_record and mce_record write its per-CPU record and may not log themselves). */
+static void report_bsp(void) {
+    Cpu *c = &g_percpu[0];
+    u32 n = __atomic_load_n(&c->nmis, __ATOMIC_ACQUIRE);
+    if (n != c->nmis_logged) {
+        klog("Eiki", "NMI received on CPU 0 (%u since the last report; the last at rip %#lx%s)", n - c->nmis_logged, (unsigned long)c->nmi_rip,
+             c->nmi_user ? (c->nmi_gs_swapped ? ", in user mode: the program's GS base was swapped out and back in" : ", in user mode")
+                         : (c->nmi_gs_swapped ? ", in the kernel while a user GS base was loaded" : ""));
+        c->nmis_logged = n;
+    }
+    n = __atomic_load_n(&c->mces, __ATOMIC_ACQUIRE);
+    if (n != c->mces_logged) {
+        klog("Eiki", "machine check on CPU 0: bank %u status %#lx address %#lx, MCG_STATUS %#lx at rip %#lx; it went on", c->mce_bank, (unsigned long)c->mce_status,
+             (unsigned long)c->mce_addr, (unsigned long)c->mce_mcg, (unsigned long)c->mce_rip);
+        c->mces_logged = n;
+    }
+}
+
 static void watch_thread(void *arg) {
     (void)arg;
     for (;;) {
         task_sleep_ms(500);
+        report_bsp();
         for (int i = 1; i < g_ncpus; i++)
             if (g_cpus[i].state == CPU_PARKED || g_cpus[i].state == CPU_STOPPED) report_events(&g_cpus[i]);
     }
@@ -836,6 +825,7 @@ void smp_start(void) {
     if (g_started) return;
     g_started = true;
     list_processors();
+    task_create_detached("smp-watch", watch_thread, NULL);              /* the log lines of NMIs and machine checks, CPU 0's too: on every machine */
     if (g_ncpus <= 1) {
         klog("Alice", "smp: the MADT lists %s: there is nothing to start", acpi_cpu_count() ? "no processor besides the boot processor" : "no processors");
         return;
@@ -863,7 +853,6 @@ void smp_start(void) {
     int parked = smp_parked_count();
     klog("Alice", "smp: %d of %d other processor%s parked in %lu ms (halted with interrupts off; the boot processor runs everything: phase A)", parked, todo,
          todo == 1 ? "" : "s", (unsigned long)g_total_ms);
-    if (parked) task_create_detached("smp-watch", watch_thread, NULL);
 }
 
 /* ------------------------------------------------------------------ /proc/cpus */
@@ -874,7 +863,7 @@ static size_t gen_cpus(char *b, size_t cap) {
     n += (size_t)snprintf(b + n, cap - n, "%-4s %-5s %-8s %-9s %-10s %-14s %-10s %-11s %-4s %-4s\n", "CPU", "APIC", "STATE", "ARRIVED", "TSC_OFFSET", "TSC_WINDOW",
                           "TSC_ADJUST", "MTRR", "NMI", "MCE");
     for (int i = 0; i < g_ncpus && n + 160 < cap; i++) {
-        const Cpu *c = &g_cpus[i];
+        const ApCpu *c = &g_cpus[i];
         char arr[16] = "-", off[24] = "-", win[48] = "-", adj[24] = "-", mt[24] = "-", nmi[12] = "-", mce[12] = "-";
         if (i == 0) {
             snprintf(off, sizeof off, "0");
@@ -943,7 +932,7 @@ int smp_selftest(void) {
     if (g_ncpus > 1 && smp_wanted()) {
         smp_start();
         for (int i = 1; i < g_ncpus && i < g_maxcpus; i++) {
-            Cpu *c = &g_cpus[i];
+            ApCpu *c = &g_cpus[i];
             SCHECK(c->state == CPU_PARKED);
             SCHECK(c->arrived_ns && c->arrived_ns < ARRIVE_US * 1000ULL);
             SCHECK(c->tsc_rounds == SMP_TSC_ROUNDS && tsc_offset(c->tsc_min_ap, c->tsc_min_bsp) == 0);
@@ -958,7 +947,7 @@ int smp_selftest(void) {
             klog("selftest", "smp: CPU %d (APIC %u) parked, took the NMI in %lu ms", i, c->apic_id, (unsigned long)(uptime_ms() - t));
         }
         if (g_tramp_page && g_ncpus < SMP_MAX_CPUS) {                   /* a processor nobody answers for: left out after 100 ms, never a hang */
-            Cpu *g = &g_cpus[g_ncpus];
+            ApCpu *g = &g_cpus[g_ncpus];
             memset(g, 0, sizeof *g);
             g->index = g_ncpus;
             g->apic_id = 0x7E;

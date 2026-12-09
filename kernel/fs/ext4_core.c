@@ -147,8 +147,22 @@ int e4_bget(Ext4Vol *v, u64 blk, const u8 **out) {
             E4_FREE(s->buf);
             s->buf = t;
             s->blk = blk;
+            s->ok = 0;
             s->dirty = true;
             v->ndirty++;
+            v->n_hits++;
+            *out = s->buf;
+            return 0;
+        }
+        const u8 *c = e4j_committed(v, blk);                    /* ... then a committed copy the log holds: its place on the disk is older (lazy checkpointing) */
+        if (c) {
+            if (!s->buf) {
+                s->buf = E4_ALLOC(v->bsize);
+                if (!s->buf) return -ENOMEM;
+            }
+            memcpy(s->buf, c, v->bsize);
+            s->blk = blk;
+            s->ok = 0;
             v->n_hits++;
             *out = s->buf;
             return 0;
@@ -162,6 +176,7 @@ int e4_bget(Ext4Vol *v, u64 blk, const u8 **out) {
     int rc = e4_vread(v, blk, 0, s->buf, v->bsize);
     if (rc) return rc;
     s->blk = blk;
+    s->ok = 0;
     v->n_misses++;
     *out = s->buf;
     return 0;
@@ -351,6 +366,15 @@ int ext4_vol_open(Ext4Vol **out, const Ext4Dev *dev, u32 flags, char *why, size_
     rc = open_checked(out, dev, sb, why, whyn);
     if (rc == 0) (*out)->sb = sb;                               /* kept: the writer changes and writes it back */
     else E4_FREE(sb);
+    if (rc == 0 && ((*out)->ro_compat & 0x0400u)) {             /* metadata_csum: verified where the structures are read (F11; docs/EXT4.md, "Checksums") */
+        Ext4Vol *v = *out;
+        v->mcsum = true;
+        v->vseed = (v->incompat & E4_INCOMPAT_CSUM_SEED) ? e4_le32(sb + 0x270) : e4_crc32c(~0u, v->uuid, 16);
+        if (sb[0x175] != 1 || e4_crc32c(~0u, sb, 0x3FC) != e4_le32(sb + 0x3FC)) {
+            v->sb_badsum = true;
+            E4_LOG("the superblock fails its checksum (metadata_csum): the volume can be mounted read only; run e2fsck on it");
+        }
+    }
     if (rc == 0 && ((*out)->incompat & E4_INCOMPAT_RECOVER)) {
         Ext4Vol *v = *out;
         if (flags & E4_OPEN_NOREPLAY) snprintf(v->jr_why, sizeof v->jr_why, "the mount options say not to (noload, norecovery)");
@@ -411,6 +435,124 @@ int ext4_group_info(Ext4Vol *v, u32 g, u64 *itable, u32 *free_blocks, u32 *free_
 }
 
 /* Where inode `ino` is: a pointer to its inode_size bytes, valid until the next e4_bget(). */
+/* ---------------------------------------------------------------------------------------------- metadata_csum, verified (the review of 2026-12-08, F11) */
+
+/* A check of metadata_csum is made once per filling of a cache slot (Linux keeps a buffer's "verified" mark the same way): has blk's cached copy passed check
+ * `kind` for inode ino? A block that two inodes claim is checked for each. The writer keeps the checksums of what it changes right, so its changes keep the mark. */
+bool e4_slot_ok(const Ext4Vol *v, u64 blk, u32 kind, u32 ino) {
+    const Ext4Slot *s = &v->slots[blk & (v->nslots - 1)];
+    return s->buf && s->blk == blk && s->okino == ino && (s->ok & kind);
+}
+
+void e4_slot_mark(Ext4Vol *v, u64 blk, u32 kind, u32 ino) {
+    Ext4Slot *s = &v->slots[blk & (v->nslots - 1)];
+    if (!s->buf || s->blk != blk) return;
+    if (s->okino != ino) {
+        s->ok = 0;
+        s->okino = ino;
+    }
+    s->ok |= (u8)kind;
+}
+
+/* A structure that failed its checksum: it answers EIO (a hash-tree block: its tree is given up), it is counted (a writer then marks the volume at its next
+ * call: ext4_write.c), and the first one is said. */
+void e4_badsum(Ext4Vol *v, const char *what, u64 where) {
+    if (v->n_badsum++ == 0)
+        E4_LOG("%s %llu fails its checksum (metadata_csum)%s; run e2fsck on the volume", what, (unsigned long long)where,
+               v->rw ? ": the volume is marked with errors (nothing more is written to it)" : "");
+}
+
+static u32 csum_seed_of(const Ext4Vol *v, u32 ino, u32 gen) {
+    u8 b[4];
+    e4_st32(b, ino);
+    u32 c = e4_crc32c(v->vseed, b, 4);
+    e4_st32(b, gen);
+    return e4_crc32c(c, b, 4);
+}
+
+/* An inode: crc32c(seed of its number and generation, the inode with both checksum halves as zeros); the high half only when the extra part reaches it. */
+bool e4_ino_csum_ok(Ext4Vol *v, u32 ino, const u8 *raw) {
+    if (!v->mcsum) return true;
+    static const u8 z[2];
+    u32 isz = v->inode_size, extra = isz > 128 ? e4_le16(raw + 0x80) : 0;
+    bool hi = isz > 128 && 128 + extra >= 0x84;
+    u32 c = csum_seed_of(v, ino, e4_le32(raw + 0x64));
+    c = e4_crc32c(c, raw, 0x7C);
+    c = e4_crc32c(c, z, 2);
+    if (isz <= 128) {
+        c = e4_crc32c(c, raw + 0x7E, 2);
+    } else {
+        c = e4_crc32c(c, raw + 0x7E, 0x82 - 0x7E);
+        c = e4_crc32c(c, hi ? z : raw + 0x82, 2);
+        c = e4_crc32c(c, raw + 0x84, isz - 0x84);
+    }
+    u32 want = e4_le16(raw + 0x7C) | (hi ? (u32)e4_le16(raw + 0x82) << 16 : 0);
+    if ((hi ? c : (c & 0xFFFF)) == want) return true;
+    e4_badsum(v, "inode", ino);
+    return false;
+}
+
+/* An extent tree node: its tail (after eh_max entries) holds crc32c(seed of the inode, the node up to the tail). */
+bool e4_ext_csum_ok(Ext4Vol *v, u32 ino, u32 gen, const u8 *node) {
+    if (!v->mcsum) return true;
+    u32 off = 12 + 12 * (u32)e4_le16(node + 4);
+    if (off + 4 > v->bsize) return true;                        /* (a damaged header: the walk's own checks refuse it) */
+    if (e4_crc32c(csum_seed_of(v, ino, gen), node, off) == e4_le32(node + off)) return true;
+    e4_badsum(v, "an extent block of inode", ino);
+    return false;
+}
+
+/* A directory block with entries: when it ends in the 12-byte tail (inode 0, length 12, name length 0, type 0xDE), the tail's crc32c of the block before it.
+ * A hash tree's index nodes carry a different tail (dx_csum_ok, below). */
+bool e4_dirblk_csum_ok(Ext4Vol *v, u32 ino, u32 gen, const u8 *b) {
+    if (!v->mcsum) return true;
+    const u8 *t = b + v->bsize - 12;
+    if (e4_le32(t) != 0 || e4_le16(t + 4) != 12 || t[6] != 0 || t[7] != 0xDE) return true;
+    if (e4_crc32c(csum_seed_of(v, ino, gen), b, v->bsize - 12) == e4_le32(t + 8)) return true;
+    e4_badsum(v, "a directory block of inode", ino);
+    return false;
+}
+
+/* A group descriptor (metadata_csum): the low 16 bits of crc32c(seed, the group's number, the descriptor with its checksum as zeros). */
+bool e4_gd_csum_ok(const Ext4Vol *v, u32 g, const u8 *d) {
+    if (!v->mcsum) return true;
+    static const u8 z[2];
+    u8 b[4];
+    e4_st32(b, g);
+    u32 c = e4_crc32c(v->vseed, b, 4);
+    c = e4_crc32c(c, d, 0x1E);
+    c = e4_crc32c(c, z, 2);
+    if (v->desc_size > 0x20) c = e4_crc32c(c, d + 0x20, v->desc_size - 0x20);
+    return (c & 0xFFFF) == e4_le16(d + 0x1E);
+}
+
+/* An extended attribute block: crc32c(seed, its block number as 64 bits, the block with its checksum (0x10) as zeros). */
+bool e4_xattr_csum_ok(Ext4Vol *v, u64 blk, const u8 *b) {
+    if (!v->mcsum) return true;
+    static const u8 z[4];
+    u8 n8[8];
+    e4_st32(n8, (u32)blk);
+    e4_st32(n8 + 4, (u32)(blk >> 32));
+    u32 c = e4_crc32c(e4_crc32c(v->vseed, n8, 8), b, 0x10);
+    c = e4_crc32c(c, z, 4);
+    c = e4_crc32c(c, b + 0x14, v->bsize - 0x14);
+    if (c == e4_le32(b + 0x10)) return true;
+    e4_badsum(v, "the attribute block", blk);
+    return false;
+}
+
+/* The block of the inode table that holds inode `ino` (nothing read but its group's descriptor). */
+int e4_inode_blk(Ext4Vol *v, u32 ino, u64 *blk) {
+    if (ino == 0 || ino > v->inodes) return -EIO;
+    u32 g = (ino - 1) / v->ipg, idx = (ino - 1) % v->ipg;
+    u64 itable;
+    int rc = ext4_group_info(v, g, &itable, NULL, NULL);
+    if (rc) return rc;
+    if (itable < v->first_data_block || itable > v->blocks || v->itb > v->blocks - itable) return -EIO;
+    *blk = itable + (((u64)idx * v->inode_size) >> v->bshift);
+    return 0;
+}
+
 int e4_inode_ptr(Ext4Vol *v, u32 ino, const u8 **raw) {
     if (ino == 0 || ino > v->inodes) return -EIO;
     u32 g = (ino - 1) / v->ipg, idx = (ino - 1) % v->ipg;
@@ -571,13 +713,14 @@ int ext4_file_open(Ext4Vol *v, u32 ino, Ext4File **out) {
     if (ino < v->first_ino && ino != E4_ROOT_INO) return -EIO;  /* the journal, the resize inode and the other reserved inodes are not reached by a name */
     for (Ext4File *o = v->ohash[ino % E4_OHASH]; o; o = o->onext) {
         if (o->ino != ino) continue;
-        o->refs++;
+        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
         *out = o;
         return 0;
     }
     const u8 *raw;
     int rc = e4_inode_ptr(v, ino, &raw);
     if (rc) return rc;
+    if (!e4_ino_csum_ok(v, ino, raw)) return -EIO;             /* (metadata_csum: F11) */
     Ext4File *f = E4_ZALLOC(sizeof *f);
     if (!f) return -ENOMEM;
     rc = e4_decode_inode(v, ino, raw, f);
@@ -595,7 +738,7 @@ int ext4_file_open(Ext4Vol *v, u32 ino, Ext4File **out) {
 
 void ext4_file_close(Ext4File *f) {
     if (!f) return;
-    if (--f->refs > 0) return;
+    if (__atomic_sub_fetch(&f->refs, 1, __ATOMIC_ACQ_REL) > 0) return;
     Ext4Vol *v = f->v;
     if (v->rw) {
         if (f->doomed) e4_inode_release(f);                     /* the last user of an inode whose last name the writer removed: its blocks and the inode are freed */
@@ -693,6 +836,10 @@ static int map_extents(Ext4File *f, u64 lblk, Ext4Map *m) {
         u64 child = e4_le32(e + 4) | (u64)e4_le16(e + 8) << 32;
         int rc = e4_bget(v, child, &node);
         if (rc) return rc;
+        if (!e4_slot_ok(v, child, E4_OK_EXT, f->ino)) {                     /* (metadata_csum: F11) */
+            if (!e4_ext_csum_ok(v, f->ino, f->generation, node)) return -EIO;
+            e4_slot_mark(v, child, E4_OK_EXT, f->ino);
+        }
         nsize = v->bsize;
     }
 }
@@ -889,6 +1036,7 @@ ssize_t ext4_read(Ext4File *f, u64 off, void *buf, size_t n) {
 int e4_dir_area_at(Ext4File *d, u64 pos, DirArea *a) {
     Ext4Vol *v = d->v;
     if (d->inline_data) {
+        a->pblk = 0;
         if (pos < E4_INLINE_AREA) { a->p = d->iblock + 4; a->len = E4_INLINE_AREA; a->base = 0; return 0; }
         if (pos - E4_INLINE_AREA < d->inl_len) { a->p = d->inl; a->len = d->inl_len; a->base = E4_INLINE_AREA; return 0; }
         return 1;
@@ -902,9 +1050,14 @@ int e4_dir_area_at(Ext4File *d, u64 pos, DirArea *a) {
     const u8 *p;
     rc = e4_bget(v, m.pblk, &p);
     if (rc) return rc;
+    if (!e4_slot_ok(v, m.pblk, E4_OK_DIR, d->ino)) {                       /* (metadata_csum: F11) */
+        if (!e4_dirblk_csum_ok(v, d->ino, d->generation, p)) return -EIO;
+        e4_slot_mark(v, m.pblk, E4_OK_DIR, d->ino);
+    }
     a->p = p;
     a->len = v->bsize;
     a->base = blk << v->bshift;
+    a->pblk = m.pblk;
     return 0;
 }
 
@@ -1195,6 +1348,20 @@ u32 ext4_dx_hash(const u32 seed[4], u32 version, const u8 *name, u32 len, u32 *m
     return hash;
 }
 
+/* A hash-tree index node with room for its tail (limit one pair less than fits): after the `limit` slots a zero word and crc32c(seed of the directory, the node
+ * up to its last slot in use, that zero word, four zeros for the checksum itself). */
+static bool dx_csum_ok(Ext4File *d, const u8 *p, u32 off, u32 limit, u32 cnt) {
+    Ext4Vol *v = d->v;
+    static const u8 z[4];
+    u32 t = off + 8 * limit;
+    u32 c = e4_crc32c(csum_seed_of(v, d->ino, d->generation), p, off + 8 * cnt);
+    c = e4_crc32c(c, p + t, 4);
+    c = e4_crc32c(c, z, 4);
+    if (c == e4_le32(p + t + 4)) return true;
+    e4_badsum(v, "a hash-tree block of directory inode", d->ino);
+    return false;
+}
+
 /* One index block of a hashed directory, checked: the root (block 0: "." and ".." as entries whose records cover the block, then dx_root_info: a zero word, hash_version,
  * info_length 8, indirect_levels, a flag byte) or an interior node (an empty entry over the whole block). Both continue with limit (u16), count (u16) and the block for the
  * smallest hashes (u32), then count - 1 pairs of hash (u32) and logical block (u32); limit is what fits in the block, less one pair when metadata_csum keeps a tail there.
@@ -1218,6 +1385,10 @@ int e4_dx_node(Ext4File *d, u64 lblk, bool root, u32 *version, u32 *levels, cons
     }
     u32 limit = e4_le16(p + off), cnt = e4_le16(p + off + 2), full = (v->bsize - off) / 8;
     if ((limit != full && limit != full - 1) || cnt == 0 || cnt > limit) return -EIO;
+    if (v->mcsum && limit == full - 1 && !e4_slot_ok(v, a.pblk, E4_OK_DX, d->ino)) {     /* (metadata_csum: F11) */
+        if (!dx_csum_ok(d, p, off, limit, cnt)) return -EIO;
+        e4_slot_mark(v, a.pblk, E4_OK_DX, d->ino);
+    }
     *slots = p + off;
     *count = cnt;
     return 0;
@@ -1613,6 +1784,7 @@ int ext4_xattrs(Ext4File *f, Ext4XattrFn fn, void *ctx) {
         int rc = e4_bget(v, f->xattr_blk, &b);
         if (rc) return rc;
         if (e4_le32(b) != E4_XATTR_MAGIC || e4_le32(b + 8) != 1) return -EIO;
+        if (!e4_xattr_csum_ok(v, f->xattr_blk, b)) return -EIO;          /* (metadata_csum: F11) */
         return xattr_area(b + 32, v->bsize - 32, b, v->bsize, fn, ctx);
     }
     return 0;
@@ -1865,7 +2037,12 @@ static void journal_replay(Ext4Vol *v) {
     j.b64 = (incompat & JBD_FEAT_64BIT) != 0;
     j.tagsz = j.csum3 ? 16 : 8 + (j.b64 ? 4 : 0) + (j.csum ? 2 : 0);
     j.tail = j.csum ? 4 : 0;
-    if (j.csum) j.seed = e4_crc32c(~0u, buf + 0x30, 16);
+    if (j.csum) {
+        static const u8 z[4];
+        u32 c = e4_crc32c(e4_crc32c(~0u, buf, 0xFC), z, 4);
+        if (e4_crc32c(c, buf + 0x100, 1024 - 0x100) != jbe32(buf + 0xFC)) { JRWHY("the journal's superblock fails its checksum"); goto out; }   /* (F11) */
+        j.seed = e4_crc32c(~0u, buf + 0x30, 16);
+    }
     bool v1sum = !j.csum && jbe32(buf + 4) == 4 && (jbe32(buf + 0x24) & 1);   /* version 1's crc32 of a transaction (compat "checksum") */
 
     /* three walks of the log: where it ends (the transactions with a commit block), then the revoke records of those, then their copies */

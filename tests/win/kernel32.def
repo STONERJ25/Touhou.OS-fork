@@ -144,3 +144,15 @@ ExpandEnvironmentStringsA
 SystemTimeToFileTime
 FileTimeToSystemTime
 GetTempFileNameA
+CreateProcessW
+GetExitCodeProcess
+TerminateProcess
+CreatePipe
+SetHandleInformation
+GetHandleInformation
+InitializeProcThreadAttributeList
+UpdateProcThreadAttribute
+DeleteProcThreadAttributeList
+CreateJobObjectW
+AssignProcessToJobObject
+TerminateJobObject

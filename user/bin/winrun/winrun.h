@@ -14,7 +14,7 @@ typedef struct {
 
 typedef struct {
     const char *dll;                    /* as the import table names it, compared without case */
-    const Win32Export *exports, *more, *more2, *more3;      /* W4: more lists (seh.c's, modules.c's; windows-console: crt.c's), or NULL */
+    const Win32Export *exports, *more, *more2, *more3, *more4;      /* W4: more lists (seh.c's, modules.c's; windows-console: crt.c's; windows-proc: proc.c's) */
 } Win32Dll;
 
 extern const Win32Dll win32_dlls[];
@@ -50,6 +50,33 @@ extern const Win32Export crt_kernel32[], advapi32_exports[], ntdll_more[];
 void winrun_fls_thread_exit(void);      /* the FLS callbacks of the calling thread's values (at its end) */
 uint32_t *win32_last_error(void);       /* win32.c: the calling thread's last error (in its TEB) */
 void *win32_new_dummy(void);            /* win32.c: a handle that only CloseHandle accepts (a process token) */
+
+/* windows-proc: other processes (proc.c), the environment in Windows form (paths.c), the built-in msvcrt.dll (msvcrt.c) */
+extern const Win32Export proc_kernel32[], msvcrt_exports[], user32_exports[], ws2_32_exports[], crypt32_exports[], security_advapi32[], win32_ntdll[];
+void winrun_exit(uint32_t code) __attribute__((noreturn));     /* win32.c: ends the process; a Windows parent learns all 32 bits of code */
+void winrun_set_exit_fd(int fd);
+extern int winrun_child;                /* paths.c: started by CreateProcess (winrun --cmdline): the inherited variables stay */
+int win_split_cmdline(const char *cmd, char ***argv);          /* proc.c: the Windows rules; argc, or -1 without memory (one malloc'd block) */
+char *win_env_value(const char *name, size_t nlen, const char *value);     /* paths.c: a variable's value in Windows form, or NULL to keep it */
+char *native_env_value(const char *name, size_t nlen, const char *value);  /* paths.c: and back, for a native child */
+int win32_fd(void *h);                  /* win32.c: the descriptor behind a file handle, or -1 */
+void *win32_file_handle(int fd);        /* win32.c: a new handle owning fd, or NULL (fd closed) */
+int win32_close(void *h);               /* win32.c: CloseHandle */
+int win32_std_fd(int which);            /* win32.c: the descriptor of standard handle 0, 1 or 2 as SetStdHandle left it */
+int win32_process_new(int pid, int exit_fd, int resume_fd, void **hproc, void **hthread);    /* win32.c: the objects of a forked child */
+int win32_process_pid(void *h);         /* win32.c: the pid of a running child's handle, or 0 */
+int win32_terminate(void *h, uint32_t code);
+void win32_set_inherit(void *h, int on);    /* win32.c: HANDLE_FLAG_INHERIT of a handle */
+int win32_inherit_list(uint32_t *hv, int *fds, int max);   /* win32.c: the inheritable file handles and their descriptors */
+void win32_adopt_handles(const char *spec);
+int win32_wait_process(void *h, uint32_t *code);   /* win32.c: waits for a process handle's end; 0, or -1 for another handle */
+intptr_t winrun_spawn(int mode, const char *file, const char *const *argv, const char *const *envp, int search, int *err);   /* proc.c: msvcrt's _spawn */  /* win32.c: "handle:descriptor,..." from a parent, at the same handle numbers */
+void win32_program_dir(char *out, size_t n);    /* win32.c: the Windows directory of the running program (no trailing \) */
+int *win32_crt_errno(void);             /* win32.c: msvcrt's errno of the calling thread */
+uint32_t *win32_crt_doserrno(void);
+void *winrun_c_specific_handler(void);  /* seh.c: __C_specific_handler, which msvcrt.dll exports as well */
+void winrun_msvcrt_init(void);          /* msvcrt.c: the character table and the three standard streams, before the program runs */
+void *winrun_msvcrt_special(const char *name);  /* msvcrt.c: an export that lives elsewhere (__C_specific_handler), or NULL */
 
 /* W4: every image in the process (the program first, then its DLLs), modules.c. */
 typedef struct WinModule {

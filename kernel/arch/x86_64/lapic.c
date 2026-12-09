@@ -186,7 +186,19 @@ void lapic_virtual_wire(void) {
 
     u32 lint0 = lapic_rd(LAPIC_LINT0);
     if ((lint0 & 0x107FF) != LINT_EXTINT) lapic_wr(LAPIC_LINT0, LINT_EXTINT);
-    klog("Gensokyo", "local APIC: %s mode, LINT0 was %#x, now ExtINT (the PIC reaches the boot processor)%s", g_x2apic ? "x2APIC" : "xAPIC", lint0,
+    /* LINT1: the NMI input where the MADT says so (SMP phase B: every processor the same way; lapic_ap_setup does it for the others), so that an NMI
+     * from the chipset, or QEMU's (which comes in through LINT1 once the APIC is on), reaches this one too. Without such an entry it stays as the
+     * firmware left it. */
+    u32 me = lapic_id(), uid = 0xFFFFFFFFu, lint1 = lapic_rd(LAPIC_LINT1);
+    AcpiLapic ents[64];
+    int nents = acpi_lapic_entries(ents, 64);
+    for (int i = 0; i < nents && i < 64; i++) if (ents[i].apic_id == me && (ents[i].flags & 1)) uid = ents[i].uid;
+    u8 nmi_pin;
+    u16 nmi_flags;
+    bool nmi = acpi_lapic_nmi(uid, &nmi_pin, &nmi_flags) && nmi_pin == 1;
+    if (nmi) lapic_wr(LAPIC_LINT1, 0x400u | ((nmi_flags & 3) == 3 ? (1u << 13) : 0));
+    klog("Gensokyo", "local APIC: %s mode, LINT0 was %#x, now ExtINT (the PIC reaches the boot processor); LINT1 was %#x%s%s", g_x2apic ? "x2APIC" : "xAPIC", lint0,
+         lint1, nmi ? ", now the NMI input (MADT)" : ", left as it was (no MADT entry names it)",
          stuck ? " (the firmware had left interrupts in service; they were acknowledged)" : "");
     park_other_processors();
     mask_ioapics();

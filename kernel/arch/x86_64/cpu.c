@@ -94,6 +94,11 @@ void cpu_init(void) {
 
     u64 cr4 = read_cr4();
     cr4 |= (1UL << 9) | (1UL << 10);            /* OSFXSR, OSXMMEXCPT */
+    /* MCE: a machine check is an exception (trap.c records it and goes on, or panics with the bank's status) instead of a shutdown, which a PC turns into
+     * a reset without a word. FSGSBASE off whatever the firmware left: with it a program could load any GS base with WRGSBASE, a kernel address too,
+     * and the entry code tells a user GS base from the kernel's by its sign (isr.asm, kernel/include/percpu.h). */
+    if (g_cpu.feat_edx & (1U << 7)) cr4 |= (1UL << 6);
+    cr4 &= ~(1UL << 16);
     if (CPU_HAS_SMEP) { cr4 |= (1UL << 20); g_cpu.smep_on = true; }
     /* SMAP: a kernel access to user memory outside the window that uaccess.asm opens (STAC ... CLAC) is a fault, so a driver or a system call that follows a user
      * pointer by accident panics with a name instead of reading whatever a hostile program put there. "smap=off" (or "nosmap") leaves it off, for a bad day on real

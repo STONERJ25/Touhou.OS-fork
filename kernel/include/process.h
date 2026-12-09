@@ -72,7 +72,8 @@ typedef struct Process {
     int pid, ppid, pgid, sid;
     struct Tty *ctty;               /* controlling terminal (what /dev/tty means); NULL = the console */
     char name[32];
-    char cwd_path[256];
+    char cwd_path[PATH_MAX];        /* the working directory's absolute path, what getcwd answers (256 bytes until 2026-12-08: a deeper path was cut); chdir refuses a
+                                       directory whose path would not fit (ENAMETOOLONG). The Process stays within its two pages (8 KiB, a kmalloc of order 1). */
     VNode *cwd;
     Cred cred;                      /* effective user and group (what permission checks use) */
     u32 ruid, rgid;                 /* real user and group: who started the program (differs after a setuid exec) */
@@ -320,10 +321,9 @@ Task *task_create_fork(const char *name, const TrapFrame *tf, Process *proc);
  * and is linked into proc->threads. A forked child's first thread and every pthread come through here. */
 Task *task_create_thread(const char *name, const TrapFrame *tf, Process *proc, const ThreadInit *ti);
 Task *task_create_user(const char *name, void (*entry)(void *), void *arg, Process *proc);
-extern u64 g_syscall_kstack;
 
 /* helpers */
-void path_normalize(const char *base, const char *path, char *out, size_t n);
+int  path_normalize(const char *base, const char *path, char *out, size_t n);    /* 0, or -ENAMETOOLONG (out is then "/") */
 void path_canonical(VNode *root, const char *in, char *out, size_t n);   /* `in` (absolute) with every symbolic link along it replaced by its target, read in the directory root means by "/" (NULL: the caller's own); what a mapping and /proc/<pid>/exe show */
 
 #endif

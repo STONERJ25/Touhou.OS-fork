@@ -470,6 +470,92 @@ make shootdowns of the kernel half necessary), the x2APIC above 255 processors, 
 
 ## State
 
+### Phase B: per-CPU data through GS, Giant, the lock checker (2026-12-08, branch `agent/smp-b`)
+
+**The rule of phase B holds:** one CPU still runs everything; the others start, check themselves and park as in phase A. What changed is the
+machinery phase C needs, and it runs on CPU 0 for every system call, interrupt and switch.
+
+* **Per-CPU records** (`kernel/include/percpu.h`, `kernel/arch/x86_64/percpu.c`): `Cpu g_percpu[16]`, one cache-line-aligned record per CPU with its
+  own address at `gs:0`, the running task at `gs:8`, the SYSCALL kernel stack at `gs:16` and the user stack scratch word at `gs:24`; Giant's depth and
+  the lock checker's stack of held spinlocks; the scheduler's former globals (the idle task, the reap list, `need_resched`, the tick's flags, the
+  loaded FS and user GS bases; `tools/smp-census.py` counts `sched_globals` 0); the NMI and machine-check records; the CPU's GDT and TSS (`gdt.c`
+  builds and loads them for every CPU: `gdt_build`, `gdt_load`, which no longer loads a selector into `gs`, since that can clear the base).
+  `current` is one `mov %gs:8` (`task.h`), deliberately not volatile: a task is the same task wherever it runs.
+* **GS and SWAPGS** (`entry.asm`, `syscall.asm`, `isr.asm`): `_start` points `IA32_GS_BASE` at CPU 0's record before `kmain`; an application
+  processor at its own in `ap_main`. `syscall_entry` starts with `swapgs` and switches stacks through `gs:`; `isr_common` swaps when
+  `IA32_GS_BASE` holds a user value (a sign test: user GS bases are below `USER_TOP`, records are in the kernel half; this also covers a fault on
+  `isr_return`'s `iretq`) and `isr_return` swaps back for a frame that returns to ring 3; NMI, #DF and #MC go through `isr_paranoid`, which undoes
+  exactly what it did. The program's GS base (the Windows TEB) waits in `IA32_KERNEL_GS_BASE` while the kernel runs: `task_set_gs_base` and
+  `schedule()` write that MSR now (docs/WINDOWS.md). `cpu_init` clears `CR4.FSGSBASE` (with it a program could load a kernel-half GS base and fool the
+  sign test) and sets `CR4.MCE`.
+* **The NMI-safe trap path** (`trap.c`): an NMI only counts itself in the CPU's record (with the RIP, whether it hit ring 3 and whether its entry had to
+  swap GS) and returns; a machine check records the first valid bank, clears the banks and `MCG_STATUS` and goes on when RIPV allows (a panic
+  otherwise). Neither logs, locks or schedules (before phase B the NMI path logged and could reach `schedule()` on its IST stack through
+  `task_on_trap_return`). The `smp-watch` thread (now on every machine) writes the lines: `[Eiki] NMI received on CPU 0 (...)`, `machine check on
+  CPU 0: ...`. CPU 0's LINT1 is the NMI input where the MADT says so, as the others' (phase A).
+* **The spinlock and Giant** (`kernel/include/spinlock.h`, `kernel/sched/spinlock.c`): a ticket lock always taken with interrupts off; Giant behind
+  `irq_save`/`irq_restore` (`cpu.h`: depth per CPU, the ticket lock at 0 -> 1 and 1 -> 0), saved in the `Task` by `schedule()` around the switch;
+  a new task gives it back in `task_first_run`; `trap_handler` takes it for every exception and device interrupt (never for NMI or #MC); the page
+  fault's two interrupts-on windows (`uvm.c`) give it back for the window; the way back to ring 3 checks that nothing is held.
+* **The lock checker** (always on; a report is a KWARN): ranks (`LOCK_RANK_*`, Giant outermost, the console innermost), a spinlock taken with interrupts
+  on or twice, Giant taken while a spinlock is held, a spinlock held into `schedule()`, a spinlock held over 10 ms, a wait over a second (with the
+  holder's CPU and place), `irq_restore` without `irq_save`, Giant or a spinlock held on the way back to ring 3; the time a report takes to write is
+  not counted against the locks held meanwhile. **`/proc/lock_stat`** (the plan's `/proc/locks` is taken: it lists file locks, as on Linux, whose own
+  statistics file has this name): acquisitions, contended acquisitions and the longest hold of every lock taken so far, Giant's included.
+  `crash=lockorder` takes two test locks in the wrong order.
+* **The clock's sequence count** (`kernel/include/seqcount.h`, `timer.c`): CPU 0's tick and the start-up are the only writers; `uptime_ns` no longer
+  turns interrupts off, it reads again when a change was under way.
+* **Atomic reference counts:** the 24 places of the census (`vfs.c`, `socket.c`, `epoll.c`, `ext4.c`, `ext4_core.c`, `fat32.c`, `ntfs.c`, `pmm.c`,
+  `tcowdt.c`) use `__atomic` operations; the census counts `refcount` 0.
+* **Panic's atomic owner** (`panic.c`): the first CPU wins a compare-and-swap; a second one writes one line to the serial port and halts. Stopping the
+  others with an NMI belongs to phase C.
+
+**Tests** (`tests/case_smp.py`, new): `smp_b_nmi_in_user_mode_with_a_teb` (-smp 4: `user/test/gsspin.c` reads its two TEB words through `gs:` millions
+of times and asks the kernel for its GS base now and then while QMP sends twelve NMIs to every CPU: no wrong word, CPU 0 logs NMIs "in user mode: the
+program's GS base was swapped out and back in", the parked CPUs count theirs, no warning), `smp_b_nmi_while_the_kernel_works` (300 MB through a pipe
+while NMIs arrive), `smp_b_machine_check_on_cpu0` (HMP `mce` on CPU 0: recorded, logged, the machine goes on; without CR4.MCE QEMU resets it),
+`smp_b_crash_lockorder`, `smp_b_giant_and_locks` (`/proc/lock_stat`: thousands of Giant acquisitions, none contended; no warning after a boot and a
+few programs), `smp_b_selftest` (the spinlock part: tickets with the 16-bit wrap, the rank rule, Giant nested and a task that sleeps at depth 2
+coming back at depth 2 while the others run at theirs, the sequence count). All of phase A's `smp_` tests and the eleven `windows_` tests (above all
+`windows_gs_base_per_thread`, TLS through `gs:[0x58]`, SEH) pass unchanged. The branch was merged with `main` three times on 2026-12-08
+(mkfs.ext4; wayland-w0 and browser-fixes; linux-privileges, ext4-lazy and wayland-w1) and tested on each:
+* first merge: at `-smp 1` the targeted set (`selftest`, `utest`, `windows_`, `smp_`, `threads_`, `clock_`, five hardening tests: 41 of 41) and
+  `kshell_serial`, `shell`, `crash_`, `cow_` (19 of 19); at `-smp 4` (`TOUHOU_SMP=4`) `selftest`, `utest`, `shell`, `windows_`, `threads_`, `crash_`,
+  `cow_`, all 58 `linux_` (Python, gcc, glibc's threads and signals), `power_`, `clock_`, `smp_`: 120 of 120;
+* second merge: the targeted set (41, one flaky: in the scheduler self test the sleeper woke 6 times instead of the 15 it needs in 400 ms under
+  this PC's load; it passed alone) and `wayland_`, `linux_net`, `hardening2_`, `hardening3_`, `jobctl_`, `libc_`, `net_`, `pagecache_`, `power_`
+  (103: two flaky that passed alone, and `net_sntp_host`, which failed before it booted anything: its responder on the host could not bind its UDP
+  port, WinError 10013);
+* third merge (the branch's last state): at `-smp 1` the targeted set with `crash_` (50 of 50); at `-smp 4` `selftest`, `utest`, `shell`,
+  `windows_`, `threads_`, `linux_privileges`, `wayland_`, `cow_` (41 of 41).
+
+Not run: `ext4_` and `ntfs_` (their images need WSL, which other agents' ext4 work held all afternoon), the desktop, USB, storage, audio, update and
+install groups.
+
+**The one-CPU cost** (`user/test/sigbench.c` and two shell loops under QEMU's `-icount shift=0,sleep=off`, where a nanosecond is a guest instruction
+and every run repeats to the digit; `main` at `17044b52` against this branch, the same command line):
+
+| operation | main | phase B | first try | |
+|---|---:|---:|---:|---|
+| `getpid` (the system call floor) | 156 ns | 169 ns | 180 ns | SWAPGS twice, the stack through `gs:`, the inline user-return check |
+| `kill` + handler + `sigreturn` | 1 333 | 1 600 | 1 831 | the delivery path takes and gives back Giant several times |
+| `tgkill` | 1 479 | 1 762 | 1 951 | |
+| `sigaction` | 300 | 313 | 324 | |
+| `sigprocmask` (two calls) | 185 | 198 | 209 | |
+| 80 MB through a pipe (`dd` into `wc -c`) | 5.55 s | 5.58 s | | +0.5 % |
+
+The "first try" column is the branch before Giant's path was trimmed: it ran the general checker on Giant (two TSC reads per hold, the rank loop, a
+locked exchange to register it) and asked the GS MSR on every interrupt; now Giant is a locked xadd plus a few stores (hold times only with
+`lockstat`), and only an exception from kernel mode asks the MSR. What is left in a signal's delivery is the price of Giant's several takes and
+releases (about 35 instructions each, uncontended); phase D makes that path take one finer lock instead. The suite's wall-clock time says nothing
+at this scale: the 27 tests both runs share at `-smp 4` took 387 s on phase A's tree this morning and 271 s on phase B's this afternoon, the
+difference being the load other agents put on this PC.
+
+**The census after phase B** (`python tools/smp-census.py`, the merged tree): `sched_globals` 0 (32 before), `refcount` 0 (24), `cpu_tables` 14,
+only in the per-CPU set-up (CPU 0's boot and IST stacks, `tss_set_rsp0` on the CPU's own record; 36 before), `current` 270 (282: `g_current` is gone),
+`atomics` 87 (34), `stated` 26; `cli_sti` 25, each reviewed: the trampoline's and the start's, the park, the syscall return and `enter_user`, the
+spinlock's own, the halts of power off and panic, `task_exit` before its `schedule()`, the page fault's windows (Giant given back), `kmain`'s first `sti`.
+
 ### Phase A on the Dell (2026-12-08, the lead; `docs/logs/dell-cpus-lspci-2026-12-08.txt`)
 
 Pushed on trial (`984826c1`) and confirmed: the MADT's 4 enabled processors; CPUs 1-3 are APIC 2, 4 and 6 as the plan expected, each arrived 1.21 to

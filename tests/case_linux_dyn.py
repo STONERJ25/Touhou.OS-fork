@@ -552,7 +552,8 @@ def testix(merged=True):
         entry(LONG, data=b"a long name\n", mode=0o600),
         entry("usr/share/private/", D, mode=0o750),
         entry("usr/share/private/daemons-file", data=b"daemon's\n", mode=0o640, uid=1, gid=1),
-        entry("usr/share/peoples-file", data=b"1000's\n", uid=1000, gid=1000),        # uid 1000 is "person" here and reimu in TouhouOS: root's
+        entry("usr/share/peoples-file", data=b"1000's\n", mode=0o6644, uid=1000, gid=1000),   # uid 1000 is "person" here and reimu in TouhouOS: root's, and
+                                                                                       # so its set-id bits go (a clash of numbers never makes a set-user-ID root file)
         entry("./usr/share/dotted", data=b"a name as `tar -C DIR .` writes it\n"),
         entry("usr/zero", C, mode=0o666),
         entry("etc/", D, mode=0o755),
@@ -581,7 +582,8 @@ STAT = re.compile(r"File: (\S+)\n  Size: \d+\tBlocks: \d+\tInode: \d+\tLinks: (\
 def linux_dyn_linuxroot_rules():
     """`linuxroot` by the rules of docs/UNIFIED_ROOT.md, phase 1B, with a small distribution made here and kept on the HUMANVILLAGE volume, as the Dell keeps its archive: an
     archive without merged /usr is refused before anything is written; the distribution's files land in usr/ var/ opt/ srv/ etc/ (modes, links, a hard link, a long name, a link
-    at the top into usr/), the fallbacks are replaced, setuid and setgid bits are dropped, a device node is skipped with a line, the shared files of /etc and everything outside
+    at the top into usr/), the fallbacks are replaced, set-id bits stay on root's files and go on a file whose owner had to be replaced (since 2026-12-08: the kernel
+    honours them for Linux programs too), a device node is skipped with a line, the shared files of /etc and everything outside
     the distribution's places (homes, /root, /tmp, /boot, the thematic directories, a file at the top) are untouched; the system accounts are merged where name and id are free
     (the skipped ones are named), with group members cut to the distribution's own and owners mapped to them; the manifest lists it all; the volume never keeps a
     distribution account (adduser and etckeep save write the people only); `linuxroot -d` takes away exactly that, keeps a directory that holds a file of someone else's,
@@ -611,13 +613,13 @@ def linux_dyn_linuxroot_rules():
                          "linuxroot: accounts skipped: group reimu (the name is TouhouOS's, gid 1000), group users (gid 100 is shrine's), user reimu (the name is TouhouOS's, "
                          "uid 1000), user lurker (its group, gid 100, is TouhouOS's shrine)",
                          "linuxroot: /HumanVillage/testix.tar.gz unpacked into /: 15 files, 3 symbolic links, 11 directories,",
-                         "setuid and setgid bits dropped: 2"):
+                         "set-id files kept: 2, set-id bits dropped: 1"):
                 assert want in out, f"the summary lacks {want!r}:\n{out}"
             # the files: modes, owners, links, the hard link (two links to one file), the long name
             st = {m[0]: m[1:] for m in STAT.findall(say(g, "stat /usr/bin/tool /usr/bin/tool-hard /usr/bin/suid-tool /usr/bin/sgid-tool /usr/share/private /var/tmp "
                                                           "/usr/share/private/daemons-file /usr/share/peoples-file /opt /opt/app/run"))}
-            want = {"/usr/bin/tool": ("2", "0755", "0", "0"), "/usr/bin/tool-hard": ("2", "0755", "0", "0"), "/usr/bin/suid-tool": ("1", "0755", "0", "0"),
-                    "/usr/bin/sgid-tool": ("1", "0755", "0", "0"), "/usr/share/private": ("2", "0750", "0", "0"), "/var/tmp": ("2", "1777", "0", "0"),
+            want = {"/usr/bin/tool": ("2", "0755", "0", "0"), "/usr/bin/tool-hard": ("2", "0755", "0", "0"), "/usr/bin/suid-tool": ("1", "4755", "0", "0"),
+                    "/usr/bin/sgid-tool": ("1", "2755", "0", "0"), "/usr/share/private": ("2", "0750", "0", "0"), "/var/tmp": ("2", "1777", "0", "0"),
                     "/usr/share/private/daemons-file": ("1", "0640", "1", "1"), "/usr/share/peoples-file": ("1", "0644", "0", "0"), "/opt/app/run": ("1", "0755", "0", "0")}
             for p, w in want.items():
                 assert st.get(p) == w, f"{p}: (links, mode, uid, gid) {st.get(p)}, wanted {w}"
@@ -627,7 +629,8 @@ def linux_dyn_linuxroot_rules():
             # untouched: the shared files, TouhouOS's own settings, everything outside the distribution's places
             out, rc = g.run("ls -d /usr/zero /home/reimu/planted /root/.profile /tmp/planted /boot /media /HumanVillage/reimu/planted /init 2>&1")
             assert rc != 0 and out.count("No such file") == 8, f"never written: {out!r}"
-            assert say(g, "ls -A /run | wc -l") == "0", "/run is the kernel's own, and the archive's run/ put nothing into it"
+            run_entries = set(say(g, "ls -A /run").split())                       # since Wayland's W0 every session has its /run/user/UID (2026-12-08)
+            assert run_entries <= {"user"}, f"/run is the kernel's own and the sessions', and the archive's run/ put nothing into it: {sorted(run_entries)}"
             shared = say(g, "cat /etc/hostname /etc/hosts /etc/os-release /etc/motd /Hakurei/etc/sudoers /Hakurei/etc/profile")
             assert "testix" not in shared and "NOPASSWD: ALL" not in shared and "ID=touhouos" in shared, shared
             out, rc = g.run("cat /etc/resolv.conf 2>&1")                              # (no network card here: the system has none, and the archive's is not written either)

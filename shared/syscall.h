@@ -128,8 +128,14 @@
 #define SYS_prlimit       122     /* (pid, resource, const struct grlimit *new or NULL, struct grlimit *old or NULL): both at once, for another process of the same user (or any, as root) */
 #define SYS_mknod         123     /* (path, mode): a node that is not a directory: S_IFREG (or no type) an empty file, S_IFIFO a named pipe (tmpfs only: EPERM elsewhere); devices and sockets EPERM */
 #define SYS_flock         124     /* (fd, LOCK_SH | LOCK_EX | LOCK_UN, | LOCK_NB): flock(2), the whole file for the open file; the same table as fcntl's record locks (kernel/fs/filelock.c) */
+/* Messages with descriptors (2026-12-08, docs/WAYLAND.md phase W0): the Linux personality's handlers (kernel/linux/net.c), since the native struct msghdr,
+ * struct cmsghdr, struct iovec and struct ucred (user/libc/include/sys/socket.h) have Linux's layout and SOL_SOCKET, SCM_RIGHTS, SCM_CREDENTIALS and the MSG_ flags
+ * Linux's values (netabi.h) */
+#define SYS_sendmsg       125     /* (fd, const struct msghdr *, flags): the iovec, a destination, SCM_RIGHTS (open files) and SCM_CREDENTIALS on an AF_UNIX socket */
+#define SYS_recvmsg       126     /* (fd, struct msghdr *, flags): the descriptors that came become this process's (MSG_CMSG_CLOEXEC); MSG_CTRUNC, MSG_TRUNC in msg_flags */
 #define SYS_gsbase        127     /* (u64 base, or (u64)-1 to only read): the calling thread's GS base (IA32_GS_BASE); returns the previous one (docs/WINDOWS.md: the TEB of winrun) */
-#define SYS_nsyscalls     128
+#define SYS_ppoll         128     /* (fds, nfds, const struct gtimespec *timeout or NULL, const u32 *mask or NULL): poll with a timespec, the signal mask *mask while it waits */
+#define SYS_nsyscalls     129
 
 /* System call personalities. A process makes its calls either with the numbers and structures of this header (native) or with those of x86-64 Linux. */
 #define ABI_NATIVE        0

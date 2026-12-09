@@ -122,7 +122,7 @@ def linux_apt_dpkg():
     package (its maintainer scripts run, its program runs, -s, -L and -S know it, its postinst registers an alternative with update-alternatives); a native
     `flock -F` on /var/lib/dpkg/lock-frontend keeps dpkg out with the holder's pid (the fcntl lock table is one for both personalities); dpkg -r removes it (the
     alternative goes) and keeps the configuration file, dpkg -P purges it. A package's setuid and setgid program is installed with both bits, and runs with
-    the caller's ids (the Linux personality honours neither until phase 4). dpkg -i is typed in the native shell: with the owner's PATH rule the kernel gives
+    root's effective ids, as on Linux (since 2026-12-08). dpkg -i is typed in the native shell: with the owner's PATH rule the kernel gives
     dpkg the distribution's directories first, and dpkg-deb finds the distribution's tar (before the rule it found TouhouOS's and failed)"""
     if skip_reason():
         print("SKIP:", skip_reason())
@@ -155,14 +155,14 @@ def linux_apt_dpkg():
         assert "cannot access '/usr/bin/gensokyo-greeting'" in out, f"the prerm took the alternative away: {out!r}"
         out, rc = w.run(f"{LPATH} dpkg -P hello-gensokyo 2>&1; ls /etc/hello-gensokyo.conf 2>&1; dpkg -l hello-gensokyo 2>&1", timeout=300)
         assert "hello-gensokyo postrm: purge" in out and "cannot access '/etc/hello-gensokyo.conf'" in out and "no packages found" in out, f"dpkg -P: {out!r}"
-        # A package's set-id program: linuxroot drops the bits, dpkg sets a file's mode itself (so the file is 6755 root:root), and the kernel honours neither
-        # bit for a program under the Linux personality until phase 4 (kernel/sys/exec.c; the lead's decision, UNIFIED_ROOT.md): the id(1) of WSL, run by
-        # daemon through the native sudo, keeps daemon's ids. (Before that decision it said euid=0(root) egid=0(root).)
+        # A package's set-id program: dpkg sets a file's mode itself (the file is 6755 root:root), and since 2026-12-08 the kernel honours both bits for a program
+        # under the Linux personality as for a native one (UNIFIED_ROOT.md, "State: Linux privileges"): the id(1) of WSL, run by daemon through the native sudo,
+        # says what Linux's says for it, root's effective ids. (From 2026-12-01 to 2026-12-08 it kept daemon's ids: the bits were not honoured then.)
         out, rc = w.run(f"{LPATH} dpkg -i /tmp/apt/suid-probe_1.0_amd64.deb >/dev/null 2>&1; echo installed=$?; /usr/bin/stat -c '%a %U:%G' /usr/bin/suid-probe; "
                         f"sudo -u daemon /usr/bin/suid-probe; {LPATH} dpkg -P suid-probe >/dev/null 2>&1; echo purged=$?; ls /usr/bin/suid-probe 2>&1", timeout=300)
         print(f"     (a package's set-id program, run by daemon: {out.splitlines()[2:3]})")
-        assert "installed=0\n6755 root:root\nuid=1(daemon) gid=1(daemon) groups=1(daemon)\n" in out and "purged=0" in out and \
-            "cannot access '/usr/bin/suid-probe'" in out, f"a package's set-id program runs with the caller's ids: {out!r}"
+        assert "installed=0\n6755 root:root\nuid=1(daemon) gid=1(daemon) euid=0(root) egid=0(root) groups=0(root),1(daemon)\n" in out and "purged=0" in out and \
+            "cannot access '/usr/bin/suid-probe'" in out, f"a package's set-id program runs with its owner's ids: {out!r}"
 
 
 @test

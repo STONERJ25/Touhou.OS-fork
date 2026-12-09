@@ -131,7 +131,9 @@ kept in RAM and says so in the log, because a silently new key would make every 
 - Flow control follows the protocol's windows (64 KiB toward the program); a program that does not read its input slows the sender
   down instead of losing data. A terminal session loses input only the way a terminal does.
 - The login shell is the resident's (`/ScarletDevilMansion/bin/gapsh -l`); a command runs as `SHELL -c COMMAND`. The environment is rebuilt from
-  scratch (`HOME USER LOGNAME SHELL PATH HOSTNAME TERM SSH_CONNECTION SSH_CLIENT SSH_TTY`).
+  scratch (`HOME USER LOGNAME SHELL PATH HOSTNAME TERM SSH_CONNECTION SSH_CLIENT SSH_TTY`, and since 2026-12-08 `XDG_RUNTIME_DIR` and `XDG_SESSION_TYPE=tty`:
+  the session makes `/run/user/UID` as root before it becomes the resident, and the connection's end removes it when the resident has no process left,
+  [WAYLAND.md](WAYLAND.md) phase W0).
 - When the **console** session of a resident ends, every process of that resident is sent home (init does that, so that nothing
   of a previous user lingers): that includes their ssh sessions. Using `marisa` over ssh while someone else holds the console is fine.
 

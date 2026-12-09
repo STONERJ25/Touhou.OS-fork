@@ -59,6 +59,7 @@ static int dev_write(Ext4Vol *v, u64 off, const void *buf, size_t len) {
     if (!v->dev.write) return -EROFS;
     if (v->err) return v->err;                                  /* after an error nothing more is written (e4_error) */
     if (off > v->dev.size || len > v->dev.size - off) return -EIO;
+    if (v->frozen) return 0;                                    /* (the test stop point: as if the power had gone, while the machine goes on) */
     v->n_writes++;
     v->n_write_bytes += len;
     int rc = v->dev.write(v->dev.ctx, off, buf, len);
@@ -127,7 +128,7 @@ void e4_error(Ext4Vol *v, int rc, const char *what) {
     }
     v->state &= ~1u;
     e4_sb_update(v);
-    if (v->dev.write(v->dev.ctx, 1024, v->sb, 1024) == 0 && v->dev.flush) v->dev.flush(v->dev.ctx);
+    if (!v->frozen && v->dev.write(v->dev.ctx, 1024, v->sb, 1024) == 0 && v->dev.flush) v->dev.flush(v->dev.ctx);
 }
 
 /* A metadata block to change: the cached copy, marked dirty. Valid until the next block is asked for (the reader's rule). */
@@ -158,6 +159,7 @@ static int bnew(Ext4Vol *v, u64 blk, u8 **out) {
         s->blk = blk;
     }
     memset(s->buf, 0, v->bsize);
+    s->ok = 0;
     slot_dirty(v, s);
     *out = s->buf;
     return 0;
@@ -289,9 +291,14 @@ static int sb_write(Ext4Vol *v) {
     return dev_write(v, 1024, v->sb, 1024);
 }
 
+/* The device's own cache to the medium; left out when nothing was written since the last flush (an fsync of a file whose changes are committed already costs
+ * nothing then). */
 static int dev_flush(Ext4Vol *v) {
+    if (v->frozen || v->n_writes == v->flushed_writes) return 0;
+    u64 w = v->n_writes;
     int rc = v->dev.flush ? v->dev.flush(v->dev.ctx) : 0;
     if (rc && !v->wr_err) v->wr_err = rc;
+    if (!rc) v->flushed_writes = w;
     return rc;
 }
 
@@ -400,6 +407,13 @@ static void group_meta_mark(const Ext4Vol *v, u32 g, u8 *bm) {
     #undef MARK
 }
 
+/* Has this mount changed blk without it reaching its place yet (a dirty slot, or the running transaction's own table)? Its checksum is the writer's then. */
+static bool blk_changed(Ext4Vol *v, u64 blk) {
+    const Ext4Slot *s = &v->slots[blk & (v->nslots - 1)];
+    if (s->buf && s->blk == blk && s->dirty) return true;
+    return e4j_running_has(v, blk);
+}
+
 /* Group g's block bitmap (inodes: its inode bitmap) to change. One that was never initialised is made now: the inode bitmap all free, the block bitmap with the
  * group's own structures marked; the bits past the group's end are set (the padding e2fsck expects). A block bitmap made this way must agree with the descriptor's
  * free count, or the group is left alone for good (logged once). */
@@ -436,6 +450,22 @@ static int bitmap_w(Ext4Vol *v, u32 g, bool inodes, u8 **out) {
         gd.flags &= ~flag;
         rc = gd_update(v, g, &gd, inodes ? 2 : 1, c);
         if (rc) return rc;
+    } else if (v->csum && !blk_changed(v, blk)) {              /* metadata_csum (F11): a bitmap as it is on the disk must match the checksum its descriptor keeps */
+        const u8 *p;
+        rc = e4_bget(v, gd_blk(v, g), &p);
+        if (rc) return rc;
+        const u8 *d = p + (u64)(g % v->dpb) * v->desc_size;
+        u32 lo = inodes ? 0x1A : 0x18, hi = inodes ? 0x3A : 0x38;
+        bool wide = v->desc_size >= hi + 2;
+        u32 want = e4_le16(d + lo) | (wide ? (u32)e4_le16(d + hi) << 16 : 0);
+        rc = e4_bget(v, blk, &p);
+        if (rc) return rc;
+        u32 c = bitmap_csum(v, p, inodes);
+        if ((wide ? c : (c & 0xFFFF)) != want) {
+            E4_LOG("the %s bitmap of group %u fails its checksum (metadata_csum)", inodes ? "inode" : "block", g);
+            e4_error(v, -EIO, "a bitmap failed its checksum");
+            return -EIO;
+        }
     }
     return bget_w(v, blk, out);
 }
@@ -533,7 +563,10 @@ static int free_blocks_do(Ext4Vol *v, u64 start, u64 len) {
         rc = bitmap_done(v, g, bm, false, &gd);
         if (rc) { e4_error(v, rc, "a bitmap changed and its group descriptor could not follow"); return rc; }
         v->free_blocks += freed;
-        for (u32 i = 0; i < n; i++) cache_forget(v, start + i);
+        for (u32 i = 0; i < n; i++) {
+            cache_forget(v, start + i);
+            if (v->jnl && (rc = e4j_forget(v, start + i))) return rc;    /* (a copy in the journal's log: busy until the checkpoint) */
+        }
         if (v->jnl && (rc = e4j_busy_add(v, start, n))) return rc;     /* free on the disk once the transaction commits; until then nobody else's */
         start += n;
         len -= n;
@@ -660,6 +693,15 @@ int ext4_inode_flush(Ext4File *f) {
         return rc;
     }
     u32 extra = v->inode_size > 128 ? e4_le16(raw + 0x80) : 0;
+    u64 b = f->blocks512;
+    if ((v->ro_compat & E4_RO_HUGE_FILE) && (f->flags & E4_FL_HUGE_FILE)) b /= v->bsize / 512;    /* this inode counts in file system blocks */
+    bool data = e4_le16(raw + 0x00) != f->mode || e4_le32(raw + 0x04) != (u32)f->size || e4_le32(raw + 0x6C) != (u32)(f->size >> 32) ||   /* what fdatasync */
+                e4_le16(raw + 0x1A) != (f->nlink > 0xFFFF ? 0xFFFF : f->nlink) || e4_le32(raw + 0x1C) != (u32)b || e4_le32(raw + 0x20) != f->flags ||   /* needs: */
+                memcmp(raw + 0x28, f->iblock, 60) != 0;          /* the file there, its size and its blocks (not its times) */
+    if (v->jnl) {
+        f->mtid = e4j_tid(v) + 1;
+        if (data) f->dtid = f->mtid;
+    }
     e4_st16(raw + 0x00, f->mode);
     e4_st16(raw + 0x02, f->uid & 0xFFFF);
     e4_st16(raw + 0x78, f->uid >> 16);
@@ -668,8 +710,6 @@ int ext4_inode_flush(Ext4File *f) {
     e4_st32(raw + 0x04, (u32)f->size);
     e4_st32(raw + 0x6C, (u32)(f->size >> 32));
     e4_st16(raw + 0x1A, f->nlink > 0xFFFF ? 0xFFFF : f->nlink);
-    u64 b = f->blocks512;
-    if ((v->ro_compat & E4_RO_HUGE_FILE) && (f->flags & E4_FL_HUGE_FILE)) b /= v->bsize / 512;    /* this inode counts in file system blocks */
     e4_st32(raw + 0x1C, (u32)b);
     e4_st16(raw + 0x74, (u32)(b >> 32) & 0xFFFF);
     e4_st32(raw + 0x20, f->flags);
@@ -764,8 +804,9 @@ static int node_load(Ext4File *f, u64 blk, u8 *buf) {
     const u8 *p;
     int rc = e4_bget(v, blk, &p);
     if (rc) return rc;
+    if (e4_le16(p) != E4_EXT_MAGIC || EH_MAX(p) > node_max(v, false) || EH_ENT(p) > EH_MAX(p)) return -EIO;
+    if (!e4_ext_csum_ok(v, f->ino, f->generation, p)) return -EIO;       /* (metadata_csum: F11) */
     memcpy(buf, p, v->bsize);
-    if (e4_le16(buf) != E4_EXT_MAGIC || EH_MAX(buf) > node_max(v, false) || EH_ENT(buf) > EH_MAX(buf)) return -EIO;
     return 0;
 }
 
@@ -1406,10 +1447,13 @@ static void ent_write(const Ext4Vol *v, u8 *e, u32 ino, u32 rl, const char *name
     for (u32 i = 8 + nl; i < rec_need(nl) && i < rl; i++) e[i] = 0;
 }
 
-/* Walks the entries of one block's area [0, space): -EIO when they do not tile it exactly. */
+/* Walks the entries of one block's area [0, space): -EIO when they do not tile it exactly. (Every walk of a directory block checks, before it reads a record, that
+ * a header fits before the end, then that the length is a multiple of four, at least a header, inside the area, and long enough for a live entry's name: the
+ * review of 2026-12-08, F4, found blk_find reading past the block.) */
 static int blk_check(const Ext4Vol *v, const u8 *b, u32 space) {
     u32 o = 0;
     for (u32 k = 0; o < space && k < 65536; k++) {
+        if (space - o < 8) return -EIO;
         u32 rl = rec_get(v, b + o);
         if (rl < 8 || (rl & 3) || rl > space - o) return -EIO;
         if (e4_le32(b + o) && 8 + b[o + 6] > rl) return -EIO;
@@ -1422,7 +1466,9 @@ static int blk_check(const Ext4Vol *v, const u8 *b, u32 space) {
 static int blk_insert(const Ext4Vol *v, u8 *b, u32 space, const char *name, u32 nl, u32 ino, u32 ft) {
     u32 need = rec_need(nl);
     for (u32 o = 0; o < space;) {
+        if (space - o < 8) return -EIO;
         u32 rl = rec_get(v, b + o), in = e4_le32(b + o);
+        if (rl < 8 || (rl & 3) || rl > space - o || (in && 8 + b[o + 6] > rl)) return -EIO;
         u32 used = in ? rec_need(b[o + 6]) : 0;
         if (rl >= used + need) {
             if (in) {
@@ -1442,9 +1488,10 @@ static int blk_insert(const Ext4Vol *v, u8 *b, u32 space, const char *name, u32 
 static int blk_find(const Ext4Vol *v, const u8 *b, u32 space, const char *name, u32 nl, u32 *off, u32 *prev) {
     u32 p = ~0u;
     for (u32 o = 0; o < space;) {
-        u32 rl = rec_get(v, b + o);
-        if (rl < 8 || o + rl > space) return -EIO;
-        if (e4_le32(b + o) && b[o + 6] == nl && !memcmp(b + o + 8, name, nl)) {
+        if (space - o < 8) return -EIO;
+        u32 rl = rec_get(v, b + o), in = e4_le32(b + o);
+        if (rl < 8 || (rl & 3) || rl > space - o || (in && 8 + b[o + 6] > rl)) return -EIO;
+        if (in && b[o + 6] == nl && !memcmp(b + o + 8, name, nl)) {
             *off = o;
             *prev = p;
             return 0;
@@ -1629,6 +1676,7 @@ static int dx_split_leaf(Ext4File *d, const DxPath *p) {
     if (!rc) {
         const u8 *src;
         rc = e4_bget(v, opb, &src);
+        if (!rc && !e4_dirblk_csum_ok(v, d->ino, d->generation, src)) rc = -EIO;
         if (!rc) memcpy(old, src, v->bsize);
     }
     u32 space = dir_space(v), n = 0, total = 0;
@@ -1757,6 +1805,10 @@ static int dx_add(Ext4File *d, const char *name, u32 nl, u32 ino, u32 ft) {
         u64 pb;
         rc = dir_pblk(d, p.leaf, &pb);
         if (rc) return rc;
+        const u8 *cb;
+        rc = e4_bget(v, pb, &cb);                              /* the leaf as found must pass its checksum before it changes (metadata_csum: F11) */
+        if (rc) return rc;
+        if (!e4_dirblk_csum_ok(v, d->ino, d->generation, cb)) return -EIO;
         u8 *b;
         rc = bget_w(v, pb, &b);
         if (rc) return rc;
@@ -1792,6 +1844,7 @@ static int dx_convert(Ext4File *d) {
     if (!rc) {
         const u8 *p;
         rc = e4_bget(v, pb0, &p);
+        if (!rc && !e4_dirblk_csum_ok(v, d->ino, d->generation, p)) rc = -EIO;
         if (!rc) memcpy(b0, p, v->bsize);
     }
     u32 space = dir_space(v), n = 0, parent = 0;
@@ -1869,9 +1922,17 @@ static bool dir_writable(const Ext4File *d) {
            (!(d->flags & E4_FL_INDEX) || (d->v->compat & E4_COMPAT_DIR_INDEX)) && !(d->flags & E4_FL_CASEFOLD);
 }
 
+/* The test stop point by name (ext4.stopcommit=NAME, ext4_journal.c): a new name that contains NAME arms it. */
+static void stop_arm(Ext4Vol *v, const char *name, u32 nl) {
+    size_t sl = strlen(v->stop_name);
+    for (u32 i = 0; sl && i + sl <= nl && !v->stop_armed; i++)
+        if (!memcmp(name + i, v->stop_name, sl)) v->stop_armed = true;
+}
+
 static int dir_add(Ext4File *d, const char *name, u32 nl, u32 ino, u32 ft) {
     Ext4Vol *v = d->v;
     if (!dir_writable(d)) return -EIO;
+    if (v->stop_name[0]) stop_arm(v, name, nl);
     int rc;
     if (is_dx(d)) {
         rc = dx_add(d, name, nl, ino, ft);
@@ -1885,7 +1946,7 @@ static int dir_add(Ext4File *d, const char *name, u32 nl, u32 ino, u32 ft) {
             const u8 *cb;
             rc = e4_bget(v, pb, &cb);
             if (rc) break;
-            if (blk_check(v, cb, dir_space(v))) { rc = -EIO; break; }
+            if (blk_check(v, cb, dir_space(v)) || !e4_dirblk_csum_ok(v, d->ino, d->generation, cb)) { rc = -EIO; break; }
             u32 need = rec_need(nl), o = 0;
             bool room = false;
             while (o < dir_space(v) && !room) {
@@ -1944,6 +2005,7 @@ static int dir_locate(Ext4File *d, const char *name, u32 nl, DirLoc *loc) {
             const u8 *b;
             rc = e4_bget(v, loc->pblk, &b);
             if (rc) return rc;
+            if (!e4_dirblk_csum_ok(v, d->ino, d->generation, b)) return -EIO;
             rc = blk_find(v, b, space, name, nl, &loc->off, &loc->prev);
             if (rc == 0) {
                 loc->ino = e4_le32(b + loc->off);
@@ -1977,6 +2039,7 @@ static int dir_locate(Ext4File *d, const char *name, u32 nl, DirLoc *loc) {
         const u8 *p;
         rc = e4_bget(v, loc->pblk, &p);
         if (rc) return rc;
+        if (!e4_dirblk_csum_ok(v, d->ino, d->generation, p)) return -EIO;
         u32 sp = v->csum ? space : v->bsize;
         rc = blk_find(v, p, sp, name, nl, &loc->off, &loc->prev);
         if (rc == 0) {
@@ -2027,11 +2090,22 @@ static int dotdot_set(Ext4File *d, u32 parent) {
     u64 pb;
     int rc = dir_pblk(d, 0, &pb);
     if (rc) return rc;
+    if (is_dx(d)) {                                             /* block 0 as found must pass its checksum before it changes (metadata_csum: F11) */
+        const u8 *s;
+        u32 cnt, version, levels;
+        rc = e4_dx_node(d, 0, true, &version, &levels, &s, &cnt);
+        if (rc) return rc == -ENOMEM ? rc : -EIO;
+    } else {
+        const u8 *cb;
+        rc = e4_bget(v, pb, &cb);
+        if (rc) return rc;
+        if (!e4_dirblk_csum_ok(v, d->ino, d->generation, cb)) return -EIO;
+    }
     u8 *b;
     rc = bget_w(v, pb, &b);
     if (rc) return rc;
     u32 o = rec_get(v, b);
-    if (o < 12 || o + 12 > v->bsize || b[o + 6] != 2 || b[o + 8] != '.' || b[o + 9] != '.') return -EIO;
+    if (o < 12 || (o & 3) || o + 12 > v->bsize || b[o + 6] != 2 || b[o + 8] != '.' || b[o + 9] != '.') return -EIO;
     e4_st32(b + o, parent);
     if (is_dx(d)) dx_csum(d, b, 0x20);
     else dirblk_csum(d, b);
@@ -2438,7 +2512,13 @@ static long settle(Ext4Vol *v, u64 c0, long rc, const char *what) {
     return rc;
 }
 
-#define CALL(v, what, expr) do { Ext4Vol *v_ = (v); if (v_->err) return -EROFS; u64 c0_ = v_->nchange; return settle(v_, c0_, (expr), (what)); } while (0)
+/* A structure failed its checksum since the last call (the reader counted it: ext4_core.c, e4_badsum): the volume is marked now, as for damage the writer notices
+ * itself (the review of 2026-12-08, F11: Linux's errors=remount-ro). */
+static void badsum_check(Ext4Vol *v) {
+    if (v->n_badsum && v->rw && !v->err) e4_error(v, -EIO, "a structure of the volume failed its checksum");
+}
+
+#define CALL(v, what, expr) do { Ext4Vol *v_ = (v); badsum_check(v_); if (v_->err) return -EROFS; u64 c0_ = v_->nchange; return settle(v_, c0_, (expr), (what)); } while (0)
 
 int ext4_create(Ext4File *dir, const char *name, u32 mode, u32 uid, u32 gid, Ext4File **out) {
     CALL(dir->v, "a create failed halfway", create_op(dir, name, mode, uid, gid, out));
@@ -2468,10 +2548,13 @@ static int xattr_block_drop(Ext4File *f) {
     u64 blk = f->xattr_blk;
     if (!blk) return 0;
     if (!e4_blk_ok(v, blk)) return -EIO;
-    u8 *b;
-    int rc = bget_w(v, blk, &b);
+    const u8 *r;
+    int rc = e4_bget(v, blk, &r);                               /* its count is believed only with its checksum right (metadata_csum: F11) */
     if (rc) return rc;
-    if (e4_le32(b) != E4_XATTR_MAGIC) return -EIO;
+    if (e4_le32(r) != E4_XATTR_MAGIC || !e4_xattr_csum_ok(v, blk, r)) return -EIO;
+    u8 *b;
+    rc = bget_w(v, blk, &b);
+    if (rc) return rc;
     u32 refs = e4_le32(b + 4);
     if (refs > 1) {
         e4_st32(b + 4, refs - 1);
@@ -2513,6 +2596,53 @@ int e4_inode_release(Ext4File *f) {
 
 /* ---------------------------------------------------------------------------------------------- the volume */
 
+/* The superblock as the replay of the journal will leave it (the replay held in memory: e4_vread): a journal may carry a newer one (its orphan list's head
+ * above all, the review's F5), and a hostile one could carry one of another shape, which the driver's numbers, taken from the superblock it found, would not
+ * fit. Its geometry must be the one found, its features too (apart from needs_recovery and the bits Linux sets by itself while it has a volume mounted: ext_attr,
+ * large_file, huge_file, dir_nlink, which the replay then takes), its checksum right, its state free of errors; *head is then its orphan list's head. Nothing
+ * is written. */
+static int replayed_sb_check(Ext4Vol *v, u32 *head, char *why, size_t whyn) {
+    if (!v->nov) return 0;
+    u8 *b = E4_ALLOC(v->bsize);
+    if (!b) return -ENOMEM;
+    int rc = e4_vread(v, 1024 >> v->bshift, 0, b, v->bsize);
+    const u8 *n = b + (1024 & (v->bsize - 1));
+    static const u16 geo[][2] = { {0x00, 4}, {0x04, 4}, {0x14, 4}, {0x18, 4}, {0x1C, 4}, {0x20, 4}, {0x24, 4}, {0x28, 4}, {0x38, 2}, {0x4C, 4}, {0x54, 4},
+                                  {0x58, 2}, {0x68, 16}, {0xCE, 2}, {0xE0, 4}, {0xEC, 16}, {0xFC, 1}, {0xFE, 2}, {0x104, 4}, {0x150, 4}, {0x174, 1}, {0x175, 1},
+                                  {0x270, 4} };
+    if (rc) WHY("the superblock its journal holds cannot be read (%d)", rc);
+    for (u32 i = 0; !rc && i < sizeof geo / sizeof *geo; i++) {
+        if (memcmp(n + geo[i][0], v->sb + geo[i][0], geo[i][1]) == 0) continue;
+        WHY("its journal holds a superblock of another shape (its byte 0x%x differs): run e2fsck on it first", geo[i][0]);
+        rc = -EROFS;
+    }
+    if (!rc && (((e4_le32(n + 0x60) ^ v->incompat) & ~E4_INCOMPAT_RECOVER) || ((e4_le32(n + 0x5C) ^ v->compat) & ~C_EXT_ATTR) ||
+                ((e4_le32(n + 0x64) ^ v->ro_compat) & ~(RO_LARGE_FILE | E4_RO_HUGE_FILE | RO_DIR_NLINK)))) {
+        WHY("its journal holds a superblock with other features: run e2fsck on it first");
+        rc = -EROFS;
+    }
+    if (!rc && v->mcsum && e4_crc32c(~0u, n, 0x3FC) != e4_le32(n + 0x3FC)) { WHY("the superblock its journal holds fails its checksum: run e2fsck on it first"); rc = -EROFS; }
+    if (!rc && (e4_le16(n + 0x3A) & 2)) { WHY("the superblock its journal holds marks the volume as having errors: run e2fsck on it first"); rc = -EROFS; }
+    if (!rc) *head = e4_le32(n + 0xE8);
+    E4_FREE(b);
+    return rc;
+}
+
+/* The orphan list, walked before anything is written (the review's F10: a list that ends the mount must not find a volume already changed): every inode on it
+ * inside the table, in use, its checksum right, and the list without a loop. */
+static int orphans_check(Ext4Vol *v, u32 ino, char *why, size_t whyn) {
+    for (u32 steps = 0; ino; ) {
+        if (ino < v->first_ino || ino > v->inodes || ++steps > v->inodes) { WHY("its orphan list is damaged at inode %u: run e2fsck on it first", ino); return -EROFS; }
+        const u8 *raw;
+        if (e4_inode_ptr(v, ino, &raw) || e4_le16(raw) == 0 || !e4_ino_csum_ok(v, ino, raw)) {
+            WHY("its orphan list names inode %u, which is not a usable inode: run e2fsck on it first", ino);
+            return -EROFS;
+        }
+        ino = e4_le32(raw + 0x14);
+    }
+    return 0;
+}
+
 int ext4_rw_check(Ext4Vol *v, char *why, size_t whyn) {
     if (why && whyn) why[0] = 0;
     if (!v->dev.write) { WHY("the device cannot be written"); return -EROFS; }
@@ -2532,6 +2662,12 @@ int ext4_rw_check(Ext4Vol *v, char *why, size_t whyn) {
     if (!(v->incompat & E4_INCOMPAT_EXTENTS)) { WHY("its files are ext2/ext3 block maps (no extent feature): this driver writes extent trees only"); return -EROFS; }
     if (v->ratio != 1) { WHY("bigalloc: allocation in clusters is not done"); return -EROFS; }
     if ((v->ro_compat & RO_METADATA_CSUM) && v->sb[0x175] != 1) { WHY("its metadata checksums are of an unknown type (%u)", v->sb[0x175]); return -EROFS; }
+    if (v->sb_badsum) { WHY("its superblock fails its checksum (metadata_csum): run e2fsck on it first"); return -EROFS; }
+    for (u32 g = 0; v->mcsum && g < v->ngroups; g++) {
+        const u8 *p;
+        if (e4_bget(v, gd_blk(v, g), &p)) { WHY("the descriptor of group %u cannot be read", g); return -EROFS; }
+        if (!e4_gd_csum_ok(v, g, p + (u64)(g % v->dpb) * v->desc_size)) { WHY("the descriptor of group %u fails its checksum (metadata_csum): run e2fsck on it first", g); return -EROFS; }
+    }
     if (v->state & 2) { WHY("it is marked as having errors: run e2fsck on it first"); return -EROFS; }
     if (!(v->state & 1)) { WHY("it was not unmounted cleanly (or is mounted read-write elsewhere): run e2fsck on it first"); return -EROFS; }
     if (!(v->compat & E4_COMPAT_HAS_JOURNAL)) {
@@ -2546,7 +2682,10 @@ int ext4_rw_check(Ext4Vol *v, char *why, size_t whyn) {
         WHY("its journal needs replaying first and was not replayed (%s): mount it read-write without noload, or run e2fsck", v->jr_why[0] ? v->jr_why : "?");
         return -EROFS;
     }
-    return 0;
+    u32 head = v->last_orphan;
+    rc = replayed_sb_check(v, &head, why, whyn);
+    if (rc) return rc;
+    return orphans_check(v, head, why, whyn);
 }
 
 static int inode_set_dtime(Ext4Vol *v, u32 ino, u32 dtime) {
@@ -2641,6 +2780,7 @@ int ext4_rw_begin(Ext4Vol *v) {
  * list), so the volume keeps saying "in use" until then. */
 int ext4_sync(Ext4Vol *v) {
     if (!v->rw) return 0;
+    badsum_check(v);
     if (v->err) return v->err;                                  /* (e4_error: nothing more is written) */
     bool pending = false;
     for (u32 h = 0; h < E4_OHASH; h++)
@@ -2668,6 +2808,7 @@ int ext4_sync(Ext4Vol *v) {
  * flusher looked every second; the release that ends it is a change of its own). */
 bool ext4_pending(Ext4Vol *v) {
     if (!v->rw || v->err) return false;
+    if (v->n_badsum) return true;                               /* a read failed its checksum: the flusher's sync marks the volume (F11) */
     if (v->ndirty) return true;
     if (v->jnl && e4j_pending(v)) return true;
     if (!v->jnl && v->n_writes != v->sync_writes) return true;
@@ -2680,11 +2821,58 @@ bool ext4_pending(Ext4Vol *v) {
     return !v->jnl && !(v->state & 1) && !doomed && !v->wr_err;
 }
 
+/* fsync(2) and fdatasync(2) of one file. Its data reached the device at write(); what is left is its metadata. On a journaled volume a commit is needed only when the
+ * file changed in the running transaction (its inode written into its block in it: mtid; for fdatasync only what reading the data back needs, its size and blocks:
+ * dtid), and the commit is the running transaction's, written into the log and not to its places (lazy checkpointing): two flushes. A file whose changes are
+ * committed already costs one flush of the device, or none when nothing was written since the last one; other files' changes then stay for the flusher. Without a
+ * journal: ext4_sync, the whole volume, as before. */
+int ext4_fsync(Ext4File *f, bool datasync) {
+    Ext4Vol *v = f->v;
+    if (!v->rw) return 0;
+    badsum_check(v);
+    if (v->err) return v->err;
+    if (!v->jnl) return ext4_sync(v);
+    if (f->idirty) {
+        int rc = ext4_inode_flush(f);
+        if (rc) return rc;
+    }
+    u32 t = datasync && (f->mode & E4_S_IFMT) != E4_S_IFDIR ? f->dtid : f->mtid;     /* (a directory's data are its entries: what fsync needs) */
+    bool need = t && t - 1 == e4j_tid(v);
+    if (!t) {                                                   /* this open file has no record (it was opened after its last change: the record went with the file */
+        u64 ib;                                                 /* that made it): its inode's block in the running transaction says it changed there (or a neighbour did) */
+        need = e4_inode_blk(v, f->ino, &ib) != 0 || e4j_running_has(v, ib);
+    }
+    if (need) {
+        /* The commit takes the whole running transaction, so every inode changed in memory goes into its block first, as ext4_sync does: a write leaves its inode
+         * (new extents, size, block count) in memory while its blocks are allocated in the transaction already, and a commit without that inode held blocks that
+         * nothing owned (the stop point's power cut in the middle of dpkg found them: e2fsck's "block bitmap differences"). */
+        for (u32 h = 0; h < E4_OHASH; h++)
+            for (Ext4File *g = v->ohash[h]; g; g = g->onext)
+                if (g->idirty) ext4_inode_flush(g);
+        if (v->err) return v->err;
+        return e4j_commit(v);
+    }
+    int rc = dev_flush(v);
+    return rc ? rc : v->wr_err;
+}
+
+/* The flusher, when a journaled volume has been quiet for a while: what is pending committed, then the log's transactions to their places, so that a crash finds
+ * the volume as it is and nothing to replay. */
+int ext4_checkpoint(Ext4Vol *v) {
+    if (!v->rw || !v->jnl) return 0;
+    int rc = ext4_sync(v);
+    if (!rc) rc = e4j_checkpoint(v);
+    return rc;
+}
+
+bool ext4_log_live(Ext4Vol *v) { return v->rw && !v->err && !v->wr_err && e4j_log_live(v); }
+
 int ext4_rw_end(Ext4Vol *v) {
     if (!v->rw) return 0;
     int rc = ext4_sync(v);
     if (v->jnl && rc && !v->err)                                /* the last commit failed (no memory for it, a write): what came after the commit before it is lost */
         e4_error(v, rc, "the last commit failed at the unmount");
+    if (v->jnl && !rc) rc = e4j_checkpoint(v);                  /* the log to its places (a failure keeps it: the next mount replays it, needs_recovery stays) */
     if (v->jnl && !rc && !v->wr_err && !v->err) {               /* the journal is empty: the volume no longer needs recovery, unless orphans wait for the next mount */
         if (v->last_orphan) {
             E4_LOG("inodes without names are still open at the unmount: the volume keeps needs_recovery and the next read-write mount frees them");

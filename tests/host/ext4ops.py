@@ -161,6 +161,8 @@ class Model:
                 return 0
             if op in ("sync", "remount"):
                 return 0
+            if op == "fsyncp":                                  # (fsync of one file: no change; a path that is not there is ENOENT, as the tool's open says)
+                return 0 if os.path.lexists(self.p(a[0])) else -2
         except OSError as e:
             return -e.errno
         raise ValueError(op)
@@ -653,7 +655,23 @@ def meta_of_model(model):
     return {p: (k, mode, uid, gid, size, nlink) for p, (k, ino, mode, uid, gid, size, nlink) in model_view(model).items()}
 
 
-def journal_cuts(tool, workdir, ops_n=400, cuts=40, seed=5, block=4096, mkfs=("-t", "ext4"), size_mb=128, log=print, fallback=False):
+def with_fsyncs(seq, rnd):
+    """dpkg's pattern: a file written and then fsynced alone while other files' writes wait for a commit. Every sync becomes an fsync of the file written last,
+    and a third of the writes are followed by an fsync of another file written before."""
+    out, written = [], []
+    for op, a in seq:
+        if op == "sync" and written:
+            out.append(("fsyncp", [written[-1]]))
+            continue
+        out.append((op, a))
+        if op == "write":
+            written.append(a[0])
+            if len(written) > 1 and rnd.random() < 1 / 3:
+                out.append(("fsyncp", [rnd.choice(written[:-1])]))
+    return out
+
+
+def journal_cuts(tool, workdir, ops_n=400, cuts=40, seed=5, block=4096, mkfs=("-t", "ext4"), size_mb=128, log=print, fallback=False, fsyncs=False):
     """What a crash costs with the journal: nothing that was committed. A random sequence (with syncs, an open file losing its last name ...) is run once whole on a
     journaled volume, each operation's device writes and commits traced (EXT4TOOL_TRACE), then again from the same start with the power going at `cuts` random writes.
     After each cut the image is replayed twice, by Linux's e2fsck (`e2fsck -y -E journal_only`: the journal and the orphan list, nothing else) and by this driver (a
@@ -683,6 +701,8 @@ def journal_cuts(tool, workdir, ops_n=400, cuts=40, seed=5, block=4096, mkfs=("-
         for fd in model.fds.values():
             os.close(fd)
         shutil.rmtree(mroot, ignore_errors=True)
+    if fsyncs:
+        seq = with_fsyncs(seq, rnd)
     mroot = Path(tempfile.mkdtemp(prefix="e4model-", dir=workdir))
     try:                                                        # ... and the state after every operation, from a second model that does it again
         model = Model(mroot)

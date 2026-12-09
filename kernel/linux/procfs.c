@@ -614,7 +614,8 @@ static void pid_status(PidCtx *c) {
     u64 blocked = lt ? lt->sig_blocked : 0, pending = lt ? lt->sig_pending : 0;
     bool root = p->cred.uid == 0;
     bp(o, "Name:\t%.15s\nUmask:\t%04o\nState:\t%c (%s)\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\nUid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nFDSize:\t%d\nGroups:\t",
-       p->name, p->umask, st, state_word(st), p->pid, tid, p->ppid, p->ruid, p->cred.uid, p->cred.uid, p->cred.uid, p->rgid, p->cred.gid, p->cred.gid, p->cred.gid, fd_slots(p));
+       p->name, p->umask, st, state_word(st), p->pid, tid, p->ppid, p->ruid, p->cred.uid, p->cred.suid, p->cred.uid, p->rgid, p->cred.gid, p->cred.sgid, p->cred.gid,
+       fd_slots(p));                                       /* Uid and Gid: real, effective, saved, file system (the effective one, ids.c) */
     for (u32 i = 0; i < p->cred.ngroups; i++) bp(o, "%u ", p->cred.groups[i]);
     bp(o, "\nNStgid:\t%d\nNSpid:\t%d\nNSpgid:\t%d\nNSsid:\t%d\nKthread:\t0\n", p->pid, tid, p->pgid, p->sid);
     u64 rss_anon = (vi.rss - vi.rss_file) * 4, rss_file = vi.rss_file * 4;
@@ -809,10 +810,14 @@ static VNode *lp_make(Mount *m, const VNodeOps *ops, u32 mode, u64 ino, const Lp
     return v;
 }
 
-static void owner_of(VNode *v, int pid) {                  /* a process's directory belongs to the user of the process, as ls -l shows it */
+/* A process's directory and its files belong to the effective user of the process, as ls -l shows it. While the process is not dumpable (a set-user-ID program,
+ * prctl(PR_SET_DUMPABLE, 0)) its files and its closed directories (fd, fdinfo) are root's, so that only root reads them; the directory itself and the other
+ * directories everyone may read and enter keep the process's user, which is what ps learns from a stat of /proc/<pid> (proc(5), Linux's task_dump_owner). */
+static void owner_of(VNode *v, int pid) {
     u64 f = irq_save();
     Process *p = process_by_pid(pid);
-    if (p) { v->uid = p->cred.uid; v->gid = p->cred.gid; }
+    bool rooted = p && p->cred.undumpable && v->mode != (S_IFDIR | 0555);
+    if (p) { v->uid = rooted ? 0 : p->cred.uid; v->gid = rooted ? 0 : p->cred.gid; }
     irq_restore(f);
 }
 
@@ -847,7 +852,19 @@ static void describe_fd(const File *f, char *out, size_t n) {
     else snprintf(out, n, "anon_inode:[%s]", f->vn && S_ISCHR(f->vn->mode) ? "tty" : "file");
 }
 
-static ssize_t fdinfo_read(const LpNode *ln, void *buf, size_t n, u64 off) {
+/* One text per open file (File.priv), as Linux's seq files serve a reader that reads in parts, and as the native files are served (kernel/fs/procfs.c, text_read):
+ * the first read of an open file makes the text, and so does a read at offset 0 (a reader that starts over: lseek, pread); every other read is served from that
+ * copy, which goes when the file is closed. Made anew at every read, a text could change between two reads of one reader (a counter that gains a digit), and
+ * the second read would give the end of a different text. The texts of /sys below are constant and need no copy. */
+typedef struct { size_t len; char text[]; } LpText;
+
+static LpText *lp_text(const char *s, size_t len) {
+    LpText *t = kmalloc(sizeof *t + len);
+    if (t) { t->len = len; memcpy(t->text, s, len); }
+    return t;
+}
+
+static long fdinfo_text(const LpNode *ln, LpText **out) {
     char tmp[160];
     size_t len = 0;
     u64 fl = irq_save();
@@ -860,28 +877,29 @@ static ssize_t fdinfo_read(const LpNode *ln, void *buf, size_t n, u64 off) {
         if (pp > 0 && len < sizeof tmp) len += (size_t)snprintf(tmp + len, sizeof tmp - len, "Pid:\t%d\n", process_by_pid(pp) ? pp : -1);
     }
     irq_restore(fl);
-    return f ? slice_out(tmp, len, buf, n, off) : -ENOENT;
+    if (!f) return -ENOENT;
+    return (*out = lp_text(tmp, MIN(len, sizeof tmp))) ? 0 : -ENOMEM;
 }
 
-static ssize_t lp_file_read(VNode *v, File *file, void *buf, size_t n, u64 off) {
-    (void)file;
+/* The text of the file V, made now: 0 and *out (kmalloc'd), or -errno. */
+static long lp_generate(VNode *v, LpText **out) {
     const LpNode *ln = v->priv;
-    if (ln->kind == LK_FDINFO_FILE) return fdinfo_read(ln, buf, n, off);
+    if (ln->kind == LK_FDINFO_FILE) return fdinfo_text(ln, out);
     if (ln->kind == LK_GLOBAL_FILE) {
         const GlobalEntry *e = &g_global[ln->what];
         char *tmp = kmalloc(e->cap + 1);
         if (!tmp) return -ENOMEM;
         size_t len = e->gen(tmp, e->cap);
-        ssize_t r = slice_out(tmp, MIN(len, e->cap), buf, n, off);          /* snprintf says how much it wanted, not how much it wrote */
+        *out = lp_text(tmp, MIN(len, e->cap));                              /* snprintf says how much it wanted, not how much it wrote */
         kfree(tmp);
-        return r;
+        return *out ? 0 : -ENOMEM;
     }
     const PidEntry *e = &g_pid[ln->what];
     char *tmp = kmalloc(e->cap + 1);
     Seg *segs = e->segs ? kmalloc(MAXSEG * sizeof(Seg)) : NULL;
     if (!tmp || (e->segs && !segs)) { kfree(tmp); kfree(segs); return -ENOMEM; }
     Buf o = { tmp, e->cap, 0 };
-    ssize_t r;
+    long r;
     u64 fl = irq_save();                                    /* nothing else runs: the process cannot exit, be reaped or change its mappings while we look */
     Process *p = process_by_pid(ln->pid);
     Task *t = NULL;
@@ -890,7 +908,7 @@ static ssize_t lp_file_read(VNode *v, File *file, void *buf, size_t n, u64 off) 
         for (Task *x = p->threads; x; x = x->thread_next) if (x->utid == ln->tid) t = x;
         ok = t || ln->tid == ln->pid;
     }
-    if (ok && e->owner_only && current->proc->cred.uid != 0 && current->proc->cred.uid != p->cred.uid) {
+    if (ok && e->owner_only && !may_inspect(current->proc, p)) {
         irq_restore(fl);
         r = -EACCES;
     } else {
@@ -900,11 +918,38 @@ static ssize_t lp_file_read(VNode *v, File *file, void *buf, size_t n, u64 off) 
             e->gen(&c);
         }
         irq_restore(fl);
-        r = ok ? slice_out(tmp, o.n, buf, n, off) : -ESRCH;
+        r = !ok ? -ESRCH : (*out = lp_text(tmp, MIN(o.n, e->cap))) ? 0 : -ENOMEM;
     }
     kfree(tmp);
     kfree(segs);
     return r;
+}
+
+static ssize_t lp_file_read(VNode *v, File *file, void *buf, size_t n, u64 off) {
+    LpText *made = NULL;
+    if (!file || !file->priv || off == 0) {
+        long rc = lp_generate(v, &made);
+        if (rc < 0) return rc;
+    }
+    LpText *old = NULL;
+    u64 fl = irq_save();                                    /* two threads that share the file: the copy is swapped and read whole */
+    if (made && file) { old = file->priv; file->priv = made; }
+    const LpText *t = file ? file->priv : made;
+    ssize_t r = 0;
+    if (off < t->len) {
+        r = (ssize_t)MIN(n, t->len - off);
+        memcpy(buf, t->text + off, (size_t)r);
+    }
+    irq_restore(fl);
+    kfree(old);
+    if (!file) kfree(made);
+    return r;
+}
+
+static void lp_file_closed(VNode *v, File *f) {
+    (void)v;
+    kfree(f->priv);
+    f->priv = NULL;
 }
 
 /* ---- the links ---- */
@@ -912,35 +957,40 @@ static ssize_t lp_file_read(VNode *v, File *file, void *buf, size_t n, u64 off) 
 static ssize_t lp_readlink(VNode *v, char *buf, size_t n) {
     const LpNode *ln = v->priv;
     Process *me = current->proc;
-    char tmp[260];
+    enum { TMP = PATH_MAX };                                            /* a working directory or an open file's path may be PATH_MAX long (260 bytes cut them until 2026-12-08) */
+    char *tmp = kmalloc(TMP);
+    if (!tmp) return -ENOMEM;
+    ssize_t r = 0;
     tmp[0] = 0;
     switch (ln->kind) {
-    case LK_LINK_SELF: snprintf(tmp, sizeof tmp, "%d", me->pid); break;
-    case LK_LINK_THREAD_SELF: snprintf(tmp, sizeof tmp, "%d/task/%d", me->pid, current->utid); break;
-    case LK_LINK_NET: strlcpy(tmp, "../net", sizeof tmp); break;
+    case LK_LINK_SELF: snprintf(tmp, TMP, "%d", me->pid); break;
+    case LK_LINK_THREAD_SELF: snprintf(tmp, TMP, "%d/task/%d", me->pid, current->utid); break;
+    case LK_LINK_NET: strlcpy(tmp, "../net", TMP); break;
     default: {
         u64 fl = irq_save();
         Process *p = process_by_pid(ln->pid);
         if (p && p->state != PROC_ZOMBIE) {
             if (me->cred.uid != 0 && me->cred.uid != p->cred.uid) {         /* /proc/<pid>/exe, cwd, root and fd are for the owner and root (Linux asks for ptrace access) */
-                irq_restore(fl);
-                return -EACCES;
-            }
-            if (ln->kind == LK_LINK_EXE) strlcpy(tmp, p->exe, sizeof tmp);
-            else if (ln->kind == LK_LINK_CWD) strlcpy(tmp, p->cwd_path, sizeof tmp);
-            else if (ln->kind == LK_LINK_ROOT) strlcpy(tmp, p->root && !me->root ? "/linux" : "/", sizeof tmp);
+                r = -EACCES;
+            } else if (ln->kind == LK_LINK_EXE) strlcpy(tmp, p->exe, TMP);
+            else if (ln->kind == LK_LINK_CWD) strlcpy(tmp, p->cwd_path, TMP);
+            else if (ln->kind == LK_LINK_ROOT) strlcpy(tmp, p->root && !me->root ? "/linux" : "/", TMP);
             else if (ln->kind == LK_LINK_FD) {
                 File *f = ln->fd >= 0 && ln->fd < fd_slots(p) ? p->fds[ln->fd] : NULL;
-                if (f) describe_fd(f, tmp, sizeof tmp);
+                if (f) describe_fd(f, tmp, TMP);
             }
         }
         irq_restore(fl);
-        if (!tmp[0]) return -ENOENT;
+        if (!r && !tmp[0]) r = -ENOENT;
     }
     }
-    size_t len = MIN(strlen(tmp), n);
-    memcpy(buf, tmp, len);
-    return (ssize_t)len;
+    if (!r) {
+        size_t len = MIN(strlen(tmp), n);
+        memcpy(buf, tmp, len);
+        r = (ssize_t)len;
+    }
+    kfree(tmp);
+    return r;
 }
 
 /* ---- the directories ---- */
@@ -1216,7 +1266,7 @@ static int lp_dir_readdir(VNode *dir, u64 cookie, DirEntry *out) {
     }
 }
 
-static const VNodeOps lp_file_ops = { .read = lp_file_read, .release = lp_release };
+static const VNodeOps lp_file_ops = { .read = lp_file_read, .closed = lp_file_closed, .release = lp_release };
 static const VNodeOps lp_dir_ops = { .lookup = lp_dir_lookup, .readdir = lp_dir_readdir, .release = lp_release };
 static const VNodeOps lp_link_ops = { .readlink = lp_readlink, .release = lp_release };
 

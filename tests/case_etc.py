@@ -69,7 +69,7 @@ def accounts_persist_password():
             g.poweroff()                                   # reimu may not power off: sync, then pull the plug
         img.check()
         shadow = read_kept(img, "shadow")
-        assert shadow and re.search(rb"^reimu:\$gap\$[^:]+:", shadow, re.M), shadow
+        assert shadow and re.search(rb"^reimu:\$6\$[A-Za-z0-9./]{1,16}\$[A-Za-z0-9./]{86}:", shadow, re.M), shadow     # SHA-512 crypt since 2026-12-08
         assert b"kagura" not in shadow
 
         with boot(img, login=True, name="t-etc-pw2") as (g, vm):
@@ -300,7 +300,7 @@ def accounts_persist_before_the_move():
         img.check()
         assert read_kept(img, "passwd") == OLD_PASSWD, "the kept passwd must stay as the older system wrote it (a rolled-back update still finds its shells)"
         kept_shadow = read_kept(img, "shadow")
-        assert re.search(rb"^reimu:\$gap\$[^:]+:", kept_shadow, re.M) and b"oldsalt" not in kept_shadow, kept_shadow
+        assert re.search(rb"^reimu:\$6\$[^:]+:", kept_shadow, re.M) and b"oldsalt" not in kept_shadow, kept_shadow     # the new one is SHA-512 crypt (2026-12-08)
 
         with boot(img, login=True, name="t-etc-move2") as (g, vm):
             vm.expect(rf"\[Keine\] {re.escape(KEPT)}/passwd names 4 of TouhouOS's shells as /bin/NAME", timeout=90)

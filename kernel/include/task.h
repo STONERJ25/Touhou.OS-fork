@@ -6,6 +6,7 @@
 #include "arch.h"
 #include "abi.h"
 #include "siginfo.h"
+#include "percpu.h"
 
 #define KSTACK_SIZE  (16 * 1024)
 #define SCHED_SLICE  10         /* ticks (ms) */
@@ -50,7 +51,7 @@ typedef struct Task {
     int  utid;                  /* thread id seen by user space (gettid); the first thread's id is the pid */
     int  tgid;                  /* pid of the process this thread belongs to (0 for kernel threads); stays valid after the Process is gone */
     u64  fs_base;               /* TLS base, loaded into IA32_FS_BASE when this thread runs */
-    u64  gs_base;               /* user GS base (SYS_gsbase), loaded into IA32_GS_BASE when this thread runs; the kernel itself never uses gs (no swapgs) */
+    u64  gs_base;               /* user GS base (SYS_gsbase): in IA32_KERNEL_GS_BASE while this thread is in the kernel, IA32_GS_BASE in ring 3 (SWAPGS, percpu.h) */
     u64  clear_tid;             /* user address that is zeroed and futex-woken when the thread exits (0 = none) */
     u64  sig_blocked;           /* per-thread signal mask (a set: signal n is bit n, signal 64 is bit 0; see siginfo.h) */
     u64  sig_pending;           /* signals aimed at this thread (tgkill, synchronous faults) */
@@ -65,6 +66,7 @@ typedef struct Task {
     SigList sigl;               /* queued siginfo behind sig_pending (Linux personality: kernel/sys/signal.c) */
     u64  utime_ticks;           /* the part of cpu_ticks that interrupted user mode (setitimer, CPU clocks: kernel/sched/task.c) */
     u32  kspin;                 /* ticks that found this task in the kernel since it last slept, yielded, was seen in user mode or was touched: the soft-lockup detector's count (kernel/sched/watchdog.c) */
+    u32  giant_depth;           /* Giant's depth while the task is switched out (schedule() saves the CPU's and gives it back: kernel/include/spinlock.h) */
 } Task;
 
 /* Start-up state of a user thread, set before the Task can first run. */
@@ -82,8 +84,8 @@ typedef struct WaitQueue {
     struct PollWaiter *pw;      /* observers (poll, select, epoll) told on every wake-up: kernel/fs/pollq.c, include/pollq.h */
 } WaitQueue;
 
-extern Task *g_current;
-#define current g_current
+/* The running task: one gs-relative load (kernel/include/percpu.h). */
+#define current ((Task *)cpu_current())
 
 void  sched_init(void);
 void  sched_start_idle(void);                       /* turns the boot context into the idle task */

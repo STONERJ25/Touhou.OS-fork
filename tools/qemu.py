@@ -224,6 +224,11 @@ class Qemu:
         self._serial_sock = None
         self.log_path = BUILD / f"{name}-qemu.log"
         self.serial_path = BUILD / f"{name}-serial.log"
+        self.serial_qemu_path = BUILD / f"{name}-serial-qemu.log"      # QEMU's own copy of the serial output (see _catch_up)
+        self._reader = None
+        self._decoder = None
+        self._pending = ""
+        self._caught_up = True         # nothing to catch up before a reader has run
 
     # ------------------------------------------------------------ lifecycle
     def _prepare(self):
@@ -306,7 +311,10 @@ class Qemu:
         if self.display:
             a += ["-display", self.display]
         if serial_port:
-            a += ["-serial", f"tcp:127.0.0.1:{serial_port},server=on,wait=on"]
+            # QEMU also writes what the serial port sends into a file of its own (logfile=): the last bytes before QEMU exits (at a reset under -no-reboot)
+            # can be lost on the TCP socket, and _catch_up() takes them from that copy (2026-12-08: power_restart_ways, about one boot in twenty under load).
+            copy = str(self.serial_qemu_path.as_posix()).replace(",", ",,")
+            a += ["-chardev", f"socket,id=ser0,host=127.0.0.1,port={serial_port},server=on,wait=on,logfile={copy}", "-serial", "chardev:ser0"]
         if qmp_port:
             a += ["-qmp", f"tcp:127.0.0.1:{qmp_port},server=on,wait=off"]
         return a + self.extra
@@ -327,6 +335,11 @@ class Qemu:
 
     def _start_once(self):
         vars_copy = self._prepare()
+        self._caught_up = True                                                  # (a start that fails before its reader runs has nothing to catch up)
+        try:
+            self.serial_qemu_path.unlink()                                      # (QEMU truncates it too; a copy from an earlier start must never be read)
+        except OSError:
+            pass
         sp, qp = free_port(), free_port()
         args = self._args(vars_copy, sp, qp)
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if self.display == "none" else 0     # Windows only: no console window
@@ -345,7 +358,11 @@ class Qemu:
                 time.sleep(0.05)
         self._serial_sock.settimeout(None)
         self.serial_path.write_bytes(b"")
-        threading.Thread(target=self._serial_reader, daemon=True).start()
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._pending = ""
+        self._caught_up = False
+        self._reader = threading.Thread(target=self._serial_reader, daemon=True)
+        self._reader.start()
         while True:
             try:
                 self._qmp = socket.create_connection(("127.0.0.1", qp), timeout=2)
@@ -362,8 +379,6 @@ class Qemu:
     def _serial_reader(self):
         """Collects serial output: raw bytes go to the log file, a UTF-8 decoded copy with ANSI codes stripped
         goes to self.serial (what expect() matches against)."""
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        pending = ""
         with open(self.serial_path, "ab", buffering=0) as log:
             while True:
                 try:
@@ -372,17 +387,43 @@ class Qemu:
                     break
                 if not data:
                     break
-                log.write(data)
-                pending += decoder.decode(data)
-                m = _PARTIAL_ESC.search(pending)        # hold back an escape sequence split across reads
-                hold = ""
-                if m:
-                    hold = pending[m.start():]
-                    pending = pending[:m.start()]
-                clean = _ANSI.sub("", pending).replace("\r", "")
-                pending = hold
-                with self._lock:
-                    self.serial += clean
+                self._feed(data, log)
+
+    def _feed(self, data, log):
+        """One piece of serial output, from the socket or from QEMU's own copy (_catch_up)."""
+        log.write(data)
+        self._pending += self._decoder.decode(data)
+        m = _PARTIAL_ESC.search(self._pending)        # hold back an escape sequence split across reads
+        hold = ""
+        if m:
+            hold = self._pending[m.start():]
+            self._pending = self._pending[:m.start()]
+        clean = _ANSI.sub("", self._pending).replace("\r", "")
+        self._pending = hold
+        with self._lock:
+            self.serial += clean
+
+    def _catch_up(self):
+        """Once QEMU has exited: what its own copy of the serial output holds beyond what came through the socket is added as if it had arrived. QEMU
+        exits at once at a reset under -no-reboot, and on a busy Windows host the last bytes it had sent were now and then lost on the socket (250 bytes, the
+        restart line among them, in one boot of 30 on 2026-12-08)."""
+        if self._caught_up or self.proc is None or self.proc.poll() is None or self._decoder is None:
+            return
+        self._caught_up = True
+        if self._reader is not None:
+            self._reader.join(timeout=scaled(5))
+            if self._reader.is_alive():
+                return
+        try:
+            copy = self.serial_qemu_path.read_bytes()
+            got = self.serial_path.read_bytes()
+        except OSError:
+            return
+        if os.name == "nt":
+            copy = copy.replace(b"\r\n", b"\n")      # QEMU on Windows writes the file in text mode: every LF became CR LF
+        if len(copy) > len(got) and copy.startswith(got):
+            with open(self.serial_path, "ab", buffering=0) as log:
+                self._feed(copy[len(got):], log)
 
     def alive(self):
         return self.proc is not None and self.proc.poll() is None
@@ -394,6 +435,7 @@ class Qemu:
         except subprocess.TimeoutExpired:
             return None
         time.sleep(0.2)
+        self._catch_up()
         return (rc >> 1) if rc & 1 else rc
 
     def stop(self):
@@ -407,6 +449,11 @@ class Qemu:
                 self.proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+                try:
+                    self.proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            self._catch_up()
         for s in (self._qmp, self._serial_sock):
             try:
                 if s:

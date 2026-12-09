@@ -129,17 +129,26 @@ long pollq_wait(PollEntry *e, int n, u64 deadline, unsigned flags) {
     return rc ? rc : ready;
 }
 
-long pollq_poll(struct gpollfd *fds, u64 nfds, u64 deadline, unsigned flags) {
-    if (nfds > PQ_MAX_ENTRIES) return -EINVAL;
-    PollEntry local[16];
-    PollEntry *e = nfds <= 16 ? local : kmalloc(nfds * sizeof *e);
-    if (!e) return -ENOMEM;
-    for (u64 i = 0; i < nfds; i++) {
-        e[i].fd = fds[i].fd;
-        e[i].events = fds[i].events;
+/* (Until 2026-12-08 the native poll copied the vector onto the kernel stack and refused more than 64 entries; the Linux personality's poll had this code of its
+ * own. One copy now serves both; a Wayland compositor watches a socket per client, docs/WAYLAND.md phase W0.) */
+long pollq_poll_user(u64 ufds, u64 nfds, u64 deadline, unsigned flags) {
+    if (nfds > (u64)rlimit_nofile(current->proc)) return -EINVAL;
+    struct gpollfd *u = kmalloc(nfds ? nfds * sizeof *u : 1);
+    PollEntry *e = kmalloc(nfds ? nfds * sizeof *e : 1);
+    long rc = (u && e) ? 0 : -ENOMEM;
+    if (!rc && nfds && copy_from_user(u, (const void *)ufds, nfds * sizeof *u)) rc = -EFAULT;
+    if (!rc) {
+        for (u64 i = 0; i < nfds; i++) {
+            e[i].fd = u[i].fd;
+            e[i].events = u[i].events;
+        }
+        rc = pollq_wait(e, (int)nfds, deadline, flags);
+        if (rc >= 0) {
+            for (u64 i = 0; i < nfds; i++) u[i].revents = e[i].revents;
+            if (nfds && copy_to_user((void *)ufds, u, nfds * sizeof *u)) rc = -EFAULT;
+        }
     }
-    long r = pollq_wait(e, (int)nfds, deadline, flags);
-    for (u64 i = 0; i < nfds; i++) fds[i].revents = e[i].revents;
-    if (e != local) kfree(e);
-    return r;
+    kfree(u);
+    kfree(e);
+    return rc;
 }

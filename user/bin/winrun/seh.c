@@ -218,7 +218,7 @@ static void unhandled(ExcRecord *rec, WinContext *ctx) {
         for (int i = 0; i < 16; i++) fprintf(stderr, "%s%d=%llx", i % 8 ? " " : "\nwinrun: r", i, (unsigned long long)ctx->r[i]);
         fprintf(stderr, "\n");
     }
-    _exit((int)rec->code);
+    winrun_exit(rec->code);
 }
 
 /* ------------------------------------------------------------------ the dispatch */
@@ -386,6 +386,8 @@ static __attribute__((noreturn)) void do_unwind(uint64_t target_frame, uint64_t 
 /* __C_specific_handler: the language-specific handler of C's __try. Its data is a scope table: a count, then (BeginAddress, EndAddress, HandlerAddress,
  * JumpTarget) RVAs, innermost scope first. A JumpTarget of 0 is a __finally (HandlerAddress its termination handler); otherwise an __except whose
  * filter is HandlerAddress (1: the constant EXCEPTION_EXECUTE_HANDLER). */
+static WINAPI_ int C_specific_handler(ExcRecord *rec, uint64_t frame, WinContext *ctx, DispatcherContext *dc);
+void *winrun_c_specific_handler(void) { return (void *)C_specific_handler; }      /* windows-proc: msvcrt.dll exports it too (msvcrt.c) */
 static WINAPI_ int C_specific_handler(ExcRecord *rec, uint64_t frame, WinContext *ctx, DispatcherContext *dc) {
     uint64_t base = dc->image_base;
     WinModule *m = winrun_module_at(base);
@@ -494,7 +496,7 @@ void seh_on_signal(int sig, uint64_t *tf, uint64_t addr, uint8_t *fx) {
     if (tf[TF_VECTOR] == 13 && winrun_module_at(ctx.rip) && winrun_module_at(ctx.rip + 1) && ((uint8_t *)ctx.rip)[0] == 0xCD && ((uint8_t *)ctx.rip)[1] == 0x29) {
         fflush(NULL);
         fprintf(stderr, "winrun: fast fail (code %llu) at 0x%llx\n", (unsigned long long)ctx.r[REG_RCX], (unsigned long long)ctx.rip);
-        _exit((int)STATUS_STACK_BUFFER_OVERRUN);
+        winrun_exit(STATUS_STACK_BUFFER_OVERRUN);
     }
     ExcRecord rec;
     record_of_trap(&rec, &ctx, sig, tf[TF_VECTOR], tf[TF_ERROR], addr);
@@ -525,7 +527,7 @@ uint64_t seh_signal_stack(const uint64_t *tf, uint64_t addr, int sig) {
         if (addr < bottom + 4096 || limit <= bottom + 4096) {
             fflush(NULL);
             fprintf(stderr, "winrun: the stack is exhausted (a second stack overflow without a guard left) at 0x%llx\n", (unsigned long long)tf[TF_RIP]);
-            _exit((int)STATUS_ACCESS_VIOLATION);        /* what Windows 11 ends such a process with (tests/win/crtsrc/console.c "twice") */
+            winrun_exit(STATUS_ACCESS_VIOLATION);        /* what Windows 11 ends such a process with (tests/win/crtsrc/console.c "twice") */
         }
         if (addr < limit) {                     /* the guard: consumed */
             mprotect((void *)(bottom + 4096), limit - (bottom + 4096), PROT_READ | PROT_WRITE);

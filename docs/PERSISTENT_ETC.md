@@ -47,7 +47,9 @@ not well-formed leaves the live file alone with a line). From the initrd the liv
 Linux distribution's own volume (OUTSIDEWORLD), `/etc` is that volume's `etc/` (a bind mount the kernel makes before the initrd is unpacked; the
 volume's own `passwd`, `group` and `shadow` are set aside as `etc/.outside-NAME` and merged back by init before this restore), whose accounts (the
 distribution's and those its packages' `useradd` added) outlive a restart there, while root and the people come from here. `etckeep` then says those
-accounts are kept on the OUTSIDEWORLD volume rather than in RAM only.
+accounts are kept on the OUTSIDEWORLD volume rather than in RAM only. A group line taken from the live file keeps none of root's and the people's names
+among its members (since 2026-12-08: `sudo:x:27:reimu` written into the volume would have given reimu the distribution's sudo); a resident's membership
+in a group of the distribution lasts until the next start (UNIFIED_ROOT.md, "State: Linux privileges").
 
 **Boot order** (`kernel/main.c`, `user/sbin/init.c`):
 
@@ -122,7 +124,7 @@ short in the middle of a line is the usual damage). Blank lines are allowed.
 |------|-----------|----------------|
 | `passwd` | 7 fields; name of letters, digits, `_ - .`; numeric uid and gid; home and shell absolute | a `root` line with uid 0; no name twice |
 | `group` | 4 fields; numeric gid; members are names | at least one group; no group twice |
-| `shadow` | 2 to 9 fields; hash empty, `!...`, `*`, or `$gap$SALT$` and 64 hex digits | a `root` line; no name twice |
+| `shadow` | 2 to 9 fields; hash empty, `!...`, `*`, `$6$`/`$5$` SHA-crypt (salt and 86 or 43 characters of crypt's base-64), any other crypt(3) hash (`$y$` ...: kept, not checked), or `$gap$SALT$` and 64 hex digits | a `root` line; no name twice |
 | `hostname` | letters, digits, `-`; at most 31 (the size of `uname`'s field) | exactly one line |
 | `timezone` | starts with a letter or `<`, no spaces, at most 63 | exactly one line |
 | `network.conf`, `update.conf` | see the formats below; `#` comments | may be empty |

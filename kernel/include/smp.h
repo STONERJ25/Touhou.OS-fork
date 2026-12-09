@@ -7,8 +7,7 @@
 #define K_SMP_H
 
 #include "types.h"
-
-#define SMP_MAX_CPUS 16
+#include "percpu.h"                     /* SMP_MAX_CPUS, the per-CPU record */
 
 /* A processor entry of the MADT (ACPI 6.5 5.2.12.2 "Processor Local APIC", type 0; 5.2.12.12 "Processor Local x2APIC", type 9), in table order. */
 typedef struct {

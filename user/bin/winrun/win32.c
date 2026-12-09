@@ -20,6 +20,8 @@
 #include <utime.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <signal.h>
 #include "winrun.h"
 
 typedef int BOOL;
@@ -87,6 +89,7 @@ struct Obj;
 typedef struct TebExtra {
     struct Obj *self; uint8_t *next; int detached; void *seh_top;      /* W4: detached (modules.c), seh_top (seh.c) */
     uint64_t alt[2];                            /* windows-console: the alternate signal stack (seh.c) */
+    int crt_errno; uint32_t crt_doserrno;       /* windows-proc: msvcrt's errno and _doserrno of this thread (msvcrt.c) */
 } TebExtra;
 #define EXTRA(teb) ((TebExtra *)((teb) + TEB_SIZE))
 static uint8_t g_teb[TEB_SIZE + 4096] __attribute__((aligned(4096)));
@@ -116,13 +119,14 @@ static const char *g_image_path;
 /* The objects behind the handles. One lock (g_lock) guards the table and the state of every waitable object, and one condition variable (g_cond) is
  * broadcast whenever any of them changes: a waiter rechecks what it waits for. That is simple and correct; it wakes more threads than needed when many
  * wait on different objects, which a program with a handful of threads does not notice. */
-enum { OBJ_FILE = 1, OBJ_THREAD, OBJ_EVENT, OBJ_MUTEX, OBJ_SEMAPHORE, OBJ_DUMMY, OBJ_MAPPING };   /* windows-console: a token, a file mapping */
+enum { OBJ_FILE = 1, OBJ_THREAD, OBJ_EVENT, OBJ_MUTEX, OBJ_SEMAPHORE, OBJ_DUMMY, OBJ_MAPPING, OBJ_PROCESS };   /* windows-console: a token, a file mapping; windows-proc: a child */
 typedef struct Obj {
     int kind, refs;
     int fd;                                     /* OBJ_FILE; OBJ_MAPPING: its own descriptor of the file (-1: memory only) */
     char *path;                                 /* OBJ_FILE: the native path it was opened by (GetFinalPathNameByHandle), or NULL */
     int delete_on_close;                        /* OBJ_FILE: FILE_FLAG_DELETE_ON_CLOSE or a delete disposition: the name goes with the last handle */
     uint64_t map_size; DWORD map_prot;          /* OBJ_MAPPING */
+    int pid, exit_fd, resume_fd, terminated;    /* OBJ_PROCESS (windows-proc): the child, its exit-code pipe, the pipe that starts a suspended one */
     int signaled, manual;                       /* OBJ_EVENT; OBJ_THREAD: signaled once it ended */
     DWORD exit_code, tid; int suspended;        /* OBJ_THREAD */
     DWORD owner; int count;                     /* OBJ_MUTEX: the owning thread id and the recursion count */
@@ -142,6 +146,8 @@ int *win32_detached(uint8_t *teb) { return &EXTRA(teb)->detached; }
 void **win32_seh_top(void) { return &EXTRA(cur_teb())->seh_top; }
 uint64_t *win32_alt_stack(void) { return EXTRA(cur_teb())->alt; }
 uint32_t *win32_last_error(void) { return (uint32_t *)(cur_teb() + TEB_LAST_ERROR); }
+int *win32_crt_errno(void) { return &EXTRA(cur_teb())->crt_errno; }
+uint32_t *win32_crt_doserrno(void) { return &EXTRA(cur_teb())->crt_doserrno; }
 static void wake_all(void) { if (g_waiters) pthread_cond_broadcast(&g_cond); }
 /* waits on g_cond (g_lock held) until woken or until the absolute CLOCK_REALTIME deadline (NULL: no deadline); 1 when the deadline passed */
 static int wait_until(const struct timespec *deadline) {
@@ -171,15 +177,20 @@ static int slot_of(HANDLE h) {
 }
 /* the object of h, g_lock held; NULL for a free or an invalid handle */
 static Obj *obj_locked(HANDLE h) { int s = slot_of(h); return s < 0 ? NULL : g_obj[s]; }
+/* windows-proc: HANDLE_FLAG_INHERIT, per handle (two handles of one object may differ) */
+static unsigned char g_inherit[NHANDLES];
 /* a new handle for o (g_lock held); INVALID_HANDLE_VALUE when the table is full */
 static HANDLE new_handle_locked(Obj *o) {
-    for (int i = 3; i < NHANDLES; i++) if (!g_obj[i]) { g_obj[i] = o; return handle_of(i); }
+    for (int i = 3; i < NHANDLES; i++) if (!g_obj[i]) { g_obj[i] = o; g_inherit[i] = 0; return handle_of(i); }
     return NULL;
 }
+/* SECURITY_ATTRIBUTES' bInheritHandle (x64: nLength, the descriptor pointer, then the BOOL at +16) */
+static int sa_inherit(const void *sa) { return sa && *(const uint32_t *)((const char *)sa + 16) != 0; }
 static void put_obj_locked(Obj *o) {
     if (--o->refs > 0 || (o >= g_std && o < g_std + 3)) return;
     if ((o->kind == OBJ_FILE || o->kind == OBJ_MAPPING) && o->fd >= 0) close(o->fd);
     if (o->kind == OBJ_FILE && o->delete_on_close && o->path) unlink(o->path);
+    if (o->kind == OBJ_PROCESS) { if (o->exit_fd >= 0) close(o->exit_fd); if (o->resume_fd >= 0) close(o->resume_fd); }
     free(o->path);
     free(o);
 }
@@ -200,6 +211,7 @@ static DWORD from_errno(int e) {
     case EMFILE: case ENFILE: return ERROR_TOO_MANY_OPEN_FILES;
     case ENOMEM: return ERROR_NOT_ENOUGH_MEMORY;
     case EBADF: return ERROR_INVALID_HANDLE;
+    case EPIPE: return 232;                     /* ERROR_NO_DATA: the pipe is being closed (windows-proc) */
     default: return ERROR_INVALID_PARAMETER;
     }
 }
@@ -278,10 +290,19 @@ void *win32_new_dummy(void) {
 
 /* ---------------------------------------------------------------- W0: process, standard handles, errors */
 
+/* windows-proc: the end of the process with a Windows exit code. A native parent sees its low 8 bits; a Windows parent (CreateProcess, proc.c) gave this
+ * process a pipe (winrun --exit-fd) and reads all 32 of them from it, as GetExitCodeProcess returns them. */
+static int g_exit_fd = -1;
+void winrun_set_exit_fd(int fd) { g_exit_fd = fd; }
+void winrun_exit(uint32_t code) {
+    fflush(NULL);
+    if (g_exit_fd >= 0) { long r = write(g_exit_fd, &code, 4); (void)r; }
+    _exit((int)code);
+}
+
 static WINAPI void ExitProcess(DWORD code) {
     winrun_process_detach();                    /* W4: TLS callbacks and DllMain with DLL_PROCESS_DETACH, in the calling thread */
-    fflush(NULL);
-    _exit((int)code);
+    winrun_exit(code);
 }
 
 /* windows-console: SetStdHandle may replace the three (a C runtime's freopen of stdout does) */
@@ -344,6 +365,10 @@ static WINAPI BOOL ReadFile(HANDLE h, void *buf, DWORD n, DWORD *got, void *over
     do r = read(fd, buf, n); while (r < 0 && errno == EINTR);
     if (r < 0) { g_last_error = from_errno(errno); return FALSE; }
     if (got) *got = (DWORD)r;                  /* 0 at the end of the file, and TRUE: that is how a synchronous ReadFile reports end of file */
+    if (r == 0 && n) {                          /* windows-proc: but a pipe whose writer is gone is FALSE and ERROR_BROKEN_PIPE */
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode)) { g_last_error = 109; return FALSE; }
+    }
     return TRUE;
 }
 
@@ -546,6 +571,8 @@ static WINAPI void Sleep(DWORD ms) {
     struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000 };
     while (nanosleep(&ts, &ts) < 0 && errno == EINTR) {}
 }
+/* windows-proc: SleepEx without alertable waits (no APCs are queued here): Sleep, and 0 */
+static WINAPI DWORD SleepEx(DWORD ms, BOOL alertable) { Sleep(ms); return 0; }
 
 static WINAPI DWORD GetFileType(HANDLE h) {
     int fd = fd_of(h);
@@ -589,10 +616,21 @@ static int to_native(const char *win, char *out, size_t n, int *dev) {
 /* the Windows error of a failed native call on path: ENOENT says whether the directory or only the last name is missing */
 static DWORD path_error(int e, const char *native) { return e == ENOENT ? win_enoent(native) : from_errno(e); }
 
+/* windows-proc: the open(2) flags of a CreateFile access mask, from the generic rights and the specific ones of "File Security and Access Rights"
+ * (FILE_READ_DATA 1, FILE_WRITE_DATA 2, FILE_APPEND_DATA 4; GENERIC_ALL and FILE_ALL_ACCESS are both). A handle that may append but not write
+ * (FILE_APPEND_DATA without FILE_WRITE_DATA: Git for Windows opens its reflogs so) writes only at the end. */
+static int open_flags_of(DWORD access) {
+    int all = (access & 0x10000000u) || (access & 0x1F01FFu) == 0x1F01FFu;
+    int rd = all || (access & (GENERIC_READ | 1u));
+    int wr = all || (access & (GENERIC_WRITE | 2u));
+    int ap = !wr && (access & 4u);
+    int fl = rd && (wr || ap) ? O_RDWR : (wr || ap) ? O_WRONLY : O_RDONLY;
+    return ap ? fl | O_APPEND : fl;
+}
 /* the reserved device names (phase 2): NUL is /dev/null, CON, CONIN$ and CONOUT$ the terminal (CON is CONIN$ when it is opened only for reading), as on Windows
  * whatever standard input and output are; PRN, AUX, COMn and LPTn are not there (ERROR_FILE_NOT_FOUND, as on a Windows 11 PC without such ports) */
 static int open_device(int dev, DWORD access) {
-    int fl = (access & GENERIC_READ) && (access & GENERIC_WRITE) ? O_RDWR : (access & GENERIC_WRITE) ? O_WRONLY : O_RDONLY;
+    int fl = open_flags_of(access);
     if (dev == WDEV_CON) dev = (access & GENERIC_WRITE) ? WDEV_CONOUT : WDEV_CONIN;
     int fd = -1;
     if (dev == WDEV_NUL) fd = open("/dev/null", fl);
@@ -621,7 +659,7 @@ static WINAPI HANDLE CreateFileA(const char *wname, DWORD access, DWORD share, v
         g_last_error = ERROR_SUCCESS;
         return h;
     }
-    int fl = (access & GENERIC_READ) && (access & GENERIC_WRITE) ? O_RDWR : (access & GENERIC_WRITE) ? O_WRONLY : O_RDONLY;
+    int fl = open_flags_of(access);
     int existed = access_ok(name);
     switch (disp) {
     case CREATE_NEW: fl |= O_CREAT | O_EXCL; break;
@@ -638,6 +676,7 @@ static WINAPI HANDLE CreateFileA(const char *wname, DWORD access, DWORD share, v
     o->delete_on_close = (attrs & 0x04000000u) != 0;      /* FILE_FLAG_DELETE_ON_CLOSE */
     lock();
     HANDLE h = new_handle_locked(o);
+    if (h) g_inherit[slot_of(h)] = (unsigned char)sa_inherit(sa);
     unlock();
     if (!h) { close(fd); free(o->path); free(o); g_last_error = ERROR_TOO_MANY_OPEN_FILES; return INVALID_HANDLE_VALUE; }
     /* CREATE_ALWAYS and OPEN_ALWAYS succeed on an existing file and say so through the last error */
@@ -650,7 +689,7 @@ static WINAPI HANDLE CreateFileA(const char *wname, DWORD access, DWORD share, v
 static WINAPI BOOL CloseHandle(HANDLE h) {
     lock();
     Obj *o = obj_locked(h);
-    if (!o || o->kind > OBJ_MAPPING) { unlock(); g_last_error = ERROR_INVALID_HANDLE; return FALSE; }       /* a search handle needs FindClose */
+    if (!o || o->kind > OBJ_PROCESS) { unlock(); g_last_error = ERROR_INVALID_HANDLE; return FALSE; }       /* a search handle needs FindClose */
     g_obj[slot_of(h)] = NULL;
     put_obj_locked(o);
     unlock();
@@ -874,6 +913,25 @@ static WINAPI BOOL MoveFileExW(const WCHAR *from, const WCHAR *to, DWORD flags) 
     return r;
 }
 static WINAPI BOOL MoveFileW(const WCHAR *from, const WCHAR *to) { return MoveFileExW(from, to, 0); }
+/* windows-proc: CreateSymbolicLink answers as Windows 11 does for a user who lacks the privilege (no Developer Mode, as on the development PC):
+ * ERROR_PRIVILEGE_NOT_HELD. Git's init tries one and then writes core.symlinks = false, as it does there. */
+static WINAPI uint8_t CreateSymbolicLinkW(const WCHAR *link, const WCHAR *target, DWORD flags) { g_last_error = 1314; return 0; }
+static WINAPI uint8_t CreateSymbolicLinkA(const char *link, const char *target, DWORD flags) { g_last_error = 1314; return 0; }
+/* CreateHardLink is link(2), as NTFS has hard links: an existing new name is ERROR_ALREADY_EXISTS, another volume ERROR_NOT_SAME_DEVICE */
+static WINAPI BOOL CreateHardLinkA(const char *wnew, const char *wold, void *sa) {
+    char n[1024], o[1024];
+    if (!wnew || !wold) { g_last_error = ERROR_INVALID_PARAMETER; return FALSE; }
+    if (to_native(wnew, n, sizeof n, NULL) || to_native(wold, o, sizeof o, NULL)) return FALSE;
+    if (link(o, n) < 0) { g_last_error = errno == EEXIST ? ERROR_ALREADY_EXISTS : errno == EXDEV ? 17 : path_error(errno, o); return FALSE; }
+    return TRUE;
+}
+static WINAPI BOOL CreateHardLinkW(const WCHAR *wnew, const WCHAR *wold, void *sa) {
+    char *a = utf8_of(wnew), *b = utf8_of(wold);
+    BOOL r = a && b ? CreateHardLinkA(a, b, sa) : (g_last_error = ERROR_INVALID_PARAMETER, FALSE);
+    free(a);
+    free(b);
+    return r;
+}
 
 /* GetWindowsDirectory and GetSystemDirectory (phase 2): C:\Windows and C:\Windows\system32, spelt as Windows 11 spells them */
 static DWORD copy_out(const char *s, char *buf, DWORD size) {
@@ -1059,6 +1117,12 @@ static WINAPI void ExitThread(DWORD code) { thread_finish(code); }
 static WINAPI DWORD ResumeThread(HANDLE h) {
     lock();
     Obj *o = obj_locked(h);
+    if (o && o->kind == OBJ_PROCESS) {           /* windows-proc: the thread handle of a child made with CREATE_SUSPENDED: it may exec now */
+        DWORD prev = o->resume_fd >= 0;
+        if (o->resume_fd >= 0) { long r = write(o->resume_fd, "g", 1); (void)r; close(o->resume_fd); o->resume_fd = -1; }
+        unlock();
+        return prev;
+    }
     if (!o || o->kind != OBJ_THREAD) { unlock(); g_last_error = ERROR_INVALID_HANDLE; return (DWORD)-1; }
     DWORD prev = (DWORD)o->suspended;          /* the previous suspend count: 1 or 0 here */
     o->suspended = 0;
@@ -1103,6 +1167,7 @@ static WINAPI BOOL DuplicateHandle(HANDLE sp, HANDLE src, HANDLE dp, HANDLE *dst
     if (!o) { unlock(); g_last_error = src == (HANDLE)(intptr_t)-2 ? ERROR_NOT_SUPPORTED : ERROR_INVALID_HANDLE; return FALSE; }
     HANDLE h = new_handle_locked(o);
     if (!h) { unlock(); g_last_error = ERROR_TOO_MANY_OPEN_FILES; return FALSE; }
+    g_inherit[slot_of(h)] = inherit != 0;
     o->refs++;
     if ((options & 1) && src != (HANDLE)(intptr_t)-2) { g_obj[slot_of(src)] = NULL; put_obj_locked(o); }
     unlock();
@@ -1177,7 +1242,7 @@ static WINAPI BOOL ReleaseSemaphore(HANDLE h, int32_t n, int32_t *prev) {
 /* g_lock held: can thread me take o now, and taking it (an auto-reset event resets, a mutex gains its owner, a semaphore counts down) */
 static int ready(const Obj *o, DWORD me) {
     switch (o->kind) {
-    case OBJ_THREAD: case OBJ_EVENT: return o->signaled;
+    case OBJ_THREAD: case OBJ_EVENT: case OBJ_PROCESS: return o->signaled;
     case OBJ_MUTEX: return !o->count || o->owner == me;
     case OBJ_SEMAPHORE: return o->sem > 0;
     }
@@ -1200,7 +1265,7 @@ static WINAPI DWORD WaitForMultipleObjects(DWORD n, HANDLE *hs, BOOL all, DWORD 
     lock();
     for (DWORD i = 0; i < n; i++) {
         o[i] = hs[i] == (HANDLE)(intptr_t)-2 ? EXTRA(teb)->self : obj_locked(hs[i]);
-        if (!o[i] || o[i]->kind == OBJ_FILE || o[i]->kind > OBJ_SEMAPHORE) { unlock(); g_last_error = ERROR_INVALID_HANDLE; return WAIT_FAILED; }
+        if (!o[i] || o[i]->kind == OBJ_FILE || (o[i]->kind > OBJ_SEMAPHORE && o[i]->kind != OBJ_PROCESS)) { unlock(); g_last_error = ERROR_INVALID_HANDLE; return WAIT_FAILED; }
         for (DWORD k = 0; k < i && all; k++)
             if (o[k] == o[i]) { unlock(); g_last_error = ERROR_INVALID_PARAMETER; return WAIT_FAILED; }    /* the same object twice in a wait-all */
     }
@@ -1694,6 +1759,101 @@ static WINAPI BOOL GetFileInformationByHandle(HANDLE h, uint8_t *info) {
     file_put(o);
     return TRUE;
 }
+/* windows-proc: NtQueryObject (ntdll). ObjectBasicInformation (0: OBJECT_BASIC_INFORMATION, 56 bytes, one handle), ObjectNameInformation (1: a
+ * UNICODE_STRING and the name after it: a pipe is \Device\NamedPipe\ with nothing after it, as an anonymous pipe has no name of its own; a file
+ * \Device\HarddiskVolume1 and its path without the drive; anything else no name) and ObjectTypeInformation (2: the type's name as the first
+ * field, File, Event, Mutant, Semaphore, Thread, Process, Section or Token; 104 bytes). Git for Windows asks the name of each pipe on its standard
+ * handles, when none of them is a console, to recognise an MSYS2 terminal. */
+static WINAPI uint32_t NtQueryObject(HANDLE h, int cls, uint8_t *info, uint32_t len, uint32_t *ret) {
+    lock();
+    Obj *o = obj_locked(h);
+    int kind = o ? o->kind : 0, fd = o && o->kind == OBJ_FILE ? o->fd : -1;
+    char path[1024] = "";
+    if (o && o->path) snprintf(path, sizeof path, "%s", o->path);
+    unlock();
+    if (!kind) return 0xC0000008u;              /* STATUS_INVALID_HANDLE */
+    char name[1200] = "";
+    uint32_t fixed;
+    if (cls == 0) fixed = 56;
+    else if (cls == 1) {
+        fixed = 16;
+        struct stat st;
+        if (fd >= 0 && fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode)) snprintf(name, sizeof name, "\\Device\\NamedPipe\\");
+        else if (path[0] == '/') {
+            char w[1100];
+            native_to_win(path, w, sizeof w);
+            snprintf(name, sizeof name, "\\Device\\HarddiskVolume1%s", w[1] == ':' ? w + 2 : w);
+        }
+    } else if (cls == 2) {
+        fixed = 104;
+        static const char *types[] = { [OBJ_FILE] = "File", [OBJ_THREAD] = "Thread", [OBJ_EVENT] = "Event", [OBJ_MUTEX] = "Mutant",
+                                       [OBJ_SEMAPHORE] = "Semaphore", [OBJ_DUMMY] = "Token", [OBJ_MAPPING] = "Section", [OBJ_PROCESS] = "Process" };
+        snprintf(name, sizeof name, "%s", kind <= OBJ_PROCESS && types[kind] ? types[kind] : "File");
+    } else return 0xC0000003u;                  /* STATUS_INVALID_INFO_CLASS */
+    size_t units = strlen(name);                /* (ASCII here) */
+    uint32_t need = fixed + (cls ? (uint32_t)(units + 1) * 2 : 0);
+    if (ret) *ret = need;
+    if (!info || len < need) return 0xC0000004u;    /* STATUS_INFO_LENGTH_MISMATCH */
+    memset(info, 0, fixed);
+    if (cls == 0) { *(uint32_t *)(info + 8) = 1; *(uint32_t *)(info + 12) = 1; }    /* HandleCount, PointerCount */
+    else {
+        uint16_t *s = (uint16_t *)(info + fixed);
+        for (size_t i = 0; i <= units; i++) s[i] = (uint8_t)name[i];
+        *(uint16_t *)info = (uint16_t)(units * 2);                                  /* UNICODE_STRING: Length, MaximumLength, Buffer */
+        *(uint16_t *)(info + 2) = (uint16_t)(units * 2 + 2);
+        *(uint16_t **)(info + 8) = s;
+    }
+    return 0;
+}
+const Win32Export win32_ntdll[] = { { "NtQueryObject", (void *)NtQueryObject }, { NULL, NULL } };
+/* windows-proc: DeviceIoControl. No device here takes control codes and the file systems have no reparse points: FSCTL_GET_REPARSE_POINT (0x900A8) is
+ * ERROR_NOT_A_REPARSE_POINT (Git for Windows' readlink asks it of every file it is about to lock, to follow a symbolic link), any other code
+ * ERROR_INVALID_FUNCTION, as Windows answers for a code that the device or file system does not support. */
+static WINAPI BOOL DeviceIoControl(HANDLE h, DWORD code, void *in, DWORD inlen, void *out, DWORD outlen, DWORD *ret, void *ov) {
+    if (ret) *ret = 0;
+    lock();
+    Obj *o = obj_locked(h);
+    unlock();
+    if (!o) { g_last_error = ERROR_INVALID_HANDLE; return FALSE; }
+    g_last_error = code == 0x900A8 ? 4390 : 1;
+    return FALSE;
+}
+/* windows-proc: GetFileInformationByHandleEx for the classes that fstat answers: FileBasicInfo (0: the four times and the attributes, 40 bytes),
+ * FileStandardInfo (1: the allocation and the size, the links, not being deleted, a directory or not; 24 bytes), FileAttributeTagInfo (9: the attributes
+ * and no reparse tag) and FileIdInfo (18: the volume serial of GetFileInformationByHandle and the inode as a 128-bit id). Other classes are
+ * ERROR_INVALID_PARAMETER; a buffer too small is ERROR_BAD_LENGTH. */
+static WINAPI BOOL GetFileInformationByHandleEx(HANDLE h, int cls, uint8_t *info, DWORD size) {
+    static const DWORD need[] = { [0] = 40, [1] = 24, [9] = 8, [18] = 24 };
+    if (cls < 0 || cls > 18 || !need[cls]) { g_last_error = ERROR_INVALID_PARAMETER; return FALSE; }
+    if (!info || size < need[cls]) { g_last_error = 24; return FALSE; }      /* ERROR_BAD_LENGTH */
+    Obj *o = file_obj(h);
+    struct stat st;
+    if (!o) return FALSE;
+    if (fstat(o->fd, &st) < 0) { file_put(o); g_last_error = ERROR_INVALID_HANDLE; return FALSE; }
+    DWORD attrs = attributes_of(&st, o->path ? o->path : "");
+    file_put(o);
+    memset(info, 0, need[cls]);
+    switch (cls) {
+    case 0:
+        PUT64(info, 0, ft_of(st.st_mtime)); PUT64(info, 8, ft_of(st.st_atime)); PUT64(info, 16, ft_of(st.st_mtime)); PUT64(info, 24, ft_of(st.st_ctime));
+        *(DWORD *)(info + 32) = attrs;
+        break;
+    case 1:
+        PUT64(info, 0, ((uint64_t)st.st_size + 4095) & ~4095ull);
+        PUT64(info, 8, (uint64_t)st.st_size);
+        *(DWORD *)(info + 16) = (DWORD)st.st_nlink;
+        info[21] = S_ISDIR(st.st_mode) ? 1 : 0;
+        break;
+    case 9:
+        *(DWORD *)info = attrs;
+        break;
+    case 18:
+        PUT64(info, 0, 0x70756F53);
+        PUT64(info, 8, (uint64_t)st.st_ino);
+        break;
+    }
+    return TRUE;
+}
 /* SetFileInformationByHandle (the classes of FILE_INFO_BY_HANDLE_CLASS a program uses to finish writing a file): FileBasicInfo (0: the times, read-only),
  * FileRenameInfo (3) and FileRenameInfoEx (22: replace if it exists, POSIX semantics) rename the open file, FileDispositionInfo (4) and
  * FileDispositionInfoEx (21) delete it when the last handle closes (at once with FILE_DISPOSITION_FLAG_POSIX_SEMANTICS), FileAllocationInfo (5) is
@@ -2088,6 +2248,219 @@ static WINAPI DWORD SearchPathW(const WCHAR *path, const WCHAR *file, const WCHA
     return len;
 }
 
+/* ---------------------------------------------------------------- windows-proc: the objects behind CreateProcess (proc.c makes the child) */
+
+/* the descriptor behind a file handle (or -1), and a new file handle owning a descriptor (NULL when the table is full; the descriptor is then closed) */
+int win32_fd(void *h) { return fd_of(h); }
+
+/* windows-proc: inherited handles. SetHandleInformation and GetHandleInformation keep HANDLE_FLAG_INHERIT per handle; CreateProcess with bInheritHandles
+ * passes every inheritable file handle (proc.c: the descriptor stays open in the child, and the child's winrun is told "handle:descriptor" pairs in
+ * WINRUN_HANDLES), and the child's winrun puts each at the same handle number (win32_adopt_handles) before the program runs. Waitable objects stay in their
+ * process: winrun keeps them in memory. */
+static WINAPI BOOL SetHandleInformation(HANDLE h, DWORD mask, DWORD flags) {
+    lock();
+    int s = slot_of(h);
+    if (s < 0 || !g_obj[s]) { unlock(); g_last_error = ERROR_INVALID_HANDLE; return FALSE; }
+    if (mask & 1) g_inherit[s] = (flags & 1) != 0;
+    unlock();
+    return TRUE;
+}
+static WINAPI BOOL GetHandleInformation(HANDLE h, DWORD *flags) {
+    lock();
+    int s = slot_of(h);
+    if (s < 0 || !g_obj[s]) { unlock(); g_last_error = ERROR_INVALID_HANDLE; return FALSE; }
+    if (flags) *flags = g_inherit[s];
+    unlock();
+    return TRUE;
+}
+void win32_set_inherit(void *h, int on) { lock(); int s = slot_of(h); if (s >= 0) g_inherit[s] = on != 0; unlock(); }
+int win32_inherit_list(uint32_t *hv, int *fds, int max) {
+    int n = 0;
+    lock();
+    for (int s = 3; s < NHANDLES && n < max; s++)
+        if (g_obj[s] && g_inherit[s] && g_obj[s]->kind == OBJ_FILE && g_obj[s]->fd >= 0) { hv[n] = (uint32_t)(uintptr_t)handle_of(s); fds[n] = g_obj[s]->fd; n++; }
+    unlock();
+    return n;
+}
+void win32_adopt_handles(const char *spec) {
+    for (const char *p = spec; *p; ) {
+        char *e;
+        unsigned long hv = strtoul(p, &e, 16);
+        if (*e != ':') break;
+        long fd = strtol(e + 1, &e, 10);
+        int s = slot_of((HANDLE)(uintptr_t)hv);
+        if (s >= 3 && fd >= 0) {
+            Obj *o = calloc(1, sizeof *o);
+            if (o) {
+                o->kind = OBJ_FILE; o->refs = 1; o->fd = (int)fd;
+                lock();
+                if (!g_obj[s]) { g_obj[s] = o; g_inherit[s] = 1; o = NULL; }
+                unlock();
+                free(o);
+            }
+        }
+        if (*e != ',') break;
+        p = e + 1;
+    }
+}
+static WINAPI BOOL CloseHandle(HANDLE h);
+int win32_close(void *h) { return CloseHandle(h); }
+void win32_program_dir(char *out, size_t n) {
+    native_to_win(g_image_path ? g_image_path : "/", out, n);
+    char *s = strrchr(out, '\\');
+    if (s && s > out + 2) *s = 0;
+    else if (s) s[1] = 0;
+}
+void *win32_file_handle(int fd) {
+    Obj *o = calloc(1, sizeof *o);
+    if (!o) { close(fd); g_last_error = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+    o->kind = OBJ_FILE; o->refs = 1; o->fd = fd;
+    lock();
+    HANDLE h = new_handle_locked(o);
+    unlock();
+    if (!h) { close(fd); free(o); g_last_error = ERROR_TOO_MANY_OPEN_FILES; }
+    return h;
+}
+/* the descriptor of a standard handle as SetStdHandle left it (0 input, 1 output, 2 error), or -1 */
+int win32_std_fd(int which) { return fd_of(g_stdh[which]); }
+
+/* The child's object: signaled when it ends. A native thread of winrun's own waits for the child (waitpid) and then takes the exit code from the pipe
+ * the child's winrun wrote it to (all 32 bits), or from the native status (8 bits; a native child, or one that died before it could write). */
+static void *reaper(void *arg) {
+    Obj *o = arg;
+    int st = 0;
+    while (waitpid(o->pid, &st, 0) < 0 && errno == EINTR) {}
+    uint32_t code = 0;
+    long r = o->exit_fd >= 0 ? read(o->exit_fd, &code, 4) : 0;
+    lock();
+    if (o->terminated) code = o->exit_code;                         /* TerminateProcess said what the code is */
+    else if (r != 4) {
+        if ((st & 0x7F) == 0) code = (uint32_t)(st >> 8 & 0xFF);       /* exited */
+        else code = 0xC000013Au;                                    /* a native signal: STATUS_CONTROL_C_EXIT, the nearest Windows has */
+    }
+    o->exit_code = code;
+    o->signaled = 1;
+    wake_all();
+    put_obj_locked(o);
+    unlock();
+    return NULL;
+}
+/* a process handle for a child that fork made; the thread handle is a second handle to the same object (waiting on it waits for the process; ResumeThread
+ * on it starts a suspended child). 0 when the table or memory is full (the child is then killed). */
+int win32_process_new(int pid, int exit_fd, int resume_fd, void **hproc, void **hthread) {
+    Obj *o = calloc(1, sizeof *o);
+    if (!o) goto fail;
+    o->kind = OBJ_PROCESS; o->refs = 3; o->fd = -1; o->pid = pid; o->exit_fd = exit_fd; o->resume_fd = resume_fd; o->tid = (DWORD)pid;
+    lock();
+    HANDLE hp = new_handle_locked(o), ht = hp ? new_handle_locked(o) : NULL;
+    if (!ht) { if (hp) g_obj[slot_of(hp)] = NULL; unlock(); free(o); goto fail; }
+    unlock();
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&a, 32 * 1024);
+    pthread_t t;
+    if (pthread_create(&t, &a, reaper, o)) {                       /* no reaper, nobody would ever signal it: the child goes, and so does the object */
+        lock();
+        g_obj[slot_of(hp)] = NULL;
+        g_obj[slot_of(ht)] = NULL;
+        unlock();
+        free(o);
+        goto fail;
+    }
+    *hproc = hp; *hthread = ht;
+    return 1;
+fail:
+    kill(pid, SIGKILL);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    if (exit_fd >= 0) close(exit_fd);
+    if (resume_fd >= 0) close(resume_fd);
+    g_last_error = ERROR_NOT_ENOUGH_MEMORY;
+    return 0;
+}
+#define STILL_ACTIVE_CODE 259
+static WINAPI BOOL GetExitCodeProcess(HANDLE h, DWORD *code) {
+    if (h == (HANDLE)(intptr_t)-1) { if (code) *code = STILL_ACTIVE_CODE; return TRUE; }
+    lock();
+    Obj *o = obj_locked(h);
+    if (!o || o->kind != OBJ_PROCESS) { unlock(); g_last_error = ERROR_INVALID_HANDLE; return FALSE; }
+    if (code) *code = o->signaled ? o->exit_code : STILL_ACTIVE_CODE;
+    unlock();
+    return TRUE;
+}
+static WINAPI DWORD GetProcessId(HANDLE h) {
+    if (h == (HANDLE)(intptr_t)-1) return (DWORD)getpid();
+    lock();
+    Obj *o = obj_locked(h);
+    DWORD pid = o && o->kind == OBJ_PROCESS ? (DWORD)o->pid : 0;
+    unlock();
+    if (!pid) g_last_error = ERROR_INVALID_HANDLE;
+    return pid;
+}
+/* TerminateProcess: the calling process ends at once (no DLL_PROCESS_DETACH, as Microsoft documents); a child is killed and its exit code is the one given */
+/* windows-proc: OpenProcess. A process this one started (CreateProcess) gets one more handle to its process object, so that waiting on it and its exit code
+ * work as on the first handle (Git for Windows' waitpid opens its child by the id). Another process that exists gets a process object of its own that stays
+ * running (STILL_ACTIVE: only children can be waited for here); an id that names no process is ERROR_INVALID_PARAMETER, as on Windows. */
+static WINAPI HANDLE OpenProcess(DWORD access, BOOL inherit, DWORD pid) {
+    lock();
+    for (int s = 3; s < NHANDLES; s++) {
+        Obj *o = g_obj[s];
+        if (!o || o->kind != OBJ_PROCESS || o->pid != (int)pid) continue;
+        HANDLE h = new_handle_locked(o);
+        if (h) { o->refs++; g_inherit[slot_of(h)] = inherit != 0; }
+        unlock();
+        if (!h) g_last_error = ERROR_TOO_MANY_OPEN_FILES;
+        return h;
+    }
+    unlock();
+    if (!pid || (kill((int)pid, 0) < 0 && errno == ESRCH)) { g_last_error = ERROR_INVALID_PARAMETER; return NULL; }
+    Obj *o = calloc(1, sizeof *o);
+    if (!o) { g_last_error = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+    o->kind = OBJ_PROCESS; o->refs = 1; o->fd = -1; o->pid = (int)pid; o->exit_fd = -1; o->resume_fd = -1; o->tid = pid;
+    lock();
+    HANDLE h = new_handle_locked(o);
+    if (h) g_inherit[slot_of(h)] = inherit != 0;
+    unlock();
+    if (!h) { free(o); g_last_error = ERROR_TOO_MANY_OPEN_FILES; }
+    return h;
+}
+static WINAPI BOOL TerminateProcess(HANDLE h, DWORD code) {
+    if (h == (HANDLE)(intptr_t)-1) winrun_exit(code);
+    lock();
+    Obj *o = obj_locked(h);
+    if (!o || o->kind != OBJ_PROCESS) { unlock(); g_last_error = ERROR_INVALID_HANDLE; return FALSE; }
+    if (!o->signaled && !o->terminated) {
+        o->terminated = 1;
+        o->exit_code = code;
+        if (o->resume_fd >= 0) { close(o->resume_fd); o->resume_fd = -1; }
+        kill(o->pid, SIGKILL);
+    }
+    unlock();
+    return TRUE;
+}
+/* the process id behind a handle, for TerminateJobObject (proc.c); 0 for anything else or an ended child */
+/* windows-proc: msvcrt's _spawn and _cwait: the end of a process and its exit code; 0, or -1 for a handle that is not a process */
+int win32_wait_process(void *h, uint32_t *code) {
+    lock();
+    Obj *o = obj_locked(h);
+    int ok = o && o->kind == OBJ_PROCESS;
+    unlock();
+    if (!ok) { g_last_error = ERROR_INVALID_HANDLE; return -1; }
+    WaitForSingleObject(h, 0xFFFFFFFFu);
+    DWORD c = 0;
+    GetExitCodeProcess(h, &c);
+    *code = c;
+    return 0;
+}
+int win32_process_pid(void *h) {
+    lock();
+    Obj *o = obj_locked(h);
+    int pid = o && o->kind == OBJ_PROCESS && !o->signaled ? o->pid : 0;
+    unlock();
+    return pid;
+}
+int win32_terminate(void *h, uint32_t code) { return TerminateProcess(h, code); }
+
 /* ---------------------------------------------------------------- W3: process start-up information, environment block, system queries, time */
 
 /* STARTUPINFOA/W (104 bytes on x64): cb, then everything zero: no STARTF_ flags, so the standard handles come from GetStdHandle. */
@@ -2122,6 +2495,41 @@ static WINAPI void GetSystemInfo(uint8_t *si) {
     *(uint16_t *)(si + 44) = 6;
 }
 static WINAPI void GetNativeSystemInfo(uint8_t *si) { GetSystemInfo(si); }
+/* windows-proc: GetLogicalProcessorInformationEx, the one processor GetSystemInfo reports, in the layouts of Microsoft Learn's
+ * SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX: a core and a package (PROCESSOR_RELATIONSHIP: GroupCount 1, the GROUP_AFFINITY at +24 with mask 1; 48 bytes),
+ * a NUMA node (node 0, the same affinity; 48 bytes) and a group (GROUP_RELATIONSHIP: one group of one processor, mask 1; 80 bytes). RelationAll gives
+ * all four, RelationCache none. A buffer too small is ERROR_INSUFFICIENT_BUFFER with the length needed. (Git's online_cpus asks it.) */
+static void lpi_entry(uint8_t *e, DWORD rel) {
+    DWORD size = rel == 4 ? 80 : 48;
+    memset(e, 0, size);
+    *(DWORD *)e = rel;
+    *(DWORD *)(e + 4) = size;
+    uint8_t *u = e + 8;
+    if (rel == 4) {                             /* GROUP_RELATIONSHIP: MaximumGroupCount, ActiveGroupCount, PROCESSOR_GROUP_INFO at +24 */
+        *(uint16_t *)u = 1;
+        *(uint16_t *)(u + 2) = 1;
+        u[24] = 1;                              /* MaximumProcessorCount */
+        u[25] = 1;                              /* ActiveProcessorCount */
+        PUT64(u, 24 + 40, 1);                   /* ActiveProcessorMask */
+    } else {                                    /* PROCESSOR_RELATIONSHIP (core 0, package 3) or NUMA_NODE_RELATIONSHIP (1): GroupCount at +22, GroupMask at +24 */
+        *(uint16_t *)(u + 22) = 1;
+        PUT64(u, 24, 1);                        /* GROUP_AFFINITY.Mask; Group 0 */
+    }
+}
+static WINAPI BOOL GetLogicalProcessorInformationEx(DWORD rel, uint8_t *buf, DWORD *len) {
+    DWORD rels[4], n = 0;
+    if (!len) { g_last_error = ERROR_INVALID_PARAMETER; return FALSE; }
+    if (rel == 0xFFFF) { rels[n++] = 0; rels[n++] = 1; rels[n++] = 3; rels[n++] = 4; }
+    else if (rel == 0 || rel == 1 || rel == 3 || rel == 4) rels[n++] = rel;
+    else if (rel > 7) { g_last_error = ERROR_INVALID_PARAMETER; return FALSE; }
+    DWORD need = 0;
+    for (DWORD i = 0; i < n; i++) need += rels[i] == 4 ? 80 : 48;
+    if (!buf || *len < need) { *len = need; g_last_error = ERROR_INSUFFICIENT_BUFFER; return FALSE; }
+    DWORD o = 0;
+    for (DWORD i = 0; i < n; i++) { lpi_entry(buf + o, rels[i]); o += rels[i] == 4 ? 80 : 48; }
+    *len = need;
+    return TRUE;
+}
 
 /* GlobalMemoryStatusEx: MEMORYSTATUSEX (64 bytes, dwLength must say so) from the kernel's own counts (gap_sysinfo); no page file, so its numbers are
  * the physical ones; the virtual range is the 128 TiB lower half. */
@@ -2156,7 +2564,7 @@ static const Win32Export kernel32[] = {
     E(GetCommandLineA), E(GetCommandLineW),
     E(GetProcessHeap), E(HeapAlloc), E(HeapFree), E(HeapReAlloc), E(HeapSize), E(VirtualAlloc), E(VirtualFree),
     E(GetEnvironmentVariableA), E(lstrlenA), E(GetTickCount), E(GetTickCount64), E(QueryPerformanceCounter), E(QueryPerformanceFrequency),
-    E(GetCurrentProcessId), E(Sleep), E(GetFileType), E(GetConsoleMode), E(SetConsoleMode),
+    E(GetCurrentProcessId), E(Sleep), E(SleepEx), E(GetLogicalProcessorInformationEx), E(GetFileType), E(GetConsoleMode), E(SetConsoleMode),
     E(CreateFileA), E(CloseHandle), E(GetFileSize),
     E(TlsAlloc), E(TlsFree), E(TlsGetValue), E(TlsSetValue), E(GetCurrentThreadId), E(GetCurrentProcess), E(GetCurrentThread), E(IsDebuggerPresent),
     E(InitializeCriticalSection), E(InitializeCriticalSectionAndSpinCount), E(EnterCriticalSection), E(TryEnterCriticalSection), E(LeaveCriticalSection),
@@ -2178,25 +2586,33 @@ static const Win32Export kernel32[] = {
     E(GetSystemInfo), E(GetNativeSystemInfo), E(GlobalMemoryStatusEx), E(GetSystemTime), E(GetLocalTime),
     /* phase 2 of the unified root: the Windows view */
     E(SetCurrentDirectoryA), E(SetCurrentDirectoryW), E(GetWindowsDirectoryA), E(GetWindowsDirectoryW), E(GetSystemDirectoryA), E(GetSystemDirectoryW),
-    E(GetEnvironmentVariableW), E(MoveFileA), E(MoveFileW), E(MoveFileExA), E(MoveFileExW),
+    E(GetEnvironmentVariableW), E(MoveFileA), E(MoveFileW), E(MoveFileExA), E(MoveFileExW), E(CreateSymbolicLinkW), E(CreateSymbolicLinkA), E(CreateHardLinkW), E(CreateHardLinkA),
     /* windows-console: programs built by someone else */
-    E(SetStdHandle), E(FindFirstFileExA), E(FindFirstFileExW), E(GetFileSizeEx), E(SetEndOfFile), E(GetFileInformationByHandle),
+    E(SetStdHandle), E(FindFirstFileExA), E(FindFirstFileExW), E(GetFileSizeEx), E(SetEndOfFile), E(GetFileInformationByHandle), E(GetFileInformationByHandleEx), E(DeviceIoControl),
     E(GetFileAttributesExA), E(GetFileAttributesExW), E(GetFinalPathNameByHandleA), E(GetFinalPathNameByHandleW), E(SetFileTime),
     E(GetTempFileNameA), E(GetTempFileNameW), E(ReadConsoleA), E(ReadConsoleW), E(GetConsoleScreenBufferInfo), E(SetConsoleTextAttribute),
     E(VirtualProtect), E(VirtualQuery), E(CreateFileMappingA), E(CreateFileMappingW), E(MapViewOfFile), E(MapViewOfFileEx), E(FlushViewOfFile),
     E(UnmapViewOfFile), E(SearchPathA), E(SearchPathW), E(SetFileInformationByHandle), E(SetFileAttributesA), E(SetFileAttributesW), E(FlushInstructionCache),
     { "GetSystemTimePreciseAsFileTime", (void *)GetSystemTimeAsFileTime }, { "GetTempPath2A", (void *)GetTempPathA },
     { "GetTempPath2W", (void *)GetTempPathW },
+    /* windows-proc: the children CreateProcess makes (proc.c) */
+    E(GetExitCodeProcess), E(GetProcessId), E(TerminateProcess), E(SetHandleInformation), E(GetHandleInformation), E(OpenProcess),
     { NULL, NULL },
 };
 
 const Win32Dll win32_dlls[] = {
-    { "kernel32.dll", kernel32, seh_kernel32, modules_kernel32, crt_kernel32 },  /* W4: exceptions (seh.c), modules (modules.c); the C runtime's calls (crt.c) */
-    { "ntdll.dll", seh_ntdll, ntdll_more, NULL, NULL },         /* W4: the exception-handling calls, __C_specific_handler */
-    { "shell32.dll", shell32_exports, NULL, NULL, NULL },       /* phase 2: the known folders (paths.c) */
-    { "ole32.dll", ole32_exports, NULL, NULL, NULL },           /* phase 2: the memory SHGetKnownFolderPath hands out */
-    { "advapi32.dll", advapi32_exports, NULL, NULL, NULL },     /* windows-console: what the LLVM tools ask of it (crt.c) */
-    { NULL, NULL, NULL, NULL, NULL },
+    { "kernel32.dll", kernel32, seh_kernel32, modules_kernel32, crt_kernel32, proc_kernel32 },   /* W4: exceptions (seh.c), modules (modules.c); the
+                                                                         * C runtime's calls (crt.c); windows-proc: other processes (proc.c) */
+    { "ntdll.dll", seh_ntdll, ntdll_more, win32_ntdll, NULL, NULL },         /* W4: the exception-handling calls, __C_specific_handler */
+    { "shell32.dll", shell32_exports, NULL, NULL, NULL, NULL },       /* phase 2: the known folders (paths.c) */
+    { "ole32.dll", ole32_exports, NULL, NULL, NULL, NULL },           /* phase 2: the memory SHGetKnownFolderPath hands out */
+    { "advapi32.dll", advapi32_exports, security_advapi32, NULL, NULL, NULL },     /* windows-console: what the LLVM tools ask of it (crt.c);
+                                                                         * windows-proc: SIDs and a file's owner (security.c) */
+    { "msvcrt.dll", msvcrt_exports, NULL, NULL, NULL, NULL },         /* windows-proc: the C runtime of MinGW programs (msvcrt.c) */
+    { "user32.dll", user32_exports, NULL, NULL, NULL, NULL },         /* windows-proc: what console programs import of it (console.c) */
+    { "ws2_32.dll", ws2_32_exports, NULL, NULL, NULL, NULL },         /* windows-proc: the start of Windows Sockets (console.c) */
+    { "crypt32.dll", crypt32_exports, NULL, NULL, NULL, NULL },       /* windows-proc: no certificate store (console.c) */
+    { NULL, NULL, NULL, NULL, NULL, NULL },
 };
 
 /* windows-console: the API sets. A name like api-ms-win-core-synch-l1-2-0.dll is a contract that Windows resolves to the DLL implementing it, kernel32's
@@ -2211,8 +2627,9 @@ const Win32Dll *win32_dll_named(const char *name) {
 }
 
 void *win32_builtin(const Win32Dll *dll, const char *name) {
-    const Win32Export *lists[4] = { dll->exports, dll->more, dll->more2, dll->more3 };
-    for (int i = 0; i < 4; i++)
+    if (dll->exports == msvcrt_exports) { void *p = winrun_msvcrt_special(name); if (p) return p; }     /* windows-proc: seh.c's handler */
+    const Win32Export *lists[5] = { dll->exports, dll->more, dll->more2, dll->more3, dll->more4 };
+    for (int i = 0; i < 5; i++)
         for (const Win32Export *e = lists[i]; e && e->name; e++) if (!strcmp(e->name, name)) return e->fn;
     return NULL;
 }

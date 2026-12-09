@@ -490,7 +490,8 @@ before it builds the volume. Nothing was downloaded; everything comes from the U
      personality, so the ids stay the caller's and `AT_SECURE` is 0. TouhouOS's own set-id programs (`eiki`/`sudo`, `su`, `passwd`, `pwcheck`) are native and
      stay as they are. The file keeps its mode (`stat` says 6755). Tested by `linux_apt_dpkg`: `/usr/bin/suid-probe` (WSL's `id`, setuid and setgid root), run
      by `daemon` through the native `sudo -u`, prints `uid=1(daemon) gid=1(daemon) groups=1(daemon)`. Phase 4 lifts this once the credential calls of the
-     distribution's `su`, `sudo` and `passwd` are tested.
+     distribution's `su`, `sudo` and `passwd` are tested. **Lifted on 2026-12-08** ("State: Linux privileges" at the end): both personalities honour the bits,
+     a native program's only on the root tmpfs, where the initrd puts TouhouOS's own (F12 of the phase 4 review).
   5. **Signed repositories and the network.** Only a `[trusted=yes]` `file:` source was used. A mirror needs apt's `http` method (not in this root), `gpgv` with
      Ubuntu's archive keyring (`/usr/share/keyrings`, `/etc/apt/trusted.gpg.d`), the CA certificates for `https`, and memory: the indexes of `main` and `universe`
      are tens of MB, parsed into `/var/lib/apt/lists` and apt's caches.
@@ -520,7 +521,8 @@ before it builds the volume. Nothing was downloaded; everything comes from the U
   a disk without a partition table) whose GPT entry has the type "Linux filesystem data" (`0FC63DAF-...`) **and** the name `OUTSIDEWORLD`, holding an ext4
   filesystem whose own label is `OUTSIDEWORLD` (`kernel/fs/mountpolicy.c`, `storage_mount_outside_world`). Two markers in two places, the partition table and the
   filesystem: a Linux partition of another system on the owner's disks never matches unless someone named both, and the block layer already reads both without
-  writing (`BlockDev.label`, `fstype`, `fslabel`). The first one found is used and a second is named in a line; `nooutsideworld` on the kernel command line skips
+  writing (`BlockDev.label`, `fstype`, `fslabel`). The first one found is used and a second is named in a line (since 2026-12-08 neither of two is used unless
+  `outsideworld=GUID` names one: "State: after the review of phase 4"); `nooutsideworld` on the kernel command line skips
   it. The name is the Linux personality's own in the kernel log ("Outside World": the distribution comes from outside Gensokyo), with the shape of HUMANVILLAGE,
   the people's volume; both fit a GPT name and an ext4 label (16 bytes). It is mounted on `/OutsideWorld`, a thematic name, since the mount point is TouhouOS's.
 * **The boot order.** The signed initrd stays the base: the kernel lays out the RAM root, mounts HUMANVILLAGE, runs the initcalls (which register ext4), and then,
@@ -620,7 +622,8 @@ remedy if it hurts); the three VFS differences the guest runs found (EXT4.md, "S
 * **The volume** is mounted on `/.boundary/OutsideWorld` (under `/.boundary`, root's, 0700: hidden system metadata) instead of `/OutsideWorld`, and its `usr var opt
   srv etc` are bound on `/usr /var /opt /srv /etc` (the RAM root's directories stay underneath: unmount `/usr` and its two fallbacks are seen again). With the
   places real directories, `realpath` and `/proc/self/exe` say `/usr/bin/...`, and linuxroot writes the plain paths (`find_volume` compares `st_dev`; no prefix).
-* **`/etc` is bound by the kernel too, before the initrd is unpacked** (it was init's switch). The initrd's `/etc` files are then written straight into the volume's
+* **`/etc` is bound by the kernel too, before the initrd is unpacked** (it was init's switch; since 2026-12-08 at the end of the unpack, once TouhouOS's files
+  are in the volume's `etc/` and read back: "State: after the review of phase 4"). The initrd's `/etc` files are then written straight into the volume's
   `etc/`. The volume's `passwd`, `group` and `shadow` are set aside first (`etc/.outside-NAME`, unless an earlier start left one there that was not merged yet),
   because the initrd's land on theirs; init merges the two (`outside_world_accounts`, the same rule as before: root and the people from the initrd, every other
   account from the volume) and removes the copies. A file that cannot be merged keeps its copy for the next start, and the initrd's is used until then. A link the
@@ -674,3 +677,180 @@ remedy if it hurts); the three VFS differences the guest runs found (EXT4.md, "S
     during the cut to make that likelier, and prints which case it met. Earlier, on volumes without a journal and before the `/proc` fix, 30 of 31 had passed:
     `linux_proc_native_view_is_untouched` failed by the race above (older than this branch: the merge base showed it in 1 of 5 console reads, this build in 5
     of 5 because the kernel grew by 8 KiB and QEMU's TCG ran moved code differently; 2 KiB of padding brought it back to 1 in 5).
+
+## State: after the review of phase 4 (2026-12-08, branch `agent/fix-phase4`)
+
+**The volume found at boot is read as hostile.** The independent review ([reviews/2026-12-08-phase4.md](reviews/2026-12-08-phase4.md)) showed that a crafted or
+damaged OUTSIDEWORLD volume, a lookalike disk or a careless program could use the boot against the machine. Its findings F1, F2, F6, F3, F7 and F8 are fixed
+here, in that order, before phase 5 puts such a volume on the owner's PC; the ext4 driver's (F4, F5, F10, F11) went to the `ext4-lazy` agent, F9 and F12 to
+`linux-privileges`. Tried in QEMU only. The rules are at the top of the Outside World part of `kernel/fs/mountpolicy.c` (rules 2, 5 and 6 are new).
+
+* **`/etc` is bound last.** The kernel mounts the volume and binds its usr, var, opt and srv before the initrd is unpacked, as before; the initrd's files now go
+  into the RAM root, `/etc` included, as on a machine without the volume. At the end of the unpack, still before init exists (`storage_outside_world_etc`,
+  called by `initrd_unpack`), its `/etc` files are put into the volume's `etc/`, read back, and only then is `etc/` bound on `/etc`. The DHCP still writes
+  `resolv.conf` only once init exists, so into the one `/etc` it will ever be. Why this order: the RAM `/etc` then always holds a complete copy of TouhouOS's
+  files, so whatever goes wrong on the volume, `/etc` can stay in RAM and is usable at once, with nothing to unpack a second time.
+* **Nothing the kernel writes at boot goes through a link (F1).** A file goes into the volume's `etc/` the way `etc_write_atomic` writes one: `NAME.new` made anew
+  (what was there removed first; `O_CREAT | O_EXCL | O_NOFOLLOW`), written whole, renamed over `NAME`: a rename replaces a link instead of following it and never
+  truncates the old file. Before anything is written, every name the start or the DHCP writes (the initrd's seven files, `.outside-passwd`, `-group`,
+  `-shadow`, `resolv.conf`) is looked at without following it: a symbolic link, a pipe, a socket or a device node there is removed with a line ("etc/passwd on
+  the volume was a symbolic link to /HumanVillage/reimu/diary.txt: removed, so that nothing the start writes goes through it"; a pipe matters too: an open of a
+  pipe for writing waits for a reader for ever, so the DHCP's write of `resolv.conf` would have hung), a directory at one of the initrd's names keeps `/etc` in
+  RAM. A volume's account file is set aside only when it is a regular file, and init reads the copies with `O_NOFOLLOW` as well. The unpack into the RAM root
+  follows no link either: `O_NOFOLLOW`, a link at a file's name is removed, an entry whose directory goes through a link is left out with a line, and nothing that
+  is not a file is opened.
+* **The places are real directories of the volume, or it is not used (F2).** `usr`, `var`, `opt`, `srv` and `etc` on the volume: a missing one is made; a link
+  (or a file, or the root of something mounted there) refuses the whole volume with a line that names it ("the OUTSIDEWORLD volume on vda2 is not used: its etc
+  is a symbolic link to /HumanVillage/reimu/notes ..."), and the system runs from RAM as with a damaged volume. `vfs_bind`, the kernel's bind, refuses a link at
+  its source itself (`-ELOOP`) and a directory of another filesystem than its parent's (`-EXDEV`); `mount -t bind` follows a link as Linux's `mount --bind`
+  does. The two fallbacks go into a real `usr/bin` only.
+* **A damaged or full volume never locks anyone out (F6).** When anything in that step fails (a name in `etc/` that cannot be looked up: a damaged directory
+  block says EIO; a write that does not fit: ENOSPC; a file that does not read back as written; the bind), `/etc` stays the RAM one with the initrd's files
+  (root, the people and their initrd passwords: the console and ssh work), and Keine says why: "the Outside World: the volume's etc/ is not used (TouhouOS's group
+  cannot be written there (-28: the volume is full)): /etc stays in RAM with the initrd's files, so root and the people can log in; the next start tries again
+  (make room on the volume: its usr, var, opt and srv are mounted)". The volume's other places are used all the same, so root can make room (`rm` in `/opt`), and
+  the next start takes `etc/` again with the accounts merged. A write that fails leaves the volume's own file as it was. init's merge, when the volume fills up
+  after the kernel's step, fails the safe way it always did (`etc_write_atomic`: the initrd's file stays, the copy set aside waits for the next start). Not
+  covered: damage the ext4 reader does not notice (F11: no checksum is verified) can hand back wrong bytes anywhere else; the read-back proves the seven files.
+* **The volume adds no account with an id TouhouOS keeps for itself (F3).** `etc_merge_accounts` takes nothing from the volume (its SYSTEM side) whose uid or gid
+  is 0, in the people's range (1000 to 59999) or the shrine's gid 100, whatever its name, nor a user whose primary group is one of those (`kept_id` looked at the
+  name for 0 and 100, so `toor:x:0:0` came in as a second root, `wheel:x:0:reimu` and `seat:x:100:daemon` as root's and the shrine's group). init says how many
+  lines it left out ("the Outside World: 1 passwd line of the volume left out (toor first): their ids are TouhouOS's own ..."). An account from the volume with an
+  empty password comes in locked (`!`): `su` and `login` take an empty hash for "no password". A Debian volume loses its group `users` (gid 100) this way, which
+  on TouhouOS is the shrine's; members a volume gives a group with an ordinary gid (`sudo:x:27:reimu`) are still taken, as the distribution's own business.
+* **Of two candidates neither is used (F7).** SATA is probed before NVMe, so "the first one found" was a second disk's on the Dell whenever one carried a
+  lookalike. Now two (or more) writable candidates are all left alone with one line that names each with its partition GUID ("2 OUTSIDEWORLD volumes: vda1
+  (...), vdb2 (...). None is used ..."); `outsideworld=GUID` on the command line names the one to use (the partition's own GUID, read from its GPT entry; either
+  case), every other candidate gets "ignoring ... outsideworld= on the command line names another one", and a GUID that two partitions carry (a copy of a whole
+  disk) is refused too. A candidate the block layer keeps read-only (blk.ro without blk.rw=, or a write-protected medium) is not counted: it could not be
+  mounted read-write anyway, and on a blk.ro machine blk.rw= names exactly the owner's partitions, so on the Dell `blk.rw=` with the OUTSIDEWORLD partition's GUID
+  is enough (phase 5 puts it there; `outsideworld=` the same GUID makes it explicit).
+* **The shutdown asks first (F8).** When the volume is still in use at a shutdown, the caller is moved to `/`, the other user processes get SIGTERM (and SIGCONT,
+  so a stopped one hears it), and the unmount is tried every 20 ms for 2 s; only if the volume is still in use then do they get SIGKILL (and 3 s more). One
+  line says which: "... 2 processes asked to end (SIGTERM), the volume free after 40 ms", or "... still in use after 2 s, so 3 killed (SIGKILL), and then it
+  was free". Polling the unmount rather than waiting for every process to be gone matters: init starts a new session for the shell that ended, so "no process
+  left" never comes.
+* **Tests** (`python tools/qemu-slot.py --slots 3 -- python tests/run_all.py review_phase4_`): the review's tests of the six findings are ordinary tests now and
+  check the new lines too: `review_phase4_a_link_at_the_volumes_etc_is_not_followed` (F2), `..._the_initrd_never_writes_through_a_volume_link`,
+  `..._to_a_disk`, `..._never_overwrites_init_through_a_volume_link` (F1), `..._the_volume_cannot_add_root_accounts` (F3, with a locked `svc`),
+  `..._a_damaged_etc_directory_leaves_a_usable_system` (F6: `/etc` in RAM with root, `/usr` the volume's), `..._a_full_volume_leaves_a_usable_system` (F6, three
+  starts: fill, then `/etc` in RAM and `rm` of the file, then the volume's `etc/` again with `daemon` merged), `..._a_second_candidate_does_not_win` (F7, two
+  starts: neither, then `outsideworld=` the machine's own); new: `review_phase4_the_merge_never_reads_through_a_volume_link` (`.outside-passwd` a link into a
+  resident's file, `hosts` and `resolv.conf` pipes: each removed with its line) and `review_phase4_the_shutdown_asks_before_it_kills` (F8, two starts: a program
+  in `/opt` that ends at SIGTERM, then one that ignores it). F9 and F12 stay expected failures (not this branch's).
+* **Runs** (QEMU, 2026-12-08, `TOUHOU_TIMEOUT_SCALE=2`, a PC shared with other agents): on the branch's last build, `review_phase4_` with
+  `=phase4_apt_install_survives_a_restart`: 15 tests, none failed, F9 and F12 the two expected failures (an earlier run had two of the new assertions fail on
+  themselves: `su`'s "user toor does not exist" matched "toor", and TouhouOS's `hosts` has two localhost lines; both corrected). The rest of what the change
+  touches: `accounts_` and `etc_` (11 tests) and `phase4_` (5; the apt test 549 s, most of it waiting for WSL behind other agents' jobs), all pass. Seen in the logs: "3 processes asked to end (SIGTERM), the volume free after 20
+  ms" and "3 processes asked to end (SIGTERM); still in use after 2 s, so 2 killed (SIGKILL), and then it was free" (F8); "TouhouOS's group cannot be written
+  there (-28: the volume is full)" (F6); the initrd's files took 164 to 266 ms to unpack in these starts, the walk for links included (the main checkout's
+  logs of other builds say 356 to 623 ms: no cost to be seen).
+* **Not done, or left to others:** the ext4 findings (F4 `blk_find` past a block, which a damaged `etc/` still reaches through a rename when its lookup finds
+  the name before the damage; F5; F10; F11, so a block whose checksum is wrong is still read as it is); the volume's group memberships with ordinary gids
+  (`sudo:x:27:reimu` is taken: it matters once set-id programs of the distribution run, F12); the kernel's DHCP clients write `resolv.conf` with `O_TRUNC`
+  following a link, which the start now removes but root could make again later (`kernel/net/dhcp.c`, `dhcp6.c`, `ndp.c`); HUMANVILLAGE's own first-found rule
+  (`find_humanvillage`) has the SATA-before-NVMe order of F7 too; `mkoutside` does not yet say that a second candidate would keep the kernel from taking either;
+  the blk.ro side of rule 2 was not tried in QEMU (blk.ro covers SATA and NVMe disks, the tests use virtio). Nothing was tried on the Dell.
+
+## State: Linux privileges (2026-12-08, branch `agent/linux-privileges`)
+
+**The distribution's set-user-ID programs run as they do on Linux, and one password works for both sides.** Ubuntu's `su`, `sudo` (with its own `/etc/sudoers`) and
+`passwd`, run by a resident in QEMU, take the same `/etc/shadow` as TouhouOS's tools. Not tried on the Dell.
+
+* **The review of the credential calls** (`kernel/linux/ids.c`, written again from setuid(2), setreuid(2), setresuid(2), setfsuid(2), capget(2), credentials(7),
+  capabilities(7) and prctl(2)), measured against a real Linux by `tests/linux/src/cred_probe.c` (run as root by the oracle and by the guest, 135 lines, equal):
+  - **Saved set-user-ID and set-group-ID** (`Cred.suid`, `sgid`; fork copies them with the ids, `kernel/include/vfs.h`). There were none: the saved id read as the
+    effective one, so a set-user-ID-root program that stepped down to its user (`seteuid`) could never step back up, which sudo does. Every `execve` now sets the
+    saved ids to the effective ones after the set-id step. `setuid`/`setgid` of the Linux personality are its own calls (a privileged caller sets all three ids,
+    anyone else the effective one from the real or saved one); `setreuid`'s rule for the saved id, `setresuid`'s "one of the three", `getresuid` with the saved id.
+  - **setfsuid/setfsgid** were missing (ENOSYS). The file system ids are the effective ones here: the calls report them and accept no other value, which is
+    Linux's answer to a change it refuses (a program sees with `setfsuid(-1)` that nothing changed). Root's `setfsuid` to another id is the one difference
+    (Linux would switch the file system id); the probe leaves it out on purpose.
+  - **capget/capset** were missing. This kernel has no capability sets, so what is honest is all or nothing: the effective set is full while the effective uid is 0,
+    the permitted set while one of the three uids is 0 (the rules of capabilities(7) for id changes applied to a root process), inheritable and ambient empty;
+    `capset` accepts the sets the process has and refuses (EPERM) anything else, because a dropped capability cannot be held and a program told it dropped one it
+    still has is worse off than one told no. The version handshake (an unknown version is answered with 0x20080522, EINVAL only with a data pointer) is Linux's.
+  - **prctl PR_SET_NO_NEW_PRIVS and PR_SET_DUMPABLE** answered 0 and did nothing. Now `no_new_privs` (only ever on, kept by fork and execve) makes execve ignore
+    set-id bits, and `dumpable` (`Cred.undumpable`) is cleared by a change of the effective ids and by a set-id exec, as `suid_dumpable` 0 says (WSL's value).
+  - **/proc of an undumpable process** (`kernel/linux/procfs.c`): its files and its fd and fdinfo directories are root's, so only root opens `environ`, `maps` and
+    the descriptors; `/proc/<pid>` itself keeps the process's user (Linux's rule for a directory everyone may read). The check behind `maps`, `environ` and the
+    descriptors is now ptrace's read check (`may_inspect`: the same user in all three ids, both sides' groups, and a dumpable target), not "the same effective uid".
+    `/proc/<pid>/status` shows the saved ids.
+  - **A set-user-ID program** (`kernel/sys/exec.c`, the set-id step): AT_SECURE is 1 when the new effective ids are not the real ones (glibc then drops
+    `LD_PRELOAD`, `LD_LIBRARY_PATH` and the rest: the probe shows it), the process is undumpable, the soft stack limit is cut to 8 MiB as Linux cuts it; the
+    descriptors (close-on-exec aside), ignored signals, the signal mask and the other limits are kept, handlers go back to the default. All as Linux does it.
+  - Left as they were: `setgroups` (root only; at most 16 groups, where Linux takes 65536), `PR_SET_PDEATHSIG` (accepted, never sent).
+* **The rule "no setuid for Linux programs" is out of exec.c**: the set-id step is the same for both personalities. `linuxroot` keeps a set-user-ID or set-group-ID
+  bit when the file keeps the archive's owner or group (root, or a merged system account under the same id) and drops it when the owner had to be replaced, so no
+  file becomes set-user-ID root by a clash of numbers (`final_mode` in `user/bin/kappabox/linux.c`; the owner is set before the mode, since a chown clears the
+  bits). dpkg sets a package's modes itself, as before.
+* **Where the bits count, chosen by personality** (F12 of `docs/reviews/2026-12-08-phase4.md`; exec.c's set-id step): **a native program's set-id bits count
+  only on the root tmpfs**, where the initrd unpacks TouhouOS's own set-id programs (eiki, su, passwd, pwcheck); on the OUTSIDEWORLD volume, HUMANVILLAGE,
+  `/BambooForest` (`/tmp`) or a disk mounted by hand a native program runs with the caller's ids, whatever its mode says (the review's kappabox as a
+  set-user-ID-root `/usr/bin/id` on the volume printed 0 for reimu, now 1000). **A Linux program follows Linux's rule wherever it lives**: its bits count unless
+  the process set no_new_privs or the mount is `nosuid`. The volume is not mounted `nosuid`: it is the distribution's root filesystem, its su, sudo and passwd
+  need their bits there, and whoever can write it runs code as root anyway the next time root runs one of its programs (its libc, apt, dpkg, a maintainer
+  script), as with any Linux root filesystem; `nosuid` would break them without closing that door.
+* **`linuxroot -d` takes out only accounts it can have added** (F9 of the review; `added_by_linuxroot` in `user/bin/kappabox/linux.c`): system accounts as the
+  merge adds them (an id below 1000 other than 0, `nobody`, `nogroup`), never root (by name or id), an id from 1000 to 59999 or the group `shrine` (gid 100),
+  whatever the manifest on the volume lists. The others stay and are named ("the manifest lists accounts linuxroot never adds ...: they stay: user:marisa:1001
+  group:marisa:1001" in the review's case).
+* **The volume's group lines name no account of TouhouOS's** (the lead's question after F3: `sudo:x:27:reimu` in the volume's /etc/group, written offline,
+  would hand reimu root through the distribution's set-user-ID sudo). **Chosen: the merge drops them** (`people_out_of_volume_groups` in
+  `user/libc/src/etcstore.c`, called at the end of `etc_merge_accounts`, so both the boot's merge in init and etc_restore's do it): a group line whose gid is
+  not TouhouOS's own keeps only members that are not root or a resident (the users of the merged passwd with TouhouOS's ids, and the names and members of the
+  people's own groups). Why there and not "the distribution's sudo only for the accounts of /Hakurei/etc/sudoers": sudo is one of several groups that give root
+  or its keys (disk, shadow, adm, a container runtime's group), and the merge is the one place every account line of the volume passes; TouhouOS's sudoers is
+  not kept on HUMANVILLAGE either, so the owner could not change that list. The price: a resident joins a group of the distribution at run time only (root's
+  `adduser reimu sudo` or an edit of /etc/group holds until the next start); TouhouOS's own eiki is the lasting way to root. Tested by
+  `linux_privileges_volume_groups_name_no_resident` (sudo keeps daemon and loses reimu, disk loses sakuya, adm keeps daemon only; root adds reimu at run time).
+  **What this does not close, and cannot while the distribution's set-id programs are honoured:** a volume changed offline still controls the distribution's
+  own files that decide who becomes root (its PAM stacks, `/etc/sudoers.d`, `/etc/gshadow` with `newgrp`, `/etc/ld.so.preload`, which the dynamic linker
+  reads even for a set-user-ID program, and the set-id programs themselves). Write access to the volume is root, as it is for any Linux root filesystem and for
+  HUMANVILLAGE and the ESP, which are as writable offline; the alternative is `nosuid` on the volume and no su, sudo or passwd of the distribution. The owner's
+  decision.
+* **Passwords** (`user/libc/src/crypto.c`): libgap reads and writes SHA-512 crypt, `$6$` (5000 rounds), written from the public specification "Unix crypt using
+  SHA-256 and SHA-512"; it reads `$5$` too and keeps reading the old `$gap$`, so an account keeps working until its next `passwd`, which writes `$6$` (TouhouOS's
+  `passwd` and `adduser` call the same function). `tests/host/test_shacrypt.py` compares it with the host's crypt(3) (SHA-512 by FIPS 180-4 with hashlib).
+  `etc_validate` takes `$6$` and `$5$` lines (format checked) and any other crypt(3) hash as a valid line.
+  **yescrypt: the shared `/etc/shadow` keeps `$6$`, and linuxroot configures the distribution** (`ENCRYPT_METHOD SHA512` in `/etc/login.defs`, `sha512` instead
+  of `yescrypt` for pam_unix in `/etc/pam.d/common-password`; only files of its own run). Why not verify `$y$`: yescrypt has no specification apart from its
+  reference implementation (scrypt's ROMix with its own block mixing and parameter encoding), so writing it "from the specification" would mean porting that
+  code, and it would only serve to read hashes that nothing needs to write here; SHA-512 crypt has a short public specification and every Linux tool reads and
+  writes it. A `$y$` hash made elsewhere is a valid line that TouhouOS's tools cannot check (`passwd` sets the password again).
+* **The Linux /proc keeps one text per open file** (`lp_file_read`, `fdinfo_read`), as the native one does since 2026-12-01; the texts of `/sys` are constants and
+  need no copy.
+* **The distribution's account tools** (`tools/make-linux-root.py --auth`, `linux-root-auth.tar.gz`, built as root in WSL because sudoers is root's to read): su,
+  sudo, sudoedit, visudo, passwd, login, groups, every PAM module, sudo's plug-ins, `/etc/pam.d`, `/etc/security`, sudoers, sudo.conf, login.defs; `unix_chkpwd`
+  without its set-group-ID bit (the archive's files are root's, so it would be set-group-ID root; su, sudo and passwd run as root and do not need it).
+* **Tests** (`python tools/qemu-slot.py --slots 3 -- python tests/run_all.py linux_privileges`):
+  - `linux_privileges_creds_match_linux`: cred_probe, run as root, prints the stored output of a real Linux line for line.
+  - `linux_privileges_su_sudo_passwd`: TouhouOS's `passwd` writes `$6$` for root and reimu; reimu, in the distribution's group `sudo` (sudoers `%sudo ALL=(ALL:ALL)
+    ALL`), gets root with Ubuntu's `su` (root's password; a wrong one is refused) and with Ubuntu's `sudo` (her own), changes her password with Ubuntu's `passwd`
+    (a `$6$` hash again), and TouhouOS's `pwcheck` accepts the new password and refuses the old one; a Linux `cat /proc/self/stat` to the screen is whole.
+  - `linux_privileges_set_id_by_personality`: on a crafted OUTSIDEWORLD volume, root's mode 4755 kappabox runs with reimu's ids, a static Linux program with
+    root's effective id; the same kappabox copied by root runs as root from `/mnt` (the root tmpfs) and as reimu from `/tmp`.
+  - The review's `review_phase4_no_native_set_id_program_from_the_volume` (F12) and `review_phase4_linuxroot_d_keeps_the_residents` (F9) are ordinary tests now.
+  - Runs, 2026-12-08 (QEMU, this branch): `linux_privileges`, `linux_dyn_`, `review_phase4_`, `phase4_`, `etc_`, `manual`, `linux_apt`, `linux_proc_`,
+    `jobctl`, `linux_py_interactive`: 51 tests, 0 failed, 8 expected failures (the review's F1, F2, F3, F6 and F7, fix-phase4's). With the group rule:
+    `etc_`, `accounts`, `accounts_persist`, `phase4_apt_install_survives_a_restart`, the new group test and F3's: 13 tests, 0 failed, 1 expected failure (F3);
+    the four `linux_privileges` tests and the F9 and F12 tests on the last build: 6 tests, 0 failed.
+  - `tests/host/test_shacrypt.py` (host): SHA-512 and SHA-crypt against hashlib and crypt(3).
+* **Fixed: why the distribution's `passwd` failed now and then after `sudo`** ("Sorry, passwords do not match" twice in five runs, "Authentication token
+  manipulation error" once in a probe). A temporary log of the console's `tcsetattr`, `tcsetpgrp` and reads (2026-12-08, not committed) showed it step by step:
+  Ubuntu's `sudo` (its sudoers says `use_pty`) puts the console in raw mode to relay the command's pseudo-terminal (TCSETSW: no ICANON, ECHO, ISIG or ICRNL)
+  and exits without setting it back; su (right or wrong password) and TouhouOS's own programs leave it as they found it. gapsh's line editor takes the mode it
+  finds when it starts reading a line as the mode to return to (`raw_on` in `user/bin/gapsh/edit.c`), so from then on every program that shell starts runs on a
+  raw console. Linux-PAM's `misc_conv` only turns ECHO off, and a `read` in raw mode returns what has arrived: an answer that the serial line delivers in two
+  pieces is read as two answers (the log has `got=15` for a 16-byte answer, its newline then flushed by the next prompt). Which answer splits, and where, was
+  chance. **Why sudo did not restore the console** (`linux.trace`): sudo 1.9.15 reads the settings back first and leaves a terminal alone that "someone else"
+  changed (its messages: "not restoring terminal, c_iflag changed"); the Linux personality's TCGETS made up IXON, IEXTEN and the other flags the native terminal
+  does not have, so sudo never found its own raw settings again. **Fix** (`kernel/linux/ioctl.c`, outside this branch's files, a commit of its own): what a
+  Linux program sets that the native terminal does not keep is remembered per terminal and given back by TCGETS; the bits the native terminal has still come
+  from the terminal. GNU stty, which compares the same way, no longer says "unable to perform all requested operations" for `stty -ixon`.
+  `linux_privileges_su_sudo_passwd` checks the console's modes after sudo (`stty -a`: icanon, isig, echo, icrnl), `stty -ixon -iexten` read back, and asserts
+  the `passwd` after su, a wrong su and sudo again.
+* **Not yet:** a password the distribution's `passwd` sets is in `/etc/shadow` only (on the OUTSIDEWORLD volume, or in RAM), not in the copy HUMANVILLAGE keeps:
+  `sudo etckeep save shadow` keeps it (a PAM module of TouhouOS's own could do that by itself); `su` asks for `name_to_handle_at`, which is not implemented (it goes
+  on without it); the Linux personality's `kill` permission still compares effective uids where Linux uses the real and saved ones (`signal_permitted` in
+  `kernel/sys/signal.c`); nothing of this ran on the Dell.

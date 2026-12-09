@@ -18,6 +18,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <gensokyo.h>
+#include <signal.h>
 #include "winrun.h"
 
 int winrun_verbose;
@@ -49,11 +50,20 @@ static void quote_arg(char **b, size_t *l, size_t *c, const char *a) {
 
 int main(int argc, char **argv) {
     int i = 1;
-    if (i < argc && !strcmp(argv[i], "-v")) { winrun_verbose = 1; i++; }
+    const char *given_cmdline = NULL;
+    /* windows-proc: CreateProcess (proc.c) starts a Windows child as winrun --cmdline LINE --exit-fd N PROGRAM: the command line exactly as the parent wrote
+     * it, and the pipe for the 32-bit exit code */
+    for (;;) {
+        if (i < argc && !strcmp(argv[i], "-v")) { winrun_verbose = 1; i++; continue; }
+        if (i + 1 < argc && !strcmp(argv[i], "--cmdline")) { given_cmdline = argv[i + 1]; winrun_child = 1; i += 2; continue; }
+        if (i + 1 < argc && !strcmp(argv[i], "--exit-fd")) { winrun_set_exit_fd(atoi(argv[i + 1])); i += 2; continue; }
+        break;
+    }
     if (i >= argc) {
         fprintf(stderr, "usage: winrun [-v] PROGRAM.EXE [ARGUMENTS...]\n");
         return 2;
     }
+    signal(SIGPIPE, SIG_IGN);                       /* windows-proc: a write to a pipe nobody reads is ERROR_NO_DATA for a Windows program, not its end */
     /* Phase 2 of docs/UNIFIED_ROOT.md: this process looks names up the way Windows does (a name that differs only in case is found; the kernel never guesses
      * between two), and sees drive C: (paths.c). A program named by a Windows path (C:\Users\reimu\x.exe) is found through the same mapping. */
     long nc;
@@ -95,16 +105,20 @@ int main(int argc, char **argv) {
     char *cmd = NULL;
     size_t cl = 0, cc = 0;
     append(&cmd, &cl, &cc, "", 0);
-    for (int k = i; k < argc; k++) {
-        if (k > i) append(&cmd, &cl, &cc, " ", 1);
-        quote_arg(&cmd, &cl, &cc, argv[k]);
-    }
+    if (given_cmdline) append(&cmd, &cl, &cc, given_cmdline, strlen(given_cmdline));
+    else
+        for (int k = i; k < argc; k++) {
+            if (k > i) append(&cmd, &cl, &cc, " ", 1);
+            quote_arg(&cmd, &cl, &cc, argv[k]);
+        }
     /* The program's own stack: 1 MiB (the default SizeOfStackReserve of the linkers), so that the TEB can name its exact bounds. The pages arrive on first
      * touch; a C runtime's __chkstk probes them in order from the top. Below it the guard that makes running out of stack STATUS_STACK_OVERFLOW (win32.c). */
     uint64_t stack_size = 1ull << 20;
     uint8_t *stack = winrun_stack_alloc(stack_size);
     if (!stack) { fprintf(stderr, "winrun: no memory for the stack\n"); return 126; }
     win32_init(base, path, cmd, (uint64_t)stack, (uint64_t)stack + stack_size);
+    const char *inherited = getenv("WINRUN_HANDLES");         /* windows-proc: the handles a Windows parent let this process inherit (proc.c) */
+    if (inherited) { win32_adopt_handles(inherited); unsetenv("WINRUN_HANDLES"); }
     free(file);                                     /* the image is in its own mapping now; pe.file is not used after this */
 
     /* gs: points at the TEB (SYS_gsbase, docs/WINDOWS.md). A kernel without the call answers -ENOSYS: programs with no C runtime still run. */
@@ -116,11 +130,12 @@ int main(int argc, char **argv) {
                                 (unsigned long long)teb, have_gs ? "set" : "NOT set: this kernel has no SYS_gsbase", (unsigned long long)stack,
                                 (unsigned long long)stack + stack_size, cmd);
     winrun_seh_init();                              /* W4: faults become Windows exceptions (seh.c) */
+    winrun_msvcrt_init();                           /* windows-proc: the built-in msvcrt.dll's tables and standard streams */
     if (have_gs) winrun_seh_thread_init();          /* windows-console: the alternate signal stack, for STATUS_STACK_OVERFLOW */
     fflush(NULL);
     uint32_t rc = winrun_call_on_stack((void *)winrun_process_start, stack + stack_size);     /* the TLS and DLL attach work, then the entry */
     fflush(NULL);
-    _exit((int)rc);
+    winrun_exit(rc);
 }
 
 /* winrun_call_on_stack(fn, top) in the System V convention (rdi, rsi): switch to the new stack, leave the 32 bytes of shadow space the Windows x64

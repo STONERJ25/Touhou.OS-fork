@@ -1,4 +1,5 @@
 """Accounts: setuid exec, /etc/shadow, su, passwd and eiki (sudo), driven from reimu's text shell."""
+import re
 import test_shell
 from harness import test, Qemu
 
@@ -124,8 +125,8 @@ def accounts_passwords():
         vm.expect(r"uid=1000\(reimu\)", timeout=40)
         vm.expect(PROMPT, timeout=30)
 
-        # the stored value is a salted hash, never the plain text
+        # the stored value is a salted hash, never the plain text: SHA-512 crypt since 2026-12-08 (the hash the Linux distribution's tools read too)
         out, _ = test_shell.run(vm, "su marisa -c 'sudo cat /etc/shadow' | grep ^reimu")
-        assert "reimu:$gap$" in out, out
+        assert re.search(r"reimu:\$6\$[A-Za-z0-9./]{1,16}\$[A-Za-z0-9./]{86}:", out), out
         assert "secret" not in out, out
         assert "secret" not in vm.text(), "getpass must not echo what was typed"

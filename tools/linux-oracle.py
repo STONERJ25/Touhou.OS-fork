@@ -104,8 +104,10 @@ HOSTED_PROGRAMS.update({                            # the Linux view of /proc as
     "proc_probe": (["alpha", "beta"], {"FOO": "bar"}),
     "dyn_proc_probe": (["alpha", "beta"], {"FOO": "bar"}),
 })
-HOSTED_PROGRAMS.update({"vfs_edges": ([], {}), "vfs_rootdir": ([], {}), "pio_threads": ([], {})})     # O_CREAT|O_EXCL over a link, link(2)'s errors, getdents of /,
+HOSTED_PROGRAMS.update({"vfs_edges": ([], {}), "vfs_rootdir": ([], {}), "pio_threads": ([], {}), "path_long": ([], {})})     # O_CREAT|O_EXCL over a link, link(2)'s errors, getdents of /,
                                                     # pread/pwrite from threads and O_APPEND from two descriptors (tests/case_vfs_conformance.py)
+HOSTED_PROGRAMS.update({"cred_probe": ([], {})})    # the credential calls, a set-user-ID program (tests/case_linux_privileges.py)
+ROOT_ONLY = {"cred_probe"}                          # run only when the oracle runs as root (python tools/wslcap.py --user root -- ...): a user's run keeps the stored file
 
 # How a hosted program is built when it is not simply `gcc -static NAME.c`: name -> (source file, flags). gcc's default is a dynamic position-independent executable.
 RECIPES = {
@@ -237,6 +239,9 @@ def main():
                     (INPUTS / name).write_bytes(binary.read_bytes())
                 if name in NO_RUN:
                     print(f"linux-oracle: {name}: built, not run")
+                    continue
+                if name in ROOT_ONLY and os.geteuid() != 0:
+                    print(f"linux-oracle: {name}: built, not run (it must run as root: python tools/wslcap.py --user root -- env ORACLE_ONLY={name} python3 tools/linux-oracle.py)")
                     continue
                 out, rc = run(binary, args, dict(env))
                 bad += record(name, out + f"exit status: {rc}\n", check, rc)

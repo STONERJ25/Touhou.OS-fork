@@ -269,29 +269,42 @@ int fd_close(Process *p, int fd) {
 
 /* ------------------------------------------------------------------ paths */
 
-/* Lexically joins base + path and removes "." and ".." components. */
-void path_normalize(const char *base, const char *path, char *out, size_t n) {
-    char tmp[PATH_MAX];
-    if (path[0] == '/') strlcpy(tmp, path, sizeof tmp);
-    else snprintf(tmp, sizeof tmp, "%s/%s", base, path);
-    char *comps[128];
-    int nc = 0;
-    for (char *s = tmp; *s; ) {
+/* The components of s appended to the normalized path out (*o bytes so far, n in all): "." is dropped, ".." takes the last component away (none above "/"). */
+static int normalize_into(char *out, size_t n, size_t *o, const char *s) {
+    while (*s) {
         while (*s == '/') s++;
         if (!*s) break;
-        char *start = s;
-        while (*s && *s != '/') s++;
-        if (*s) *s++ = 0;
-        if (!strcmp(start, ".")) continue;
-        if (!strcmp(start, "..")) { if (nc) nc--; continue; }
-        if (nc < 128) comps[nc++] = start;
+        const char *e = s;
+        while (*e && *e != '/') e++;
+        size_t len = (size_t)(e - s);
+        if (len == 2 && s[0] == '.' && s[1] == '.') {
+            while (*o > 0 && out[*o - 1] != '/') (*o)--;           /* the last component, then its slash */
+            if (*o > 0) (*o)--;
+            out[*o] = 0;
+        } else if (!(len == 1 && s[0] == '.')) {
+            if (*o + 1 + len >= n) return -ENAMETOOLONG;
+            out[(*o)++] = '/';
+            memcpy(out + *o, s, len);
+            *o += len;
+            out[*o] = 0;
+        }
+        s = e;
     }
+    return 0;
+}
+
+/* Lexically joins base + path (path alone when it is absolute) into out (n bytes) and removes "." and ".." components; no lookup is made, so links stay names
+ * (path_canonical in exec.c replaces them). 0, or -ENAMETOOLONG when the result does not fit: out is then "/" and the caller decides (chdir refuses; a name that
+ * /proc only shows is left out). Built in out itself: the old version took a PATH_MAX buffer and 128 component pointers from the kernel stack (5 KiB once
+ * PATH_MAX was 4096) and cut a longer result without saying so. */
+int path_normalize(const char *base, const char *path, char *out, size_t n) {
+    size_t o = 0;
+    if (n < 2) return -ENAMETOOLONG;
     out[0] = 0;
-    if (!nc) { strlcpy(out, "/", n); return; }
-    for (int i = 0; i < nc; i++) {
-        strlcat(out, "/", n);
-        strlcat(out, comps[i], n);
-    }
+    int rc = path[0] == '/' ? 0 : normalize_into(out, n, &o, base);
+    if (rc == 0) rc = normalize_into(out, n, &o, path);
+    if (rc || o == 0) strcpy(out, "/");
+    return rc;
 }
 
 /* ------------------------------------------------------------------ fork / exit / wait */

@@ -140,6 +140,7 @@ static void child_run(const Account *a, Chan *ch, const char *slave, int inp[2],
     }
     for (int fd = 3; fd < 64; fd++) close(fd);                /* the socket, the other channels, the listening socket: none of the program's business */
     signal(SIGPIPE, SIG_DFL);
+    gap_rundir_make((unsigned)a->uid, (unsigned)a->gid, NULL, 0);             /* XDG_RUNTIME_DIR, still as root (docs/WAYLAND.md); without it the session runs all the same */
     if (a->uid) {
         if (initgroups(a->name, (gid_t)a->gid) != 0) _exit(126);              /* (a resident who keeps the groups of sshd's own, root's, is worse than no login) */
         if (setgid((gid_t)a->gid) != 0 || setuid((uid_t)a->uid) != 0) _exit(126);
@@ -166,6 +167,7 @@ static void child_run(const Account *a, Chan *ch, const char *slave, int inp[2],
     snprintf(conn, sizeof conn, "%s %u %u", c->peer, c->peer_port, c->local_port);
     setenv("SSH_CLIENT", conn, 1);
     if (ch->pty) setenv("SSH_TTY", slave, 1);
+    gap_session_env((unsigned)a->uid, "tty");
     if (chdir(a->home) != 0) chdir("/");
     if (program) {                                            /* a subsystem: its own program, not the shell */
         execl(program, program, (char *)NULL);

@@ -32,7 +32,7 @@ static int src_read(void *ctx, u64 off, void *buf, size_t len) {
 
 /* --rw: the writer's callbacks (ext4_write.c); counted, and the test of read-only opens checks that the count stays 0. --cut N: the power goes at the N-th write
  * (it does not happen; the process ends there, the stream unbuffered so that every write before it is in the file). */
-static u64 g_dev_writes, g_cut;
+static u64 g_dev_writes, g_cut, g_dev_flushes;
 static int src_write(void *ctx, u64 off, const void *buf, size_t len) {
     Src *s = ctx;
     if (off > s->size || len > s->size - off) return -EIO;
@@ -48,6 +48,7 @@ static int src_write(void *ctx, u64 off, const void *buf, size_t len) {
 }
 static int src_flush(void *ctx) {
     Src *s = ctx;
+    g_dev_flushes++;
     if (!s->f) return 0;
     return fflush(s->f) == 0 && fsync(fileno(s->f)) == 0 ? 0 : -EIO;
 }
@@ -468,6 +469,21 @@ static int cmd_ops(Ctx *c, const char *script, const char *poolpath) {
             int k = atoi(f[1]);
             if (k < 0 || k >= 64 || !h[k]) rc = -EBADF;
             else { ext4_file_close(h[k]); h[k] = NULL; rc = 0; }
+        } else if (!strcmp(op, "fsync") || !strcmp(op, "fdatasync")) {      /* fsync K / fdatasync K: the open file K (ext4_fsync) */
+            NEED(2);
+            int k = atoi(f[1]);
+            if (k < 0 || k >= 64 || !h[k]) rc = -EBADF;
+            else rc = ext4_fsync(h[k], op[1] == 'd');
+        } else if (!strcmp(op, "fsyncp")) {                    /* fsyncp PATH: open, fsync, close */
+            NEED(2);
+            Ext4File *t;
+            rc = ops_open(v, f[1], &t);
+            if (!rc) {
+                rc = ext4_fsync(t, false);
+                ext4_file_close(t);
+            }
+        } else if (!strcmp(op, "checkpoint")) {                /* the flusher's checkpoint of a quiet volume */
+            rc = ext4_checkpoint(v);
         } else if (!strcmp(op, "sync")) {
             rc = ext4_sync(v);
         } else if (!strcmp(op, "crash")) {                     /* the power goes: no sync, no unmount; what the stream had not handed to the file is lost too */
@@ -770,10 +786,12 @@ static int cmd_wfuzz(const char *imgpath, u64 seed, u64 count, u32 nmut, const c
 }
 
 extern u32 e4j_test_cap;                                        /* (ext4_journal.c, host build: the journal taken as this many blocks long) */
+extern u32 e4j_test_nocbusy;                                    /* (... and freed blocks the log holds handed out at once: the tests show what that costs) */
 
 int main(int argc, char **argv) {
     crc_init();
     if (getenv("EXT4TOOL_JCAP")) e4j_test_cap = (u32)strtoul(getenv("EXT4TOOL_JCAP"), NULL, 0);
+    if (getenv("EXT4TOOL_NOCBUSY")) e4j_test_nocbusy = 1;
     if (argc < 3) { fprintf(stderr, "usage: see the header of tests/host/ext4tool.c\n"); return 2; }
     const char *image = argv[1];
     u64 offset = 0;
@@ -1070,7 +1088,8 @@ int main(int argc, char **argv) {
             fprintf(stderr, "trace end %llu %llu %llu %llu\n", (unsigned long long)tr_w0, (unsigned long long)g_dev_writes, (unsigned long long)tr_k0,
                     (unsigned long long)v->n_commits);
     }
-    fprintf(stderr, "device_writes=%llu\n", (unsigned long long)g_dev_writes);
+    fprintf(stderr, "device_writes=%llu device_flushes=%llu commits=%llu checkpoints=%llu\n", (unsigned long long)g_dev_writes, (unsigned long long)g_dev_flushes,
+            (unsigned long long)(v ? v->n_commits : 0), (unsigned long long)(v ? v->n_checkpoints : 0));
     ext4_vol_close(v);
     if (c.src.f) fclose(c.src.f);
     return ret;

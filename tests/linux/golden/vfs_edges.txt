@@ -63,5 +63,11 @@ link to_dir as hard_to_dir: ok
 link loop_a as hard_loop: ok
   hard_loop is a symbolic link
   the same link: 1
+-- the open that creates a file has the access it asked for, whatever the file's mode
+open of a new name with O_CREAT|O_RDWR|O_EXCL and mode 0444: ok, write 5, read back 5, the file's mode 0444
+a second open for writing: EACCES
+a second open for reading: ok
+O_CREAT|O_RDWR of it now that it exists: EACCES
+O_CREAT|O_WRONLY|O_TRUNC of a new name with mode 0: ok, write 1, the file's mode 0000
 cleaned: 1
 exit status: 0

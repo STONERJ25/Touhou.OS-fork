@@ -271,6 +271,12 @@ static void do_pty(void) {
     close(m);
 }
 
+/* The cleanup of a round: an unlink may itself be told "no memory" (it copies its path and looks it up like any call: since PATH_MAX became 4096 on 2026-12-08 the
+ * copy is a page, which the failures reach twice as often), so it is tried again; ENOENT means there was nothing to remove (a create that failed). */
+static void remove_name(const char *p) {
+    for (int i = 0; i < 64 && unlink(p) < 0 && errno == ENOMEM; i++) { }
+}
+
 /* Names in tmpfs: a directory, a file in it, a hard link, a symbolic link and its target, a rename, everything removed again. */
 static void do_names(int round) {
     char d[96], f[128], h[128], l[128], r[128], t[128];
@@ -283,13 +289,15 @@ static void do_names(int round) {
     int fd = open(f, O_WRONLY | O_CREAT, 0600);
     if (check("open O_CREAT", fd, NULL)) {
         close(fd);
-        if (check("link", link(f, h), NULL)) unlink(h);
+        if (check("link", link(f, h), NULL)) remove_name(h);
         if (check("symlink", symlink(f, l), NULL)) {
             long n = readlink(l, t, sizeof t - 1);
             if (check("readlink", n, NULL) && (n != (long)strlen(f) || strncmp(t, f, (size_t)n))) wrong("readlink");
-            unlink(l);
+            remove_name(l);
         }
-        if (check("rename", rename(f, r), NULL)) unlink(r); else unlink(f);
+        if (check("rename", rename(f, r), NULL)) remove_name(r); else remove_name(f);
+    } else {
+        remove_name(f);                                                 /* the create can have made the name before the open ran out of memory */
     }
     if (rmdir(d) < 0) check("rmdir", -1, NULL);
 }

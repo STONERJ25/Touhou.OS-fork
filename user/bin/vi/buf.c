@@ -762,7 +762,11 @@ int buf_write(const char *path, long from, long to, int append, long *nbytes) {
     struct stat st;
     int exists = lstat(path, &st) == 0;
     int rc = -1;
-    if (!append && exists && S_ISREG(st.st_mode)) {
+    /* A whole file goes into a temporary file that is then renamed over it, so that a full disk or a crash never leaves half a file. Only when the file itself may be
+     * written: the rename needs only the directory's permission, so a read-only file (mode 0444, :w!) would be replaced around its own mode. Until 2026-12-08 the
+     * kernel refused the creating open of the temporary file (which takes the file's mode) and hid that; such a file now goes to the direct write below, which
+     * fails as vi promises ("a read-only file: :w! fails cleanly"). */
+    if (!append && exists && S_ISREG(st.st_mode) && access(path, W_OK) == 0) {
         char tmp[MAXPATH + 40];
         snprintf(tmp, sizeof tmp, "%s.vi%d.tmp", path, (int)getpid());
         int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, (mode_t)(st.st_mode & 07777));

@@ -852,7 +852,7 @@ def ext4_journal_power_loss_replays():
         assert g.ok(f"cat {W}/j/a/b/f") == "committed\n"
         assert g.ok(f"ls -l {W}/j/z").split()[4] == "2097152"
         g.ok(f"umount {W}")
-        assert re.search(r"ext4: vda unmounted \(.*journal commits\), clean", g.ok("dmesg")), g.ok("dmesg | grep 'vda unmounted'")
+        assert re.search(r"ext4: vda unmounted \(.*journal commits, \d+ checkpoints\), clean", g.ok("dmesg")), g.ok("dmesg | grep 'vda unmounted'")
         g.poweroff()
     said = re.search(r"(\d+) committed transactions of its journal were written to their places \((\d+) blocks\)", log)
     print(f"     (after the power loss: {f'{said.group(1)} transaction(s) of {said.group(2)} blocks replayed by the mount' if said else 'the journal held nothing to replay (the cut fell outside a commit)'})")

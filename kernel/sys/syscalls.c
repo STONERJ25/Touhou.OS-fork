@@ -15,6 +15,7 @@
 #include "pollq.h"
 #include "pagecache.h"
 #include "filelock.h"
+#include "spinlock.h"
 
 extern void syscall_entry(void);
 void machine_poweroff(void);
@@ -321,9 +322,9 @@ static long sys_open(TrapFrame *tf) {
         File *f;
         rc = vfs_open(path, flags, (u32)A2(tf) & ~p->umask, &p->cred, p->cwd, &f);
         if (rc == 0) {
-            char abs[256];
-            path_normalize(p->cwd_path, path, abs, sizeof abs);        /* /proc/<pid>/fd/N shows this */
-            file_set_path(f, abs);
+            char *abs = kmalloc(PATH_MAX);                              /* (not on the kernel stack: PATH_MAX is 4096) */
+            if (abs && path_normalize(p->cwd_path, path, abs, PATH_MAX) == 0) file_set_path(f, abs);   /* /proc/<pid>/fd/N shows this (and fchdir takes it) */
+            kfree(abs);
             rc = fd_install(p, f, 0, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0);
             if (rc < 0) file_put(f);
         }
@@ -491,7 +492,7 @@ static long sys_link(TrapFrame *tf) {
     if (a && b) {
         rc = get_path(A0(tf), a);
         if (!rc) rc = get_path(A1(tf), b);
-        if (!rc) rc = vfs_link(a, b, &me()->cred, me()->cwd);
+        if (!rc) rc = vfs_link(me()->cwd, a, me()->cwd, b, &me()->cred, false);         /* link(2) never follows the old name's final link */
     }
     kfree(a);
     kfree(b);
@@ -553,9 +554,15 @@ static long sys_chdir(TrapFrame *tf) {
         rc = vfs_lookup(path, p->cwd, &p->cred, LOOKUP_DIR, &v);
         if (rc == 0 && (rc = vfs_access(v, &p->cred, X_OK)) != 0) vnode_put(v);
         if (rc == 0) {
-            char norm[256];
-            path_normalize(p->cwd_path, path, norm, sizeof norm);
-            process_set_cwd(p, v, norm);
+            /* Process.cwd_path is PATH_MAX bytes since 2026-12-08 (it was 256, and a deeper directory's path was cut, so getcwd said something else). A directory
+             * whose absolute path would not fit (a relative chdir from deep down) is refused with ENAMETOOLONG rather than entered under a path that names
+             * another place. */
+            char *norm = kmalloc(PATH_MAX);
+            if (!norm) rc = -ENOMEM;
+            else rc = path_normalize(p->cwd_path, path, norm, PATH_MAX);
+            if (rc == 0) process_set_cwd(p, v, norm);
+            else vnode_put(v);
+            kfree(norm);
         }
     }
     kfree(path);
@@ -652,18 +659,36 @@ static long sys_ioctl(TrapFrame *tf) {
 }
 
 /* poll(fds, nfds, timeout): kernel/fs/pollq.c waits on the wait queues of the descriptors (include/pollq.h), so a change is noticed at once; a descriptor whose
- * file type has no queue is looked at again every 2 ms, as this call always did. A descriptor that is not open answers POLLNVAL and counts as ready. */
+ * file type has no queue is looked at again every 2 ms, as this call always did. A descriptor that is not open (a negative one too) answers POLLNVAL and counts as
+ * ready. Up to RLIMIT_NOFILE entries (until 2026-12-08: 64), the same code as the Linux personality's poll. */
 static long sys_poll(TrapFrame *tf) {
-    u64 nfds = A1(tf);
-    if (nfds > 64) return -EINVAL;
-    struct gpollfd pfd[64];
-    if (copy_from_user(pfd, (void *)A0(tf), nfds * sizeof(struct gpollfd))) return -EFAULT;
     long timeout = (long)A2(tf);
     u64 nowms = uptime_ms_ceil();                                       /* (rounded up: never early, kernel/drivers/timer.c) */
     u64 deadline = timeout < 0 || (u64)timeout >= ~0ULL - nowms ? ~0ULL : nowms + (u64)timeout;
-    long ready = pollq_poll(pfd, nfds, deadline, 0);
-    if (ready >= 0) copy_to_user((void *)A0(tf), pfd, nfds * sizeof(struct gpollfd));
-    return ready;
+    return pollq_poll_user(A0(tf), A1(tf), deadline, 0);
+}
+
+/* ppoll(fds, nfds, timeout, mask), written from ppoll(2) and POSIX's pselect: poll with a struct gtimespec as the time limit (NULL: none; it is not written back,
+ * as POSIX has it) and, when mask is not NULL, the thread's signal mask replaced by *mask while the call waits, the way sigsuspend replaces it (Task.saved_mask):
+ * a signal the mask lets through ends the wait with EINTR, its handler runs under the temporary mask and returns to the old one, and without a handler the old mask
+ * is back when the call returns (signal_deliver). The race it closes: a program that blocks SIGCHLD, checks its children and then waits misses no SIGCHLD. */
+static long sys_ppoll(TrapFrame *tf) {
+    u64 deadline = ~0ULL;
+    if (A2(tf)) {
+        long rc = deadline_from_timespec((const void *)A2(tf), &deadline);
+        if (rc) return rc;
+    }
+    if (A3(tf)) {
+        u32 mask;
+        if (copy_from_user(&mask, (const void *)A3(tf), sizeof mask)) return -EFAULT;
+        Task *t = current;
+        u64 f = irq_save();
+        t->saved_mask = t->sig_blocked;
+        t->saved_mask_valid = true;
+        t->sig_blocked = mask & ~((1U << SIGKILL) | (1U << SIGSTOP));
+        irq_restore(f);
+    }
+    return pollq_poll_user(A0(tf), A1(tf), deadline, 0);
 }
 
 /* ------------------------------------------------------------------ memory */
@@ -689,6 +714,7 @@ static long do_mmap(TrapFrame *tf) {
     int flags = (int)A3(tf), fd = (int)A4(tf);
     u64 off = A5(tf);
     if (!len) return -EINVAL;
+    if (len > USER_TOP) return -ENOMEM;                     /* more than the user half (a page multiple near 2^64 included, which ALIGN_UP would wrap to 0): Linux's ENOMEM */
     len = ALIGN_UP(len, PAGE_SIZE);
     File *f FILE_REF = NULL;                                /* held for the whole call and put on every return (FILE_REF, vfs.h): the copy below reads it and may sleep */
     if (!(flags & MAP_ANONYMOUS)) {                         /* what can be refused is refused before anything already mapped at a fixed address is replaced */
@@ -698,6 +724,7 @@ static long do_mmap(TrapFrame *tf) {
         if (off & (PAGE_SIZE - 1)) return -EINVAL;
     }
     if (flags & MAP_FIXED) {
+        if (addr > USER_TOP - len) return -ENOMEM;          /* the range runs past the user half: refused before anything is unmapped (it took the stack with it) */
         if (addr & (PAGE_SIZE - 1)) return -EINVAL;
         uvm_unmap(as, addr, len);
     } else {
@@ -756,8 +783,9 @@ static long do_mmap(TrapFrame *tf) {
 }
 
 static long do_munmap(TrapFrame *tf) {
-    u64 addr = A0(tf), len = ALIGN_UP(A1(tf), PAGE_SIZE);
-    if (addr & (PAGE_SIZE - 1) || !len) return -EINVAL;
+    u64 addr = A0(tf), len = A1(tf);
+    if (addr & (PAGE_SIZE - 1) || !len || addr > USER_TOP || len > USER_TOP - addr) return -EINVAL;     /* Linux's rule: a range past the user half is refused whole */
+    len = ALIGN_UP(len, PAGE_SIZE);
     return uvm_unmap(&me()->as, addr, len);
 }
 
@@ -838,7 +866,7 @@ static long sys_reboot(TrapFrame *tf) {
 
 static long sys_mount(TrapFrame *tf) {
     if (me()->cred.uid != 0) return -EPERM;
-    char src[64], dst[PATH_MAX / 4], type[16], opts[160] = "";
+    char src[64], dst[MOUNT_PATH_MAX], type[16], opts[160] = "";
     int n = strncpy_from_user(src, (const char *)A0(tf), sizeof src);
     if (n < 0) return n;
     n = strncpy_from_user(dst, (const char *)A1(tf), sizeof dst);
@@ -856,7 +884,7 @@ static long sys_mount(TrapFrame *tf) {
 
 static long sys_umount(TrapFrame *tf) {
     if (me()->cred.uid != 0) return -EPERM;
-    char dst[PATH_MAX / 4];
+    char dst[MOUNT_PATH_MAX];
     int n = strncpy_from_user(dst, (const char *)A0(tf), sizeof dst);
     return n < 0 ? n : vfs_umount(dst);
 }
@@ -938,7 +966,7 @@ static SyscallFn g_table[SYS_nsyscalls] = {
     [SYS_getrandom] = sys_getrandom, [SYS_symlink] = sys_symlink, [SYS_link] = sys_link, [SYS_readlink] = sys_readlink,
     [SYS_chmod] = sys_chmod, [SYS_chown] = sys_chown, [SYS_getuid] = sys_getuid, [SYS_getgid] = sys_getgid,
     [SYS_setuid] = sys_setuid, [SYS_setgid] = sys_setgid, [SYS_umask] = sys_umask, [SYS_fcntl] = sys_fcntl,
-    [SYS_poll] = sys_poll, [SYS_setpgid] = sys_setpgid, [SYS_getpgid] = sys_getpgid, [SYS_sigaction] = sys_sigaction,
+    [SYS_poll] = sys_poll, [SYS_ppoll] = sys_ppoll, [SYS_setpgid] = sys_setpgid, [SYS_getpgid] = sys_getpgid, [SYS_sigaction] = sys_sigaction,
     [SYS_sigreturn] = sys_sigreturn, [SYS_sigprocmask] = sys_sigprocmask, [SYS_truncate] = sys_truncate,
     [SYS_access] = sys_access, [SYS_setsid] = sys_setsid, [SYS_mprotect] = sys_mprotect, [SYS_pause] = sys_pause,
     [SYS_setname] = sys_setname, [SYS_debuglog] = sys_debuglog, [SYS_gettime_ms] = sys_gettime_ms,
@@ -962,6 +990,7 @@ void syscall_dispatch(TrapFrame *tf) {
     if (ret == -EINTR && current->proc && signal_cancel_pending(current)) ret = -ECANCELED;      /* pthread_cancel: see signal.c */
     if (foreign || nr != SYS_sigreturn) tf->rax = (u64)ret;
     task_on_trap_return(tf);                /* reschedule if due, deliver signals */
+    giant_check_user_return();              /* nothing of Giant may be held on the way back to ring 3 (kernel/include/spinlock.h) */
     cli();
 }
 

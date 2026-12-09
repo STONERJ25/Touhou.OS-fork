@@ -135,6 +135,9 @@ int ioctl(int fd, unsigned long req, ...) {
 }
 
 int poll(struct gpollfd *fds, nfds_t n, int timeout) { return (int)__ret(__sc3(SYS_poll, (long)fds, (long)n, timeout)); }
+int ppoll(struct gpollfd *fds, nfds_t n, const struct timespec *timeout, const sigset_t *mask) {
+    return (int)__ret(__sc4(SYS_ppoll, (long)fds, (long)n, (long)timeout, (long)mask));
+}
 
 char *getcwd(char *buf, size_t n) {
     long r = __ret(__sc2(SYS_getcwd, (long)buf, (long)n));

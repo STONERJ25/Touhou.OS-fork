@@ -269,8 +269,95 @@ static void mkdirs(const char *native) {
     mkdir(p, 0755);
 }
 
+/* windows-proc: the environment in Windows form. A list variable (a name that ends in PATH: PATH, MANPATH, PYTHONPATH..., but not HOMEPATH) whose elements
+ * are absolute native paths becomes their Windows forms joined by ';'; any other variable whose value is the absolute native path of something that exists
+ * becomes that path's Windows form (HOME, PWD, SHELL...). Both return a malloc'd new value, or NULL to keep the old one. native_env_value goes back, for a
+ * native program that a Windows program starts (proc.c): a list name with ';' or a drive letter in it, or a value that is a Windows absolute path. */
+static int list_name(const char *name, size_t len) {
+    return len >= 4 && !strncasecmp(name + len - 4, "PATH", 4) && !(len == 8 && !strncasecmp(name, "HOMEPATH", 8));
+}
+static int win_abs(const char *v) {
+    return (((v[0] | 32) >= 'a' && (v[0] | 32) <= 'z' && v[1] == ':' && (v[2] == '\\' || v[2] == '/'))) || (v[0] == '\\' && v[1] != '\\');
+}
+char *win_env_value(const char *name, size_t nlen, const char *value) {
+    char w[WPATH];
+    struct stat st;
+    if (list_name(name, nlen) && value[0] == '/') {
+        size_t cap = strlen(value) * 4 + 64, o = 0;
+        char *out = malloc(cap);
+        if (!out) return NULL;
+        out[0] = 0;
+        for (const char *p = value; ; ) {
+            const char *e = strchr(p, ':');
+            size_t l = e ? (size_t)(e - p) : strlen(p);
+            char one[WPATH];
+            snprintf(one, sizeof one, "%.*s", (int)(l < sizeof one ? l : sizeof one - 1), p);
+            if (one[0] == '/') native_to_win(one, w, sizeof w);
+            else snprintf(w, sizeof w, "%s", one);
+            if (o + strlen(w) + 2 > cap) break;
+            o += (size_t)snprintf(out + o, cap - o, "%s%s", o ? ";" : "", w);
+            if (!e) break;
+            p = e + 1;
+        }
+        return out;
+    }
+    if (value[0] == '/' && !strchr(value, ':') && stat(value, &st) == 0) {
+        native_to_win(value, w, sizeof w);
+        return strdup(w);
+    }
+    return NULL;
+}
+char *native_env_value(const char *name, size_t nlen, const char *value) {
+    char n1[WPATH];
+    int dev = 0;
+    if (list_name(name, nlen) && (strchr(value, ';') || win_abs(value))) {
+        size_t cap = strlen(value) * 2 + WPATH, o = 0;
+        char *out = malloc(cap);
+        if (!out) return NULL;
+        out[0] = 0;
+        for (const char *p = value; ; ) {
+            const char *e = strchr(p, ';');
+            size_t l = e ? (size_t)(e - p) : strlen(p);
+            char one[WPATH];
+            snprintf(one, sizeof one, "%.*s", (int)(l < sizeof one ? l : sizeof one - 1), p);
+            const char *keep = one;
+            if (one[0] && win_abs(one) && !win_to_native(one, n1, sizeof n1, &dev) && !dev) keep = n1;
+            if (o + strlen(keep) + 2 > cap) break;
+            if (one[0]) o += (size_t)snprintf(out + o, cap - o, "%s%s", o ? ":" : "", keep);
+            if (!e) break;
+            p = e + 1;
+        }
+        return out;
+    }
+    if (win_abs(value) && !strchr(value, ';') && !win_to_native(value, n1, sizeof n1, &dev) && !dev) return strdup(n1);
+    return NULL;
+}
+static void env_to_windows(void) {
+    size_t n = 0;
+    for (char **e = environ; *e; e++) n++;
+    char **copy = calloc(n + 1, sizeof(char *));
+    if (!copy) return;
+    for (size_t i = 0; i < n; i++) copy[i] = strdup(environ[i]);         /* setenv changes environ: walk a copy */
+    for (size_t i = 0; i < n; i++) {
+        char *eq = copy[i] ? strchr(copy[i] + 1, '=') : NULL;
+        if (!eq) { free(copy[i]); continue; }
+        *eq = 0;
+        char *v = win_env_value(copy[i], strlen(copy[i]), eq + 1);
+        if (v) { setenv(copy[i], v, 1); free(v); }
+        free(copy[i]);
+    }
+    free(copy);
+}
+
+/* A program that CreateProcess started (winrun --cmdline, proc.c) keeps the variables its parent gave it; the first winrun sets them. */
+int winrun_child;
+static void put(const char *name, const char *value) {
+    if (winrun_child && getenv(name)) return;
+    setenv(name, value, 1);
+}
+
 /* The variables a Windows program expects, set in winrun's own environment (GetEnvironmentVariable and GetEnvironmentStrings read it), and the profile's
- * AppData folders, made when the home is there and ours to write. */
+ * AppData folders, made when the home is there and ours to write. windows-proc: then the native paths in the others in Windows form. */
 void winrun_paths_init(void) {
     const char *home = getenv("HOME");
     struct passwd *pw = getpwuid(getuid());
@@ -298,28 +385,29 @@ void winrun_paths_init(void) {
         for (char *q = host; *q; q++) { if (*q == '\n') { *q = 0; break; } if (*q >= 'a' && *q <= 'z') *q -= 32; }
         if (!host[0]) snprintf(host, sizeof host, "GENSOKYO");
     }
-    setenv("USERPROFILE", g_profile, 1);
-    snprintf(v, sizeof v, "%s\\AppData\\Roaming", g_profile); setenv("APPDATA", v, 1);
-    snprintf(v, sizeof v, "%s\\AppData\\Local", g_profile); setenv("LOCALAPPDATA", v, 1);
-    snprintf(v, sizeof v, "%s\\AppData\\Local\\Temp", g_profile); setenv("TEMP", v, 1); setenv("TMP", v, 1);
-    setenv("HOMEDRIVE", "C:", 1);
-    setenv("HOMEPATH", g_profile + 2, 1);
-    setenv("USERNAME", g_user, 1);
-    setenv("PROGRAMDATA", "C:\\ProgramData", 1);
-    setenv("ALLUSERSPROFILE", "C:\\ProgramData", 1);
-    setenv("PUBLIC", "C:\\Users\\Public", 1);
-    setenv("SystemDrive", "C:", 1);
-    setenv("SystemRoot", "C:\\Windows", 1);
-    setenv("windir", "C:\\Windows", 1);
-    setenv("ProgramFiles", "C:\\Program Files", 1);
-    setenv("ProgramFiles(x86)", "C:\\Program Files (x86)", 1);
-    setenv("ProgramW6432", "C:\\Program Files", 1);
-    setenv("CommonProgramFiles", "C:\\Program Files\\Common Files", 1);
-    setenv("OS", "Windows_NT", 1);
-    setenv("PATHEXT", ".COM;.EXE;.BAT;.CMD", 1);
-    setenv("COMPUTERNAME", host, 1);
-    setenv("PROCESSOR_ARCHITECTURE", "AMD64", 1);
-    setenv("NUMBER_OF_PROCESSORS", "1", 1);
+    put("USERPROFILE", g_profile);
+    snprintf(v, sizeof v, "%s\\AppData\\Roaming", g_profile); put("APPDATA", v);
+    snprintf(v, sizeof v, "%s\\AppData\\Local", g_profile); put("LOCALAPPDATA", v);
+    snprintf(v, sizeof v, "%s\\AppData\\Local\\Temp", g_profile); put("TEMP", v); put("TMP", v);
+    put("HOMEDRIVE", "C:");
+    put("HOMEPATH", g_profile + 2);
+    put("USERNAME", g_user);
+    put("PROGRAMDATA", "C:\\ProgramData");
+    put("ALLUSERSPROFILE", "C:\\ProgramData");
+    put("PUBLIC", "C:\\Users\\Public");
+    put("SystemDrive", "C:");
+    put("SystemRoot", "C:\\Windows");
+    put("windir", "C:\\Windows");
+    put("ProgramFiles", "C:\\Program Files");
+    put("ProgramFiles(x86)", "C:\\Program Files (x86)");
+    put("ProgramW6432", "C:\\Program Files");
+    put("CommonProgramFiles", "C:\\Program Files\\Common Files");
+    put("OS", "Windows_NT");
+    put("PATHEXT", ".COM;.EXE;.BAT;.CMD");
+    put("COMPUTERNAME", host);
+    put("PROCESSOR_ARCHITECTURE", "AMD64");
+    put("NUMBER_OF_PROCESSORS", "1");
+    env_to_windows();
 }
 
 /* The known folders (KNOWNFOLDERID, from KnownFolders.h's values as Microsoft Learn lists them) and their CSIDL numbers (-1: none): rel is a folder of the

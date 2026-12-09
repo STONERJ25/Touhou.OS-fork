@@ -8,6 +8,7 @@
 #include "panicrec.h"
 #include "cpuinfo.h"
 #include "process.h"                                                    /* USER_TOP */
+#include "spinlock.h"
 
 static const char *const exc_name[32] = {
     "Divide Error (#DE)", "Debug (#DB)", "Non-Maskable Interrupt", "Breakpoint (#BP)",
@@ -93,16 +94,63 @@ static void handle_exception(TrapFrame *tf) {
         describe_page_fault(tf, cr2, why, sizeof why);
         panic_frame(tf, "BOUNDARY VIOLATION: %s", why);
     }
-    if (v == 2) {                                                       /* before the user-fault hook: an NMI that arrives in user mode is not that process's doing */
-        klog("Eiki", "NMI received (rip=%#lx)", tf->rip);
-        return;
-    }
     if (from_user && g_user_fault_hook && g_user_fault_hook(tf, 0)) return;
     panic_frame(tf, "EXCEPTION %lu: %s%s", v, exc_name[v], from_user ? " in user mode" : " in kernel mode");
 }
 
+/*
+ * NMI and machine check (SMP phase B, docs/SMP.md): they can arrive anywhere, inside any interrupts-off section, while this CPU writes the
+ * console or holds a lock, and on the IST stack of isr_paranoid, where a task switch would be fatal. So their handlers only write the CPU's
+ * own record (kernel/include/percpu.h) and return: no log line, no lock, no schedule(). The log lines are the watcher's (smp.c, every 500 ms,
+ * for every CPU). isr_paranoid leaves in the frame's error word whether the entry had to SWAPGS (a user GS base was loaded).
+ */
+static void nmi_record(TrapFrame *tf) {
+    Cpu *c = this_cpu();
+    c->nmi_rip = tf->rip;
+    c->nmi_user = (tf->cs & 3) == 3;
+    c->nmi_gs_swapped = tf->error != 0;
+    __atomic_add_fetch(&c->nmis, 1, __ATOMIC_RELEASE);
+}
+
+#define MSR_MCG_CAP     0x179
+#define MSR_MCG_STATUS  0x17A
+#define MSR_MC0_STATUS  0x401
+
+/* A machine check (Intel SDM vol. 3B 15.10): the first valid bank kept for the log, every valid one cleared, then MCG_STATUS (with MCIP still set a
+ * second machine check would shut the processor down, which on a PC resets the machine). It goes on where it was when RIPV says it can, and is a
+ * panic otherwise (the CPU cannot resume the interrupted instruction). cpu_init turns CR4.MCE on, so this runs instead of a shutdown. */
+static void mce_record(TrapFrame *tf) {
+    Cpu *c = this_cpu();
+    u64 mcg = 0;
+    if (g_cpu.feat_edx & (1U << 14)) {                                  /* CPUID.1:EDX.MCA: the banks exist */
+        u64 cap = rdmsr(MSR_MCG_CAP);
+        mcg = rdmsr(MSR_MCG_STATUS);
+        bool first = true;
+        for (u32 b = 0; b < (cap & 0xFF) && b < 32; b++) {
+            u64 st = rdmsr(MSR_MC0_STATUS + 4 * b);
+            if (!(st & (1UL << 63))) continue;                          /* VAL */
+            if (first) {
+                c->mce_bank = b;
+                c->mce_status = st;
+                c->mce_addr = (st & (1UL << 58)) ? rdmsr(MSR_MC0_STATUS + 4 * b + 1) : 0;     /* ADDRV: MCi_ADDR */
+                first = false;
+            }
+            wrmsr(MSR_MC0_STATUS + 4 * b, 0);
+        }
+        wrmsr(MSR_MCG_STATUS, 0);
+    }
+    c->mce_mcg = mcg;
+    c->mce_rip = tf->rip;
+    __atomic_add_fetch(&c->mces, 1, __ATOMIC_RELEASE);
+    if (!(mcg & 1)) panic_frame(tf, "MACHINE CHECK: bank %u status %#lx address %#lx, MCG_STATUS %#lx: the interrupted instruction cannot go on", c->mce_bank,
+                                (unsigned long)c->mce_status, (unsigned long)c->mce_addr, (unsigned long)mcg);
+}
+
 void trap_handler(TrapFrame *tf) {
     u64 v = tf->vector;
+    if (v == 2) { nmi_record(tf); return; }                             /* (no task_on_trap_return below: see nmi_record) */
+    if (v == 18) { mce_record(tf); return; }
+    u64 giant = irq_save();                                             /* Giant: every way into the kernel with interrupts off takes it (docs/SMP.md); they stay off */
     if (g_smap_enabled && unlikely(read_rflags() & RFLAGS_AC)) {        /* isr.asm cleared it: a handler that runs with AC set has SMAP switched off (tests/case_hardening2.py sets AC in user mode and waits for ticks) */
         static bool said;
         if (!said) { said = true; KWARN("EFLAGS.AC is set inside the handler of vector %lu (rip %#lx)", v, tf->rip); }
@@ -123,4 +171,6 @@ void trap_handler(TrapFrame *tf) {
         lapic_eoi();
     }
     task_on_trap_return(tf);
+    irq_restore(giant);
+    if ((tf->cs & 3) == 3) giant_check_user_return();
 }

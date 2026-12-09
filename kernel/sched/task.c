@@ -1,26 +1,22 @@
-/* Round-robin preemptive scheduler for a single CPU. All tasks live on one circular list; blocked/sleeping tasks are
- * skipped by state. Critical sections are interrupt-disabled regions (the "spinlock" of a uniprocessor kernel). */
+/* Round-robin preemptive scheduler. All tasks live on one circular list; blocked/sleeping tasks are skipped by state. Critical sections are
+ * interrupt-disabled regions, which also hold Giant (kernel/include/cpu.h, docs/SMP.md). What used to be the scheduler's globals (the running
+ * task, the idle task, the reap list, need_resched, the tick's flags, the loaded FS and user GS bases) lives in the CPU's own record
+ * (kernel/include/percpu.h); in SMP phase B one processor still runs every task and the others are parked. */
 #include "task.h"
 #include "kernel.h"
 #include "cpu.h"
 #include "mm.h"
 #include "irq.h"
 #include "process.h"
+#include "percpu.h"
+#include "spinlock.h"
 
 extern char boot_stack_top[];
 
-Task *g_current;
 bool (*g_signal_pending_hook)(void);
 static Task g_boot_task;
-static Task *g_idle;
 static Task *g_list;
 static int g_next_tid = 1;
-static volatile bool g_need_resched;
-static volatile bool g_tick_pending;    /* sched_tick ran in this interrupt: task_on_trap_return still has to say whether it interrupted user mode */
-static u32 g_tick_charge;               /* and how many ticks of CPU time that tick charged (sched_tick's argument) */
-static Task *g_reap;
-static u64 g_gs_loaded;                 /* what IA32_GS_BASE holds right now (0 at boot: gdt.c loads a zero-based selector into gs) */
-static u64 g_fs_loaded;                 /* what IA32_FS_BASE holds right now: user threads load their own TLS base when they run */
 static int g_nuser_threads;             /* Tasks that belong to a Process (all user threads, in every process) */
 static u8 g_fpu_default[512] ALIGNED(16);
 
@@ -86,15 +82,19 @@ void process_cpu_ticks(const Process *p, u64 *user, u64 *total) {
 
 void task_set_fs_base(Task *t, u64 base) {
     u64 f = irq_save();
+    Cpu *c = this_cpu();
     t->fs_base = base;
-    if (t == g_current && t->proc && base != g_fs_loaded) { wrmsr(MSR_FS_BASE, base); g_fs_loaded = base; }
+    if (t == c->cur_task && t->proc && base != c->fs_loaded) { wrmsr(MSR_FS_BASE, base); c->fs_loaded = base; }
     irq_restore(f);
 }
 
+/* The user GS base waits in IA32_KERNEL_GS_BASE while the kernel runs (IA32_GS_BASE is the CPU's record); the SWAPGS on the way back to ring 3
+ * makes it the program's GS base (isr.asm, syscall.asm). */
 void task_set_gs_base(Task *t, u64 base) {
     u64 f = irq_save();
+    Cpu *c = this_cpu();
     t->gs_base = base;
-    if (t == g_current && t->proc && base != g_gs_loaded) { wrmsr(MSR_GS_BASE, base); g_gs_loaded = base; }
+    if (t == c->cur_task && t->proc && base != c->user_gs_loaded) { wrmsr(MSR_KERNEL_GS, base); c->user_gs_loaded = base; }
     irq_restore(f);
 }
 
@@ -112,23 +112,25 @@ void sched_init(void) {
     g_boot_task.kstack_top = (u64)boot_stack_top;
     g_boot_task.pml4 = vmm_kernel_pml4();
     g_boot_task.slice = SCHED_SLICE;
-    g_current = &g_boot_task;
+    this_cpu()->cur_task = &g_boot_task;
     list_add(&g_boot_task);
     fpu_save(g_fpu_default);
     tss_set_rsp0((u64)boot_stack_top);
 
-    g_idle = task_create_common("idle", idle_loop, NULL, false, NULL);
-    if (!g_idle) panic("cannot create the idle task");
+    this_cpu()->idle = task_create_common("idle", idle_loop, NULL, false, NULL);
+    if (!this_cpu()->idle) panic("cannot create the idle task");
 }
 
 void task_print_current(void) {
-    if (g_current) printk("task: %s (tid %d)\n", g_current->name, g_current->tid);
+    Task *t = this_cpu()->cur_task;
+    if (t) printk("task: %s (tid %d)\n", t->name, t->tid);
 }
 
-/* Runs on a new task's own stack right before its entry function. */
-void task_first_run(void) {
-    Task *z = g_reap;
-    g_reap = NULL;
+/* Frees the stacks of dead detached tasks this CPU has left (never the stack it runs on). */
+static void reap_dead(void) {
+    Cpu *c = this_cpu();
+    Task *z = c->reap;
+    c->reap = NULL;
     while (z) {
         Task *n = z->wq_next;
         list_remove(z);
@@ -140,7 +142,14 @@ void task_first_run(void) {
 }
 
 static void reap(void) {
-    if (g_reap) task_first_run();
+    if (this_cpu()->reap) reap_dead();
+}
+
+/* Runs on a new task's own stack right before its entry function (task_entry_trampoline) or its first return to ring 3 (fork_child_start). It came out
+ * of the schedule() of whatever ran before it, inside that schedule()'s section: it starts outside every section, so Giant is given back. */
+void task_first_run(void) {
+    reap_dead();
+    giant_task_start();
 }
 
 /* The time slice, in ticks, for a nice value: SCHED_SLICE at 0, 1 tick at 19, 110 at -20. The round robin itself is unchanged, so
@@ -153,33 +162,37 @@ static int slice_for(int nice) {
     return SCHED_SLICE + (-nice) * 5;
 }
 
-static Task *pick_next(Task *prev) {
+static Task *pick_next(Task *prev, Task *idle) {
     Task *t = prev;
     do {
         t = t->next;
-        if (t != g_idle && t->state == TASK_READY) return t;
+        if (t != idle && t->state == TASK_READY) return t;
     } while (t != prev);
-    if (prev != g_idle && prev->state == TASK_RUNNING) return prev;
-    return g_idle;
+    if (prev != idle && prev->state == TASK_RUNNING) return prev;
+    return idle;
 }
 
 void schedule(void) {
     u64 f = irq_save();
-    Task *prev = g_current;
+    Cpu *c = this_cpu();
+    Task *prev = c->cur_task;
     if (prev->state != TASK_RUNNING) prev->kspin = 0;           /* it chose to sleep, block or end: not a task that never gives the CPU up (the lockup detector) */
-    Task *next = pick_next(prev);
+    Task *next = pick_next(prev, c->idle);
     if (next != prev) {
         if (prev->state == TASK_RUNNING) prev->state = TASK_READY;
         next->state = TASK_RUNNING;
         next->slice = slice_for(next->nice);
-        g_current = next;
+        c->cur_task = next;
         tss_set_rsp0(next->kstack_top);
         if (next->pml4 != prev->pml4) vmm_switch(next->pml4);
-        if (next->proc && next->fs_base != g_fs_loaded) { wrmsr(MSR_FS_BASE, next->fs_base); g_fs_loaded = next->fs_base; }
-        if (next->proc && next->gs_base != g_gs_loaded) { wrmsr(MSR_GS_BASE, next->gs_base); g_gs_loaded = next->gs_base; }
+        if (next->proc && next->fs_base != c->fs_loaded) { wrmsr(MSR_FS_BASE, next->fs_base); c->fs_loaded = next->fs_base; }
+        if (next->proc && next->gs_base != c->user_gs_loaded) { wrmsr(MSR_KERNEL_GS, next->gs_base); c->user_gs_loaded = next->gs_base; }
         if (prev->fpu) fpu_save(prev->fpu);
         if (next->fpu) fpu_restore(next->fpu);
+        lockcheck_schedule();                   /* (no spinlock may be held into a switch; Giant may: its depth goes with the task) */
+        prev->giant_depth = c->giant_depth;
         context_switch(&prev->rsp, next->rsp);
+        this_cpu()->giant_depth = prev->giant_depth;    /* this task again (on whichever CPU picked it): its own depth */
         reap();
     } else {
         prev->slice = slice_for(prev->nice);
@@ -188,18 +201,19 @@ void schedule(void) {
 }
 
 void task_on_trap_return(TrapFrame *tf) {
-    if (g_tick_pending) {                       /* the interrupt that has just been handled was the timer's: its frame says what it interrupted */
-        g_tick_pending = false;
-        Task *c = g_current;
+    Cpu *cpu = this_cpu();
+    if (cpu->tick_pending) {                    /* the interrupt that has just been handled was the timer's: its frame says what it interrupted */
+        cpu->tick_pending = false;
+        Task *c = cpu->cur_task;
         if (c->proc) {
             bool user = (tf->cs & 3) == 3;
-            if (user) c->utime_ticks += g_tick_charge;
-            if (c->proc->itimer_virt | c->proc->itimer_prof) ktimers_cpu_tick(c->proc, user, g_tick_charge);        /* setitimer(ITIMER_VIRTUAL, ITIMER_PROF) */
+            if (user) c->utime_ticks += cpu->tick_charge;
+            if (c->proc->itimer_virt | c->proc->itimer_prof) ktimers_cpu_tick(c->proc, user, cpu->tick_charge);        /* setitimer(ITIMER_VIRTUAL, ITIMER_PROF) */
         }
-        lockup_tick(c, tf, c == g_idle);                                                            /* the soft-lockup detector (kernel/sched/watchdog.c) */
+        lockup_tick(c, tf, c == cpu->idle);                                                         /* the soft-lockup detector (kernel/sched/watchdog.c) */
     }
-    if (g_need_resched) {
-        g_need_resched = false;
+    if (cpu->need_resched) {
+        cpu->need_resched = false;
         schedule();
     }
     if ((tf->cs & 3) == 3) signal_deliver(tf);
@@ -246,11 +260,13 @@ void sched_tick(u32 charge) {
             t = t->next;
         } while (t != g_list);
     }
-    g_current->cpu_ticks += charge;                 /* the ticks of real time since the previous one (kernel/drivers/timer.c, tick_charge): usually 1 */
-    g_tick_charge = charge;
-    g_tick_pending = true;
-    if (g_current == g_idle) g_need_resched = true;
-    else if (--g_current->slice <= 0) g_need_resched = true;
+    Cpu *c = this_cpu();
+    Task *cur = c->cur_task;
+    cur->cpu_ticks += charge;                       /* the ticks of real time since the previous one (kernel/drivers/timer.c, tick_charge): usually 1 */
+    c->tick_charge = charge;
+    c->tick_pending = true;
+    if (cur == c->idle) c->need_resched = true;
+    else if (--cur->slice <= 0) c->need_resched = true;
 }
 
 static Task *task_create_common(const char *name, void (*entry)(void *), void *arg, bool detached, Process *proc) {
@@ -357,12 +373,13 @@ Task *task_create_fork(const char *name, const TrapFrame *tf, Process *proc) {
 
 NORETURN void task_exit(int code) {
     cli();
-    Task *t = g_current;
+    Cpu *c = this_cpu();
+    Task *t = c->cur_task;
     t->exit_code = code;
     t->state = TASK_ZOMBIE;
     if (t->detached) {
-        t->wq_next = g_reap;
-        g_reap = t;
+        t->wq_next = c->reap;
+        c->reap = t;
     }
     schedule();
     panic("zombie task %s was scheduled again", t->name);
@@ -371,7 +388,7 @@ NORETURN void task_exit(int code) {
 void task_exit_current(int code) { task_exit(code); }
 
 void task_yield(void) {
-    g_current->kspin = 0;                       /* a yield is the task giving the CPU up: not a lockup */
+    current->kspin = 0;                         /* a yield is the task giving the CPU up: not a lockup */
     schedule();
 }
 
@@ -386,8 +403,8 @@ void task_yield(void) {
 void task_sleep_ms(u64 ms) {
     if (!ms) { task_yield(); return; }
     u64 f = irq_save();
-    g_current->wake_ms = uptime_ms() + ms;
-    g_current->state = TASK_SLEEPING;
+    current->wake_ms = uptime_ms() + ms;
+    current->state = TASK_SLEEPING;
     schedule();
     irq_restore(f);
 }
@@ -429,7 +446,7 @@ static void wq_enqueue(WaitQueue *wq, Task *t) {
 }
 
 void wq_block(WaitQueue *wq) {
-    Task *t = g_current;
+    Task *t = current;
     t->timed = false;
     wq_enqueue(wq, t);
     t->state = TASK_BLOCKED;
@@ -437,7 +454,7 @@ void wq_block(WaitQueue *wq) {
 }
 
 bool wq_block_timeout(WaitQueue *wq, u64 ms) {
-    Task *t = g_current;
+    Task *t = current;
     t->timed = true;
     t->timed_out = false;
     t->wake_ms = uptime_ms() + ms;                  /* (rounded down: a relative wait, see task_sleep_ms; callers with a deadline pass deadline - uptime_ms()) */

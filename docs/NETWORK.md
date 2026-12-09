@@ -8,7 +8,7 @@ machines (the kernel log tag is `[Yukari]`). It speaks IPv4 and IPv6 side by sid
 ```
  tools (ifconfig ip route ping ping6 netstat ss nslookup host fetch wget nc sntp ntpdate httpd)   user/bin/kappabox/net_*.c
    |  libgap: sockets, getaddrinfo / gethostbyname / getservbyname, inet_*, select      user/libc/src/{socket,netdb,inet}.c
-   v  system calls 70-76 (socket..socketpair, both families) and 90-96 (sendto ... netctl)
+   v  system calls 70-76 (socket..socketpair, both families), 90-96 (sendto ... netctl), 125-126 (sendmsg, recvmsg)
  sockets: Sock, UDP, ICMP and ICMPv6 "ping" sockets, syscall glue                   kernel/net/{sock,sockcall}.c
  TCP: state machine, rings indexed by sequence number (over IPv4 and IPv6)          kernel/net/tcp.c
  IPv4 + ICMP + ARP + routing + fragments, the loopback, the Yukari thread          kernel/net/net.c
@@ -105,6 +105,17 @@ machines (the kernel log tag is `[Yukari]`). It speaks IPv4 and IPv6 side by sid
   (and so every state change of a TCP, UDP or ICMP socket) wakes, and a `PollWaiter` attached to that queue (`kernel/fs/pollq.c`, `kernel/include/pollq.h`) tells the
   waiting call. AF_UNIX sockets did the same with the queue of their connection (streams) or their own (datagrams); the contract for any file type is in [COMPAT](COMPAT.md#the-readiness-interface).
   Options for UNIX sockets: `SO_PEERCRED`, `SO_PASSCRED`, `SO_TYPE`, ...; a UNIX socket can be a datagram socket, can be bound to a path or to an abstract name and can carry open files in a message.
+* **`sendmsg` and `recvmsg` for native programs** (2026-12-08, [WAYLAND.md](WAYLAND.md) phase W0: a Wayland compositor receives every client's buffers as open
+  files). System calls 125 and 126 are the Linux personality's handlers (`kernel/linux/net.c`, registered for the native numbers there), not a second copy: the
+  native `struct msghdr`, `struct cmsghdr`, `struct iovec` (`<sys/uio.h>`) and `struct ucred` in `<sys/socket.h>` have Linux's layout, and `SOL_SOCKET`,
+  `SCM_RIGHTS`, `SCM_CREDENTIALS`, `SO_PASSCRED`, `MSG_CTRUNC` and `MSG_CMSG_CLOEXEC` Linux's values (`shared/netabi.h`), with the `CMSG_*` macros of POSIX. On an
+  AF_UNIX socket a message carries up to 253 open files (`SCM_RIGHTS`) and the sender's credentials to a socket with `SO_PASSCRED` (`SCM_CREDENTIALS`); the
+  descriptors that arrive become the receiver's (close-on-exec with `MSG_CMSG_CLOEXEC`), those that do not fit in the control buffer are closed and `MSG_CTRUNC`
+  says so; an Internet socket takes the vectors and a destination. What differs between the personalities is decided by the caller's own ABI further down, as for
+  `recv` (a stream whose peer closed with data unread gives a Linux program `ECONNRESET` once and a native one end of file). **`poll` takes any number of
+  descriptors up to `RLIMIT_NOFILE`** (until then 64), through the same code as the Linux `poll` (`pollq_poll_user` in `kernel/fs/pollq.c`; a negative descriptor
+  is still `POLLNVAL` for a native program), and **`ppoll`** (128) adds a `struct timespec` time limit and a signal mask for the wait, as `sigsuspend` sets one.
+  Checked by `user/test/fdpass.c` (`wayland_native_fd_passing`).
 * **`SYS_netctl`** (96) is how the tools read and change interfaces, routes and the ARP cache and restart DHCP (structures in
   `shared/netabi.h`); changing anything needs root.
 * **libgap** also gained `htons/htonl/ntohs/ntohl`, `inet_aton/addr/ntoa/pton/ntop`, `select`, `sockaddr_in`, `netdb.h`,

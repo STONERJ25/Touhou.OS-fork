@@ -10,8 +10,9 @@ bridge is built yet. What exists is the measuring tool, `tools/wayland-probe.py`
 The short form of the recommendations (the decisions are at the end): **a native program, `wayland-bridge`, one per session, that is a Fairies client
 and a Wayland server on `/run/user/UID/wayland-0`; every toplevel and popup becomes a Fairies window whose buffer the bridge fills by copying the client's
 shared-memory buffer; server-side decorations (Fairies' frames) for every client that agrees to them; a hand-written US keymap instead of libxkbcommon;
-GTK 3 first, then Mesa, then SDL, Qt and Xwayland.** The distribution's GTK 3 and Mesa already make no system call the Linux personality does not answer
-(measured); the kernel work is small and almost all of it is on the native side.
+GTK 3 first, then Mesa, then SDL, Qt and Xwayland.** The distribution's GTK 3 and 4, Qt 6, SDL 2, Mesa and Xwayland make no system call the Linux personality
+does not answer (measured; the exceptions are System V shared memory for X's MIT-SHM, which Xwayland can be told not to use, and xterm's `setfsuid`); the
+kernel work is small and almost all of it is on the native side.
 
 ## Where we start (read from the tree on 2026-12-08)
 
@@ -39,9 +40,10 @@ GTK 3 first, then Mesa, then SDL, Qt and Xwayland.** The distribution's GTK 3 an
   /srv /etc` only, so `/run` stays tmpfs and AF_UNIX sockets can be made in it). Nothing makes `/run/user/UID`, and nothing sets `XDG_RUNTIME_DIR` or
   `WAYLAND_DISPLAY`.
 * **On this PC** (WSL's Ubuntu 24.04, nothing installed for this work): GTK 3.24.41, Mesa 25.2.8 with llvmpipe (LLVM 20.1.2) and lavapipe, libwayland
-  1.22.0, libxkbcommon 1.6.0, xkb-data, GLib 2.80, dbus. **Not there:** GTK 4, Qt (5 or 6), SDL (2 or 3), Xwayland, xterm and the X applications, weston,
-  mesa-utils, the protocol XML files (`wayland-protocols`, `libwayland-dev`), strace. WSLg runs a compositor on `/run/user/1000/wayland-0`; it was not used
-  (a window would open on the owner's desktop).
+  1.22.0, libxkbcommon 1.6.0, xkb-data, GLib 2.80, dbus. **Not there when this plan was written:** GTK 4, Qt (5 or 6), SDL (2 or 3), Xwayland, xterm and the X
+  applications, weston, mesa-utils, the protocol XML files (`wayland-protocols`, `libwayland-dev`), strace. (Later the same day, at the owner's yes, the lead
+  installed GTK 4.14.5, Qt 6.4.2 with its Wayland plugin, SDL 2.30.0, Xwayland 23.2.6, xterm 390 and mesa-utils: "GTK 4, Qt 6, SDL 2 and Xwayland" below.)
+  WSLg runs a compositor on `/run/user/1000/wayland-0`; it was not used (a window would open on the owner's desktop).
 
 ## What the clients need (measured on 2026-12-08)
 
@@ -172,16 +174,46 @@ from the distribution's `xkb-data`; the bridge is a native program and cannot li
 Shift with Caps Lock, Num Lock, Shift with Num Lock) give the same keysym and the same text**; the real modifiers have the same indices (Shift 0, Lock 1,
 Control 2, Mod1 3, Mod2 4, Mod4 6). Every GTK run above typed with it.
 
-### Not measured here (not installed on this PC)
+### GTK 4, Qt 6, SDL 2 and Xwayland (measured on 2026-12-08, after the owner's yes to decision 4)
 
-From the toolkits' documentation and their known behaviour, to be checked by rerunning the probe as soon as the packages are on the PC (decision 4):
+The lead installed into WSL's Ubuntu: GTK 4.14.5 (with `gtk4-demo` and `gtk4-widget-factory`), Qt 6.4.2 with its Wayland platform plugin, SDL 2.30.0,
+Xwayland 23.2.6, xterm 390 and mesa-utils (`glxgears`, `es2gears_wayland`). The probe has a client for each (`--client gtk4` through ctypes; `qt6` and `sdl2`,
+small programs of the same shape as the GTK ones, compiled on first use into `build/wayland/` from sources inside the probe; `xwayland`, `xwayland-rootless`,
+`xwayland-glxgears`); every run had `GALLIUM_DRIVER=llvmpipe LIBGL_ALWAYS_SOFTWARE=1`, so Mesa did what it will do on TouhouOS.
 
-| client | insists on | likes | notes |
+| | GTK 4.14.5 | Qt 6.4.2 (Widgets) | SDL 2.30.0 |
 |---|---|---|---|
-| **GTK 4** (4.14 in Ubuntu 24.04) | as GTK 3 | `wp_viewporter`, `wp_fractional_scale_manager_v1`, `wp_presentation`, `wp_single_pixel_buffer_manager_v1`, `wp_cursor_shape_manager_v1`, `zxdg_output_manager_v1`, text-input v3, primary selection, activation | always draws its own decorations (header bar, shadow, rounded corners), so it needs `xdg_toplevel.move`/`resize`; renders with OpenGL (EGL) by default, so it needs Mesa (W3) or `GSK_RENDERER=cairo` |
-| **Qt 6** (6.4 in Ubuntu 24.04; needs `qt6-wayland`, without which Qt uses X11) | `wl_compositor`, `wl_shm`, `xdg_wm_base`, `wl_seat` | `zxdg_decoration_manager_v1` (server-side; otherwise Qt draws its own frame), viewporter, text-input, primary selection, `zxdg_output_manager_v1`, activation; fractional scale and cursor shape in newer Qt 6 releases | widgets draw in software into `wl_shm`; Qt Quick wants OpenGL (Mesa) or `QT_QUICK_BACKEND=software` |
-| **SDL 2** (2.30 in Ubuntu 24.04) and **SDL 3** (not in it) | `wl_compositor`, `wl_shm`, `xdg_wm_base`, `wl_seat` | `zxdg_decoration_manager_v1` (or libdecor), relative pointer and pointer constraints (games), viewporter (emulated display modes), idle inhibit, activation, fractional scale and tearing control (SDL 3) | to check first (from what is known of SDL's design, not measured): its Wayland driver has no shared-memory framebuffer of its own, so `SDL_GetWindowSurface` and the renderer would present through OpenGL ES, which makes Mesa (W3) a prerequisite even for "software" programs; whether SDL 2 picks Wayland or X11 by itself depends on its version and on what the compositor offers, and `SDL_VIDEODRIVER=wayland` decides |
-| **Xwayland** | `wl_compositor`, `wl_shm`, `wl_seat`, `wl_output`; `xdg_wm_base` when rootful | `zxdg_output_manager_v1`, `wp_viewporter`, relative pointer and pointer constraints, `xwayland_shell_v1` (rootless), `zwp_linux_dmabuf_v1` (for its GPU path, which does not apply) | see "Xwayland" below |
+| picks Wayland by itself (`WAYLAND_DISPLAY` set, no `DISPLAY`) | yes | yes (no `QT_QPA_PLATFORM`, no `XDG_SESSION_TYPE` needed) | yes (`SDL video driver: wayland`) |
+| globals bound, everything offered | 24: as GTK 3 plus `wp_viewporter`, `wp_fractional_scale_manager_v1`, `wp_presentation`, `xdg_wm_dialog_v1`, idle inhibit, `zxdg_exporter_v2`/`importer_v2` (`wl_compositor` 5, `wl_seat` 8, `wl_output` 3) | 14: `wl_compositor` 4, `wl_seat` 7, `wl_output` 2, `xdg_wm_base` 2, `zxdg_decoration_manager_v1`, `wp_presentation`, `xdg_activation_v1`, xdg-output, primary selection, tablet, gestures | 19: `zxdg_decoration_manager_v1`, `wp_viewporter`, `wp_fractional_scale_manager_v1`, relative pointer, pointer constraints, idle and shortcuts inhibit, text-input v3, `xdg_wm_base` 3, `wl_seat` 8 |
+| cannot do without (core offered, one left out) | `wl_compositor`, `wl_shm`, `wl_data_device_manager`, `xdg_wm_base` (each a clean "not using Wayland display", status 1); no input without `wl_seat`; `wl_output` and `wl_subcompositor` optional | crashes (SIGSEGV) without `wl_compositor` or `wl_shm`; no window without `xdg_wm_base` ("Loading shell integration failed"); no input without `wl_seat`; works without `wl_data_device_manager` (no clipboard) and `wl_output` ("Creating a fake screen") | crashes (SIGSEGV) without `wl_compositor`, `wl_shm` or `xdg_wm_base`; **refuses without `wl_output`** ("The video driver did not add any displays", status 1); no input without `wl_seat`; works without `wl_data_device_manager` |
+| decorations | a plain window takes server-side ones through the KDE protocol (opaque 360 x 160 buffer); **`gtk4-demo` and `gtk4-widget-factory`, header-bar programs like most of GNOME's, ask for client mode** and draw their own (shadow of 14/12/14/17 pixels, 38 corner pixels not opaque) | server-side through `zxdg_decoration_manager_v1`; with none offered its own frame, **without a shadow** (the window geometry is the whole 366 x 193 buffer) | asks for `server_side` (`set_mode`); with no decoration protocol, libdecor's cairo plugin draws its frame as subsurfaces (a 320 x 37 title bar, shadow pieces of 368 x 248 and 368 x 285) |
+| who draws the buffers | **Mesa**: OpenGL through EGL by default (the buffers are `mesa-shared` memfds; `ARGB8888`); `GSK_RENDERER=cairo` draws in software and works the same | Qt itself, in software (`XRGB8888`/`ARGB8888`); it probes EGL at start and carries on without | **Mesa, in every mode**: the default renderer is `opengl`, and the software renderer and `SDL_GetWindowSurface` present through EGL as well (`mesa-shared` memfds) |
+| input, clipboard, popups | typing, copy and paste as GTK 3; clipboard types `text/plain;charset=utf-8` and `text/plain`; context menu as `xdg_popup`, anchor bottom-left, gravity bottom-right, adjustment 57, `reactive`; 3-pixel shadow | typing, copy and paste; types `text/plain`, `text/plain;charset=utf-8`; context menu `xdg_popup` anchor top-left, gravity bottom-right, adjustment 15 (slide, flip), no shadow | 17 characters typed, 17 text events (with text-input v3 enabled and no input method behind it); relative mode asks `get_relative_pointer` and `lock_pointer` (persistent); fullscreen asks `set_fullscreen` and draws 1024 x 768 when told so |
+| scale 2 | with fractional scaling (2.0) offered: 720 x 320 at buffer scale 1, shown through `wp_viewporter` at 360 x 160; **without it, it stayed at 1x** although its surface was on a scale-2 output | buffer scale 2 (720 x 320, a 48 x 48 cursor) | not tried |
+| system calls | 64, all in the Linux table | 57, all | 54, all |
+| `memfd` | `MFD_CLOEXEC \| MFD_ALLOW_SEALING`, seals `SEAL \| SHRINK` (all three) | | |
+
+GTK 4 also prints "Unable to acquire session bus" and carries on; its first frame took 3.8 s with OpenGL (llvmpipe starting) and 0.3 s with cairo. Qt warned
+"Creating a fake screen" until the probe sent `wl_output.done` after the `zxdg_output_v1` events, as version 3 of xdg-output wants: a lesson for the bridge.
+
+**Xwayland 23.2.6** (the probe starts it as a compositor does, with a listening socket of its own handed over by `-listenfd`; Xwayland refuses a
+`/tmp/.X11-unix` without the sticky bit, which WSLg's lacks):
+
+* **Rootful** (`-geometry 640x480`): one `xdg_toplevel` titled "Xwayland on :N" (app id `org.freedesktop.Xwayland`), 640 x 480 `XRGB8888`, first frame after
+  0.65 s; it binds `wl_compositor` 4, `wl_shm`, `wl_seat` 8, `wl_output` 4, `xdg_wm_base` 1, xdg-output, `wp_viewporter`, `wp_tearing_control_manager_v1`,
+  relative pointer, pointer constraints, gestures, tablet, shortcuts inhibit; **no `wl_data_device_manager` (so no clipboard between X and Wayland) and no
+  decoration protocol**. It compiles the hand-written keymap with `xkbcomp` (warnings only), and **a line typed through the probe reached an xterm's `read`
+  ("XTERM-READ Hi from the probe")**. X cursors arrive as `wl_pointer.set_cursor` images (xterm's I-beam, 9 x 16).
+* **Rootless** (`-rootless`, no X window manager): it binds `xwayland_shell_v1` too, makes one `wl_surface` for the xterm, and **never commits a buffer to it
+  nor asks for the `xwayland_surface_v1` association**: without the bridge's own X window manager (W7) a rootless X window shows nothing.
+* **`glxgears`** in a rootful screen: GLX's software path with llvmpipe, nothing asked of the compositor beyond Xwayland's buffers; 455 to 462 frames a second
+  with MIT-SHM here, **257 to 297 with `-extension MIT-SHM`** (the fallback works at about 60 % of the speed).
+* **System calls:** Xwayland 59 and xterm 64 of 66 in the table (xterm, counted with the shell it starts, asks twice each for `setfsuid` and `setfsgid`,
+  which the Linux table lacks; it carries on, as `top` does). With MIT-SHM, glxgears makes `shmget`, `shmat` and `shmctl` once and Xwayland `shmat`, `shmctl` and `shmdt`:
+  **the only calls missing, and with `-extension MIT-SHM` none is.**
+
+**Mesa's demos:** `es2gears_wayland` (OpenGL ES through EGL) needs only `wl_compositor`, `wl_shm` and `xdg_wm_base` (`XRGB8888`, 300 x 300); given more it loads
+libdecor's GTK plugin, which binds a whole GTK set of globals, and without them libdecor says "falling back on no decorations" and the program runs on.
 
 ## The design
 
@@ -243,10 +275,12 @@ From the toolkits' documentation and their known behaviour, to be checked by rer
 * **Decorations.** The bridge offers both decoration protocols and prefers server-side: `org_kde_kwin_server_decoration_manager` with the default mode
   "server" (measured: GTK 3 takes it) and `zxdg_decoration_manager_v1` answering `server_side` (Qt and SDL use it). Those windows get HakureiDE's frame,
   title and buttons from fairyd, and their close button is `xdg_toplevel.close`. A client that negotiates nothing gets no frame, which is the Wayland
-  default (SDL without libdecor, Mesa's demos, a rootful Xwayland), and Alt+drag still moves it. A client that insists on drawing its own (GTK 4, libdecor)
-  gets `FW_NO_DECOR`, and its `xdg_toplevel.move` and `resize` become two new Fairies requests, `FM_BEGIN_MOVE` and `FM_BEGIN_RESIZE` with the edges
-  (fairyd's `wm.c` already drags frames; the requests start the same drag from a client's own title bar, with the serial of the press checked by the
-  bridge).
+  default (Mesa's demos, whose libdecor falls back to none: measured), and Alt+drag still moves it; the rootful Xwayland window, which negotiates nothing either
+  (measured), is worth a Fairies frame by its app id `org.freedesktop.Xwayland`. A client that insists on drawing its own gets `FW_NO_DECOR`, and its
+  `xdg_toplevel.move` and `resize` become two new Fairies requests, `FM_BEGIN_MOVE` and `FM_BEGIN_RESIZE` with the edges (fairyd's `wm.c` already drags frames;
+  the requests start the same drag from a client's own title bar, with the serial of the press checked by the bridge). **Measured, that is most GTK 4
+  programs**: a plain GTK 4 window takes the server-side mode, but `gtk4-demo` and `gtk4-widget-factory`, which have header bars as GNOME's programs do, ask
+  the KDE protocol for client mode; Qt (with `zxdg_decoration_manager_v1`) and SDL ask for server-side ones, GTK 3 too.
 * **Alpha.** Fairies has none. The bridge cuts each buffer to its window geometry and draws the inside as opaque: measured above, that is right for every
   pixel of a GTK 3 window with server-side decorations and wrong for 40 corner pixels of one with its own, and it drops the shadows, which a window
   manager with frames does not want anyway. Clients without a window geometry (SDL, Mesa, Xwayland) are shown whole, and an `ARGB8888` buffer whose alpha is
@@ -254,8 +288,11 @@ From the toolkits' documentation and their known behaviour, to be checked by rer
   corners or translucent terminals are wanted (decision 3).
 * **Scale.** `wl_output.scale` is `fairy_scale()`, and every surface is told which output it is on (`wl_surface.enter`; `preferred_buffer_scale` for
   version 6). A surface whose buffer scale equals the ui scale gets an `FW_HIDPI` window and is copied pixel for pixel; a buffer at scale 1 gets a plain
-  window that fairyd enlarges, as for the native programs that opt out of hi-dpi; any other combination is scaled by the copy (nearest neighbour). No
-  fractional scaling (Fairies' scales are integers), so `wp_fractional_scale_manager_v1` is not offered.
+  window that fairyd enlarges, as for the native programs that opt out of hi-dpi; any other combination is scaled by the copy (nearest neighbour). Fairies'
+  scales are integers, but **the bridge offers `wp_fractional_scale_manager_v1` announcing the whole scale (N x 120) together with `wp_viewporter`**: measured
+  at scale 2, GTK 4 draws sharp at twice the size only then (720 x 320 for a 360 x 160 window, with the viewport's destination the logical size), and stays at
+  1x without it, where Qt and GTK 3 take the integer `wl_output.scale`. A surface whose viewport destination is its logical size and whose buffer is N times
+  that is copied pixel for pixel into an `FW_HIDPI` window.
 
 ### Popups and menus
 
@@ -286,12 +323,15 @@ never take it), and the bridge moves the Wayland keyboard focus to the topmost g
   `axis_discrete` 1 (versions 5 to 7) or `axis_value120` 120 (8 and later), `axis_source` wheel and a `frame` after each group. Within a window with
   subsurfaces the bridge finds the surface under the pointer from their input regions. The serial of every press is kept to check the requests that need
   one (`xdg_popup.grab`, `move`, `resize`, `set_selection`).
-* **Cursors.** `wp_cursor_shape_manager_v1` (GTK 4, Qt 6, SDL 3) maps straight onto Fairies' shapes: default to `FC_ARROW`, text to `FC_TEXT`, pointer to
-  `FC_HAND`, wait and progress to `FC_BUSY`, the four resize pairs to `FC_RESIZE_*`, move and grabbing to `FC_MOVE`, crosshair to `FC_CROSS`. A cursor set
-  as an image (`wl_pointer.set_cursor`, what GTK 3 does) is the arrow until Fairies can show an image (`FM_SET_CURSOR_IMAGE`, W8); a null surface (a game
-  hiding the pointer) is `FC_NONE` from the start.
-* **Not offered:** text input (no input method exists; Japanese input is a round of its own), touch, tablets, pointer gestures; the relative pointer and
-  pointer constraints come with SDL (W4), built on `fairy_warp_pointer`.
+* **Cursors.** `wp_cursor_shape_manager_v1` maps straight onto Fairies' shapes: default to `FC_ARROW`, text to `FC_TEXT`, pointer to `FC_HAND`, wait and
+  progress to `FC_BUSY`, the four resize pairs to `FC_RESIZE_*`, move and grabbing to `FC_MOVE`, crosshair to `FC_CROSS`. **But no measured client binds it**
+  (GTK 3.24, GTK 4.14, Qt 6.4, SDL 2.30, Xwayland 23.2: later releases of GTK, Qt and SDL 3 do): all of them set images with `wl_pointer.set_cursor` (24 x 24
+  from the theme, 48 x 48 at scale 2, xterm's 9 x 16 I-beam through Xwayland). A cursor image is the arrow until Fairies can show one, so
+  `FM_SET_CURSOR_IMAGE` (a small ARGB image and its hot spot) moves from W8 to W2; a null surface (Xwayland and SDL hide the pointer that way: measured) is
+  `FC_NONE` from the start.
+* **Not offered:** text input (no input method exists; Japanese input is a round of its own; measured, GTK 3, GTK 4 and SDL type the same with or without
+  it), touch, tablets, pointer gestures; the relative pointer and pointer constraints come with SDL (W4), built on `fairy_warp_pointer` (SDL's relative mode
+  asks for both and a persistent pointer lock: measured).
 
 ### The clipboard, both ways
 
@@ -325,33 +365,40 @@ Xwayland is an X server that is a Wayland client: it shows X programs by making 
 
 * **Rootful** (`Xwayland :0 -geometry 1024x768` and the like): the whole X screen is one `xdg_toplevel`, and the X programs run inside it with the
   distribution's own window manager, or none. The bridge needs nothing beyond what GTK needs (a pointer and keyboard grab for games is the relative
-  pointer and constraints of W4). This is the first step (W6): xterm in one window.
+  pointer and constraints of W4). This is the first step (W6): xterm in one window, measured to work against the probe (a typed line reached xterm's `read`),
+  and with no clipboard to the rest: rootful Xwayland does not bind `wl_data_device_manager`.
 * **Rootless** (`-rootless`, every X window its own Wayland surface): the compositor is also the X window manager. The bridge connects to Xwayland as an X11
   client (a descriptor passed with `-wm`), takes `SubstructureRedirect` on the root, and makes every X toplevel a Fairies window by pairing the X window with
   its `wl_surface` (the `WL_SURFACE_SERIAL` client message with `xwayland_shell_v1`, or the older `WL_SURFACE_ID`). It reads the ICCCM and EWMH properties
   that matter (`WM_NAME`/`_NET_WM_NAME`, `WM_CLASS`, `WM_NORMAL_HINTS`, `WM_TRANSIENT_FOR`, `WM_PROTOCOLS` with `WM_DELETE_WINDOW`, `_NET_WM_WINDOW_TYPE` for
   menus and tooltips, `_NET_WM_STATE` for fullscreen and maximized) and bridges the X selections (`CLIPBOARD`, `PRIMARY`, with `INCR` transfers) with the
   Wayland ones. All of it is written from the X Window System protocol, the ICCCM and the EWMH specifications (public documents of X.Org and
-  freedesktop.org): an X11 client of about 2 000 lines (W7). Until then there is no clipboard between X programs and the rest.
-* **What Xwayland asks of the system** (from its manual page and the X server's documented behaviour; unmeasured): it compiles keymaps by running
-  `xkbcomp` (fork, exec, a pipe, a file in `/tmp`, `xkb-data`), which the Linux personality runs today; it listens on `/tmp/.X11-unix/X0` and the abstract
-  `@/tmp/.X11-unix/X0` (both exist), best made by the bridge and passed with `-listenfd`, and it is best started with a socketpair in `WAYLAND_SOCKET`, so
-  the bridge knows which client is Xwayland (only Xwayland may bind `xwayland_shell_v1`); its built-in `fixed` and `cursor` fonts serve xterm's defaults;
-  without a GPU it draws into `wl_shm` buffers (its glamor path needs a render node, which there is not). **The MIT-SHM extension** uses System V shared
-  memory (`shmget`, `shmat`, `shmdt`, `shmctl`), which the Linux personality lacks; its fd-passing form uses memfds, which it has. X programs that attach
-  SysV segments get an X error. W6 starts Xwayland with `-extension MIT-SHM` (X programs then use plain `PutImage`) and SysV shared memory is a kernel item
-  (about 300 lines in `kernel/linux`) for when a program needs it.
+  freedesktop.org): an X11 client of about 2 000 lines (W7). Until then there is no clipboard between X programs and the rest. Measured: rootless Xwayland
+  without a window manager makes the xterm's `wl_surface` and never commits to it.
+* **What Xwayland asks of the system** (measured with Xwayland 23.2.6 under the census, and from its manual page): it compiles keymaps by running `xkbcomp`
+  (it took the hand-written keymap, with warnings only); its 59 system calls are all in the Linux table. **Its listening socket is best made by the bridge and
+  handed over with `-listenfd`** (that is how the probe starts it; the bridge makes `/tmp/.X11-unix` with mode 1777 or uses the abstract `@/tmp/.X11-unix/XN`,
+  which Xlib tries first), and it is best started with a socketpair in `WAYLAND_SOCKET`, so the bridge knows which client is Xwayland (only Xwayland may bind
+  `xwayland_shell_v1`); without a GPU it draws into `wl_shm` buffers (glamor falls back to software, as its log says). **The MIT-SHM extension** uses System V
+  shared memory, which the Linux personality lacks: measured, glxgears makes `shmget`, `shmat` and `shmctl` once and Xwayland `shmat`, `shmctl` and `shmdt`,
+  the only missing calls of the whole X stack besides xterm's `setfsuid`/`setfsgid`. W6 starts Xwayland with `-extension MIT-SHM` (measured: glxgears then
+  makes no missing call and runs at about 60 % of its speed, 257 to 297 frames a second against 455 to 462 here), and SysV shared memory (about 300 lines in
+  `kernel/linux`) is worth its round once X programs matter.
 * **OpenGL for X programs** (glxgears): with no GPU, the X program's own Mesa renders with llvmpipe and puts the image into its window (GLX's software
-  path), so it needs nothing from the bridge.
+  path), so it needs nothing from the bridge (measured).
 
 ### OpenGL through Mesa's llvmpipe
 
 Measured above: Mesa asks only for `wl_compositor` and `wl_shm`, double-buffers in two memfds and waits for frame callbacks; the bridge has nothing
-special to do. What the system must give it: executable memory for LLVM's code (`mmap`/`mprotect` with `PROT_EXEC`, which `uvm.c` honours: NX is set only
+special to do. **More depends on it than OpenGL programs** (measured): GTK 4 draws with OpenGL by default (or software with `GSK_RENDERER=cairo`), and SDL 2
+presents through EGL even with its software renderer and its window surface, so W3 comes before SDL and before GTK 4 programs. What the system must give it: executable memory for LLVM's code (`mmap`/`mprotect` with `PROT_EXEC`, which `uvm.c` honours: NX is set only
 without it), one thread per processor (`sched_getaffinity` says 1 today and 4 after SMP's phase D; `LP_NUM_THREADS` overrides), the memfds, and 220 MiB of
 libraries, which belong on the OUTSIDEWORLD volume rather than in RAM (the Dell's 7.7 GiB could hold them in the RAM root too, within tmpfs's half of RAM).
 **Speed:** `GL_RENDERER` says "256 bits" in WSL because llvmpipe uses AVX2 there; TouhouOS keeps `OSXSAVE` off and saves FXSAVE state only, so LLVM and
-Mesa will find no AVX and pick their 128-bit paths ("128 bits" is the expected renderer string), about half the shading throughput. XSAVE support in the
+Mesa will find no AVX and pick their 128-bit paths. Measured with `LP_NATIVE_VECTOR_WIDTH=128`, which makes llvmpipe do the same in WSL: the renderer string
+says "128 bits", and glxgears through Xwayland runs no slower: 494 to 504 frames a second against 364 to 481 at 256 bits in its 300 x 300 window, and at
+1200 x 900 240 to 349 against 247 to 257 (the PC was busy with other agents' jobs, hence the spread). glxgears' cost is not in the vector width; a program
+heavy with textures and shaders may differ (not measured). So AVX is not a prerequisite for anything in this plan. XSAVE support in the
 kernel (`XCR0` on every processor, a per-task XSAVE area, the extended state in a Linux signal frame with its magic numbers, `AT_HWCAP2` and
 `AT_MINSIGSTKSZ` to match) is a kernel round of its own that helps every AVX program; it is not needed for anything to work. Lavapipe (Vulkan) presents
 through `wl_shm` the same way and is not in this plan. GTK 4's renderer, Qt Quick and SDL's renderer sit on Mesa, so W3 comes before W4, W5 and W8.
@@ -363,7 +410,7 @@ through `wl_shm` the same way and is not in this plan. GTK 4's renderer, Qt Quic
 | native ABI and libc | `sendmsg` and `recvmsg` with `SCM_RIGHTS` and `MSG_CMSG_CLOEXEC` (the kernel's `unix_send_msg`/`unix_recv_msg` carry the files already; the native `struct msghdr` and `struct cmsghdr` can have Linux's layout, so `kernel/linux/net.c`'s parsing serves both; POSIX names the same members); the native `poll` above 64 descriptors, or a native `epoll` over the existing `kernel/fs/epoll.c` | W0 |
 | init or login, `hakurei-session` | `/run/user/UID` (`0700`, the user's, gone at logout); the environment (`XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY`, `XDG_SESSION_TYPE`; later `DISPLAY`, `SDL_VIDEODRIVER=wayland`); starting the bridge after fairyd | W0, W1 |
 | Fairies (fairyd, libfairy) | `FM_BEGIN_MOVE`/`FM_BEGIN_RESIZE` (client-side decorations); a runtime fullscreen state; a larger clipboard and `FE_CLIPBOARD_CHANGED`; cursor images (`FM_SET_CURSOR_IMAGE`); later and optional `FW_ALPHA` and `FM_ATTACH_FD` | W2, W4, W8 |
-| the Linux personality | nothing for GTK 3 and Mesa (measured). SysV shared memory for MIT-SHM (W6, if `-extension MIT-SHM` is not enough); optional, each with a differential test against WSL: `mremap` of shared mappings (Linux grows and moves them; no measured client does it), enforced memfd seals, `MFD_NOEXEC_SEAL`/`MFD_EXEC` (Linux 6.3; today `EINVAL`, as on older kernels), `inotify` (GLib falls back; not called in these runs) | W6, later |
+| the Linux personality | nothing for GTK 3, GTK 4, Qt 6, SDL 2, Mesa and Xwayland (measured: every system call each makes is in the table); xterm's `setfsuid` and `setfsgid` (it carries on without them; they belong to the Linux credential code). SysV shared memory for MIT-SHM (W6, measured: the only calls an X OpenGL program misses; `-extension MIT-SHM` avoids them at about 60 % of the speed); optional, each with a differential test against WSL: `mremap` of shared mappings (Linux grows and moves them; no measured client does it), enforced memfd seals, `MFD_NOEXEC_SEAL`/`MFD_EXEC` (Linux 6.3; today `EINVAL`, as on older kernels), `inotify` (GLib falls back; not called in these runs) | W6, later |
 | the kernel, for speed | XSAVE/AVX state per task (llvmpipe at 256 bits) | after W3, if wanted |
 | the Linux root | a GUI profile of `tools/make-linux-root.py`: libwayland, libxkbcommon, GTK 3 and its 67 libraries, fonts with a fontconfig cache, the Adwaita icons, compiled GSettings schemas, the gdk-pixbuf loaders' cache (about 60 MB); Mesa (220 MiB) for the OUTSIDEWORLD volume; later SDL, Qt with `qt6-wayland`, Xwayland, xkbcomp, xterm, which this PC does not have (decision 4) | W0, W3, W4-W6 |
 
@@ -382,17 +429,17 @@ over the distribution's libwayland-client, GTK 3 and Mesa, which makes the distr
 |---|---|---|---|---|
 | **W0** the ground | native `sendmsg`/`recvmsg` with descriptors and the libc wrappers; the native `poll` limit (or native `epoll`); `/run/user/UID` and the environment in the session; the GUI profile of `make-linux-root.py` (GTK 3, about 60 MB) | `native_fd_passing`: a native program passes a tmpfs descriptor over a socketpair and both sides map the same page and see each other's writes; `MSG_CMSG_CLOEXEC` honoured; `poll` of 200 descriptors; a session shows `XDG_RUNTIME_DIR=/run/user/1000` with mode `0700` and the user as owner, gone after logout; the GUI root unpacks and `ldd` of `libgtk-3.so.0` finds every library in the guest | the on-device check with the session's new environment | 1 |
 | **W1** the bridge | the wire and the objects; `wl_compositor`, `wl_surface`, `wl_region`, `wl_shm` and pools and buffers, `wl_output`, `wl_seat` with `wl_pointer` and `wl_keyboard` (the keymap, the code table, the modifiers, repeat info), `xdg_wm_base`/`xdg_surface`/`xdg_toplevel`, both decoration protocols; toplevels as Fairies windows (copy, damage, frame callbacks, sizes, states, close); the errors and the limits | `wayland_raw_window`: `wl_raw`'s window is on the screen with its pattern (pixels read through `Qemu.pixel`) and a Fairies frame titled as it asked; keys typed with QEMU's `sendkey` arrive with the right evdev codes and modifiers; a click lands at the right surface coordinates; resizing the frame gives a configure with the new size; the close button ends the program; its output equals the stored one made against the probe; `wayland_two_clients` (two windows, focus moves between them); `wayland_bad_client` (a bad object id, a buffer outside its pool, a 1 GiB sparse pool, a client that never reads: each disconnected with the right error, the bridge alive, its memory back) | `wl_raw` at the Dell's resolution, typed to on the USB keyboard; the copy's cost per frame in the bridge's statistics file and `/tmp/fairyd.stat` | 2 |
-| **W2** GTK 3 | positioners and `xdg_popup` with grabs; `wl_data_device` and the clipboard both ways; subsurfaces; the scale (`FW_HIDPI`, `wl_surface.enter`, `preferred_buffer_scale`); `wp_cursor_shape_manager_v1`, `zxdg_output_manager_v1`, `xdg_activation_v1`; the Fairies changes: `FM_BEGIN_MOVE`/`RESIZE`, the larger clipboard and its event | `wayland_gtk3_window`: the probe's GTK client in the guest: the window has Fairies' frame and the label's pixels; typed text arrives (its `ENTRY-TEXT` line); Ctrl+C in GTK puts the text on the Fairies clipboard (read with a native tool) and a text copied in the terminal pastes into GTK; a right click opens the menu at the click as a popup and a click elsewhere closes it; at `ui.scale=2` the window is `FW_HIDPI` with buffers twice the size; the close button ends it with status 0 | a GTK window from the root on the Dell; copy between the terminal and GTK; the ui scale on the owner's monitor | 2 |
+| **W2** GTK 3 | positioners and `xdg_popup` with grabs; `wl_data_device` and the clipboard both ways; subsurfaces; the scale (`FW_HIDPI`, `wl_surface.enter`, `preferred_buffer_scale`); `wp_cursor_shape_manager_v1`, `zxdg_output_manager_v1`, `xdg_activation_v1`; the Fairies changes: `FM_BEGIN_MOVE`/`RESIZE`, the larger clipboard and its event, `FM_SET_CURSOR_IMAGE` (every measured toolkit sets cursor images) | `wayland_gtk3_window`: the probe's GTK client in the guest: the window has Fairies' frame and the label's pixels; typed text arrives (its `ENTRY-TEXT` line); Ctrl+C in GTK puts the text on the Fairies clipboard (read with a native tool) and a text copied in the terminal pastes into GTK; a right click opens the menu at the click as a popup and a click elsewhere closes it; at `ui.scale=2` the window is `FW_HIDPI` with buffers twice the size; the close button ends it with status 0 | a GTK window from the root on the Dell; copy between the terminal and GTK; the ui scale on the owner's monitor | 2 |
 | **W3** Mesa | the GUI root with Mesa (on the OUTSIDEWORLD volume, or a 300 MB RAM root); the probe's EGL client given an `xdg_toplevel`; `wp_presentation`; whatever the JIT and the threads turn up | `wayland_mesa_llvmpipe`: the EGL client prints a renderer string with `llvmpipe` and `128 bits`, its window shows the clear colour, 300 frames run and the frame callbacks pace them at 60 Hz or less | frames per second of the EGL client on the i5-7500, with `smp=off` and (after SMP phase D) with four cores | 1 |
-| **W4** SDL 2 and 3 | relative pointer and pointer constraints over `fairy_warp_pointer`; `wp_viewporter`; idle inhibit (the screen lock waits); a runtime fullscreen state in Fairies; `SDL_VIDEODRIVER=wayland` in the session | `wayland_sdl`: an SDL program of our own (C, built in WSL against the distribution's SDL) draws through its renderer, reads keys and the mouse, goes fullscreen and back, grabs the mouse in relative mode | an SDL game from the distribution on the Dell's screen | 1-2 |
-| **W5** Qt 6 | text-input not needed; whatever Qt's binds show (the probe first) | `wayland_qt`: a Qt Widgets window with server-side decorations, typing, a menu, the clipboard | a Qt program on the Dell | 1 |
-| **W6** Xwayland, rootful | starting Xwayland with `-listenfd` and `WAYLAND_SOCKET`; `DISPLAY` in the session; `-extension MIT-SHM` or SysV shared memory in the Linux personality | `wayland_xwayland_xterm`: xterm in the X screen's window, typed to, output read back; `glxgears` through llvmpipe draws frames | xterm on the Dell | 1-2 |
+| **W4** SDL 2 and 3 | after W3 (SDL presents through EGL in every mode: measured); relative pointer and pointer constraints over `fairy_warp_pointer`; `wp_viewporter`; idle inhibit (the screen lock waits); a runtime fullscreen state in Fairies (SDL 2 picks Wayland by itself: no session variable needed) | `wayland_sdl`: an SDL program of our own (C, built in WSL against the distribution's SDL) draws through its renderer, reads keys and the mouse, goes fullscreen and back, grabs the mouse in relative mode | an SDL game from the distribution on the Dell's screen | 1-2 |
+| **W5** Qt 6 | measured: nothing Qt Widgets asks for is beyond W1 and W2 (`zxdg_decoration_manager_v1`, popups, the data device, xdg-output with `wl_output.done` after it); the root grows by Qt and its Wayland plugin | `wayland_qt`: the probe's Qt client in the guest: server-side decorations, typing, the context menu, the clipboard | a Qt program on the Dell | 0.5-1 |
+| **W6** Xwayland, rootful | starting Xwayland with `-listenfd` (measured to work, as the probe starts it) and `WAYLAND_SOCKET`; `DISPLAY` in the session; `-extension MIT-SHM` (measured: no missing call, 60 % of the speed) or SysV shared memory in the Linux personality; a Fairies frame for its window, which negotiates no decorations | `wayland_xwayland_xterm`: xterm in the X screen's window, typed to (its `read` gets the line, as against the probe), output read back; `glxgears` through llvmpipe draws frames | xterm on the Dell | 1 |
 | **W7** Xwayland, rootless | the X window manager in the bridge; `xwayland_shell_v1`; the X selections bridged | `wayland_xwm`: two xterms as two Fairies windows with their titles, closed with the close button (`WM_DELETE_WINDOW`), text copied from xterm pasted into GTK and back | X programs on the Dell's desktop beside native ones | 2-3 |
-| **W8** GTK 4 and the rest | client-side decorations with move and resize; cursor images; the primary selection; drag and drop between Wayland clients; `FW_ALPHA` if decided | `wayland_gtk4`: a GTK 4 window moved and resized by its own header bar; middle-click paste; a drag from one GTK window to another | a GTK 4 program on the Dell | 2 |
+| **W8** GTK 4 and the rest | after W3 (GTK 4 draws through EGL; `GSK_RENDERER=cairo` before it); client-side decorations with move and resize (measured: GTK 4's header-bar programs ask for them); fractional scaling announcing the whole scale, with `wp_viewporter` (sharp at scale 2: measured); the primary selection; drag and drop between Wayland clients; `FW_ALPHA` if decided | `wayland_gtk4`: `gtk4-demo` moved and resized by its own header bar; the probe's GTK 4 client typing and pasting; middle-click paste; a drag from one GTK window to another | a GTK 4 program on the Dell | 2 |
 
-**Size:** 13 to 16 agent rounds in all. GTK 3 programs work after W2 (five rounds), OpenGL ES programs after W3 (six); that much is COMPAT.md's L4 as
-written (its sound half, ALSA over `/dev/audio`, is a separate piece). W4 to W8 need packages this PC does not have (decision 4); without them they can be
-written from documentation, but not tested against the real libraries.
+**Size:** 12 to 15 agent rounds in all (13 to 16 before the measurements of Qt and Xwayland showed those two phases smaller). GTK 3 programs work after W2 (five rounds), OpenGL ES programs after W3 (six); that much is COMPAT.md's L4 as
+written (its sound half, ALSA over `/dev/audio`, is a separate piece). The packages W4 to W8 test against are on the PC since 2026-12-08 (decision 4, the
+owner's yes; nothing more is installed without another), and the probe has measured each of them: see "GTK 4, Qt 6, SDL 2 and Xwayland" above.
 
 **How it fits SMP's phases.** The bridge is a user program, and nothing in it needs more than one processor; nothing in SMP's phases needs the bridge.
 The kernel part of W0 (native `sendmsg` and `recvmsg`) is small and lives beside the socket code that SMP's phase D splits Giant in ("pipes and sockets"),
@@ -411,7 +458,7 @@ GTK or llvmpipe program is a good addition to `smp_stress`.
 | Keyboard layouts other than US | wrong characters for a user who has another keyboard | US only, as Fairies; a layout is a data file checked against the distribution's with `--check-keymap` |
 | Toolkits move on (newer protocol versions, new required globals) | a new GTK or Qt refuses to start | the bridge offers the versions of current libwayland and xdg-shell; the probe is rerun for every new distribution and toolkit, and it names what a client binds and needs |
 | The GUI libraries are big (Mesa 220 MiB) | a RAM root that crowds out programs | GTK 3 in RAM (60 MB), Mesa on the OUTSIDEWORLD volume (phase 4; on the Dell phase 5); the RAM root as a stopgap within tmpfs's half of RAM |
-| SDL needs OpenGL even for software drawing (not measured here) | SDL programs fail before W3 | W3 before W4; the first task of W4 is to measure SDL with the probe |
+| SDL and GTK 4 need OpenGL even for ordinary drawing (measured: SDL 2 in every mode, GTK 4 by default) | their programs fail before W3 | W3 before W4 and W8; `GSK_RENDERER=cairo` for GTK 4 until then |
 | Xwayland's window manager is big and full of ICCCM corners | X programs with wrong titles, sizes or focus | rootful first (no window manager of ours); rootless only after it, from the ICCCM and EWMH specifications, one property at a time |
 | Another user's program reaching the bridge | windows or clipboard of one user seen by another | the socket in the user's `0700` directory; `getpeercred` checked; only the focused client receives selections |
 | A bridge crash | every Wayland window of the session gone | the session restarts the bridge once; protocol errors end the client, never the bridge; `wayland_bad_client` |
@@ -425,9 +472,9 @@ GTK or llvmpipe program is a good addition to `smp_stress`.
    resize; or client-side decorations everywhere (simpler for the bridge, but every toolkit then looks different and needs alpha for its shadows).
 3. **Alpha:** cut to the window geometry and opaque (recommended: measured, 40 corner pixels wrong in a GTK 3 window with its own decorations, none with
    Fairies' frames), or alpha windows in fairyd now (rounded corners and shadows of GTK 4, translucent terminals; blending costs CPU in `comp.c`).
-4. **Packages for the tests that this PC lacks:** may an agent install into WSL (or download into `build/`, as test inputs, never into the tree) SDL 2 and
-   3, Qt 6 with `qt6-wayland`, GTK 4, Xwayland, `x11-xkb-utils`, xterm and `mesa-utils`? Without them W4 to W8 are written from documentation and tested
-   only with the project's own clients. (W0 to W3 need nothing new: GTK 3 and Mesa are installed.)
+4. **Packages for the tests that this PC lacks** (decided on 2026-12-08: the owner said yes, and the lead installed GTK 4, Qt 6 with its Wayland plugin,
+   SDL 2, Xwayland, xterm and mesa-utils into WSL; nothing more without a fresh yes): may an agent install into WSL (or download into `build/`, as test
+   inputs, never into the tree) SDL 2 and 3, Qt 6 with `qt6-wayland`, GTK 4, Xwayland, `x11-xkb-utils`, xterm and `mesa-utils`?
 5. **The protocol tables:** written by hand from the documentation, as the probe's are (recommended: about a hundred lines; the core pinned against
    libwayland's exported tables), or the protocol XML files (MIT-licensed specification text) committed with a generator of our own.
 6. **When to start:** W0 to W2 now, beside SMP's phases A to C (recommended: the bridge is user space; W0's socket calls before SMP's phase D), or after
@@ -445,5 +492,148 @@ any native program as a Wayland client, sound (ALSA over `/dev/audio` is L4's ot
 
 ## State
 
-Nothing of the bridge is built. The probe exists (`tools/wayland-probe.py` and `tools/wayland-probe-shim.c`, 2026-12-08; the numbers on this page come
-from it, run in WSL through `tools/wslcap.py`); rerun it for every new distribution or toolkit, and keep its results in this section as phases land.
+The lead decided on 2026-12-08: choices 1, 2, 3, 5, 7 and 8 as recommended (copied buffers, HakureiDE's frames, alpha cut and opaque, hand-written protocol
+tables, `wayland-bridge` with the log tag Parsee, US keyboard only); choice 4 (packages for the tests) the owner approved the same day, and the lead
+installed them. The probe exists (`tools/wayland-probe.py` and `tools/wayland-probe-shim.c`; the numbers above come from it, run in WSL through
+`tools/wslcap.py`), with clients for GTK 3 and 4, Qt 6, SDL 2, Xwayland (rootful, rootless, glxgears) and EGL; rerun it for every new distribution or
+toolkit. Phases W0 and W1 (the bridge) are below.
+
+### State: W0, the ground (2026-12-08, branch `agent/wayland-w0`)
+
+* **Descriptor passing for native programs.** System calls 125 (`sendmsg`) and 126 (`recvmsg`) are the Linux personality's own handlers, registered for the
+  native numbers in `kernel/linux/net.c` (the way `l3.c` registers the native `mknod`), not a copy: the native `struct msghdr`, `struct cmsghdr`, `struct iovec`
+  (new `<sys/uio.h>`) and `struct ucred` in `<sys/socket.h>` have Linux's layout, `SCM_RIGHTS`, `SCM_CREDENTIALS`, `SO_PASSCRED`, `MSG_CTRUNC` and
+  `MSG_CMSG_CLOEXEC` Linux's values (`shared/netabi.h`), and the C library has POSIX's `CMSG_*` macros. What the personalities do differently is decided further
+  down by the caller's ABI, as before (NETWORK.md, "Using it").
+* **`poll` beyond 64 descriptors, and `ppoll`.** The Linux personality's code for a poll vector moved to `kernel/fs/pollq.c` (`pollq_poll_user`) and serves both
+  personalities: up to `RLIMIT_NOFILE` entries (1024 by default, 4096 at most) where the native call stopped at 64; a negative descriptor stays `POLLNVAL` for a
+  native program and is ignored for a Linux one, as each always had it. The native `ppoll` (128) takes a `struct timespec` time limit (not written back, as POSIX
+  has it) and a signal mask for the wait, kept the way `sigsuspend` keeps one (`Task.saved_mask`: a handler that runs returns to the old mask, and without one the
+  old mask is back when the call returns).
+* **The session's run-time directory.** `user/libc/src/rundir.c` (libgap: `gap_rundir_make`, `gap_rundir_release`, `gap_rundir_sweep`, `gap_session_env`):
+  whoever starts a session makes `/run/user/UID` as root before becoming the user (`init` for the console and the desktop, `login` for the text door, `sshd`'s
+  session child), mode `0700`, owned by the user, in `/run/user` (root's, `0755`); a file or link in its place is replaced, a second session of the same user
+  keeps the directory and its contents. It goes when the session's user has no process left: `init` after `send_home` (which ends the resident's processes; it
+  waits up to two seconds for them to go, zombies do not count), `sshd` after the connection, and after the text door, whose user `init` does not know, a sweep
+  of every user without a process. Root's `/run/user/0` stays (init is root's). The variables: `XDG_RUNTIME_DIR` (only when the directory is there and the user's),
+  `XDG_SESSION_TYPE=wayland` and `WAYLAND_DISPLAY=wayland-0` in the desktop session, `XDG_SESSION_TYPE=tty` and no `WAYLAND_DISPLAY` on the console, at the text
+  door and over ssh. Everything the desktop starts (the panel, a terminal, a shell in it) inherits them; nothing in `hakurei-session`, `hakurei-shell` or
+  `gapterm` rebuilds the environment. Until the bridge exists a GTK program in the desktop finds no socket and says "cannot open display", as it would on Linux.
+* **The GUI root.** `tools/make-linux-root.py --gui` adds GTK 3 to the default root: `gtk-query-settings` (a GTK program that opens the display and prints the
+  settings) and every library `ldd` names for it, gdk-pixbuf's loaders without the SVG one (librsvg), the DejaVu fonts with fontconfig's configuration, the
+  GSettings schemas, the XKB data, the Adwaita and hicolor icon themes and the C.UTF-8 locale: `linux-root-gui.tar`, 1 397 files, 68.3 MB (25.6 MB of it data).
+  `--mesa` adds GLVND's `libEGL`, its vendor file, `libEGL_mesa` with what `ldd` names for it and the software driver's names (`linux-root-mesa.tar`, or with
+  `--gui` `linux-root-gui-mesa.tar`): built once at 14:12, `linux-root-gui-mesa.tar` has 1 454 files and 294 MB (GLVND's `libEGL`, `libGL` and `libGLESv2`,
+  `libEGL_mesa`, `libGLX_mesa`, libgallium 41.5 MiB, libLLVM 137 MiB, the DRI loader `libdril_dri.so` with the software driver's names, the vendor file,
+  drirc); it is for W3 and not tried in QEMU yet. Nothing was installed on the PC for either by this work (the lead's later installs are listed above).
+* **Tests** (`python tools/qemu-slot.py --slots 3 -- python tests/run_all.py wayland_`, `tests/case_wayland.py`):
+  - `wayland_native_fd_passing`: `user/test/fdpass.c` (in `/ScarletDevilMansion/lib/kernel-tests`), a native program: a tmpfs file passed in `SCM_RIGHTS`
+    arrives as a new descriptor of the same file, close-on-exec with `MSG_CMSG_CLOEXEC` and not without; mapped `MAP_SHARED` on both sides it is one page, also
+    when a forked child received it and wrote; three descriptors in a message; a short control buffer gives the two that fit and `MSG_CTRUNC`, and the third is
+    not left open; a closed descriptor is `EBADF`; `SCM_CREDENTIALS` with `SO_PASSCRED` names the sender; a datagram socketpair carries one too; `poll` over 200
+    descriptors, `RLIMIT_NOFILE` entries taken and one more `EINVAL`, a negative descriptor `POLLNVAL`; `ppoll`'s 60 ms limit; `ppoll` with a mask that lets a
+    blocked, pending `SIGUSR1` through runs its handler and ends with `EINTR`, after which the old mask is back. The same file built with glibc passes all 35
+    checks on the real Linux in WSL (`gcc -D_GNU_SOURCE user/test/fdpass.c`; the negative descriptor and the `sigset_t` are the two places marked `__linux__`),
+    so the expectations are Linux's.
+  - `tests/host/test_msghdr_abi.py` (host, WSL: `python tools/hosttest.py discover -s tests/host -p "test_msghdr_abi.py"`): `tests/host/msghdr_abi.c` built
+    against glibc and against the project's own headers prints the same 41 lines: the sizes and offsets of `struct msghdr`, `cmsghdr`, `iovec` and `ucred`,
+    `CMSG_LEN` and `CMSG_SPACE` of 0 to 17 bytes, the constants, and how `CMSG_NXTHDR` walks a buffer of two messages. One handler serves both personalities
+    only while this holds.
+  - `wayland_session_runtime_dir`: reimu's console session has `/run/user/1000` (`drwx------ reimu`), `XDG_RUNTIME_DIR` and `XDG_SESSION_TYPE=tty` without
+    `WAYLAND_DISPLAY`; a file left in it is gone in the next session (the shell's `exit`, init's send_home, the release, a fresh directory).
+  - `wayland_text_login_runtime_dir`: marisa through the text door gets `/run/user/1001`; after her `exit` the sweep removes it (her second login finds it empty).
+  - `wayland_desktop_session_environment`: in the desktop a terminal opened with Ctrl+Alt+T reports `wayland wayland-0 /run/user/1000 drwx------` through `logger`.
+  - `wayland_gtk3_asks_for_a_display` (needs WSL): the GUI root unpacked by `linuxroot`; `gtk-query-settings` with no compositor prints `cannot open display:` and
+    ends with status 1, and with `fdpass listen` on `/run/user/0/wayland-0` its first message is `wl_display.get_registry` (object 1, opcode 1, 12 bytes) and it
+    gives up the same way when the socket closes, exactly what the same program does on the real Linux in WSL (checked there with a Python listener).
+  - **Runs** (QEMU, 2026-12-08, 13:40): the five `wayland_` tests with `login_text`, `autologin_option`, `ssh_login_and_exec` and `ssh_pty_shell` (the session
+    code of `init`, `login` and `sshd` changed) and, earlier, `jobctl_shell_console`: 10 tests, none failed; at 14:27 `linux_net_sockets_match_linux` and
+    `linux_net_events_match_linux` (the Linux `sendmsg`/`recvmsg` and the poll code that moved, against a real Linux's output): 2 tests, none failed. In the
+    guest `gtk-query-settings` without a compositor ended 0.9 s after it started (67 libraries loaded by the distribution's `ld.so`).
+
+### State: W1, the bridge (2026-12-08, branch `agent/wayland-w1`)
+
+* **`wayland-bridge`** (`user/bin/wayland-bridge/`, 2 130 lines of C in six files and a header, plus the generated `keymap.h`; log tag Parsee): one process, one thread, a
+  Fairies client and a Wayland server on `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY` (`wayland-0` when the variable is not set). It does not start when a
+  compositor already answers there, removes a stale socket, writes the keymap beside the socket (`wayland-0.keymap`, 9 051 bytes with its zero, mode
+  `0400`), and ends on `SIGTERM` or when fairyd goes away, removing both. `poll()` waits on fairyd's connection, the listening socket and every client,
+  and at most 16 ms while a surface has frame callbacks waiting.
+* **The wire** (`wire.c`, `proto.c`): the interface tables are written by hand, 27 interfaces, one line a request or event with its signature, as the
+  probe's. Per client: the object map (ids dense as libwayland makes them, at most 2^20), the descriptors queued in the order they came (at most 64 ahead of
+  their messages), an outgoing buffer of at most 1 MiB. Every message is checked before a handler sees it: its size (8 to 4 096 bytes, a multiple of 4),
+  the object, the opcode, every argument against the signature (lengths, a string's terminating zero and no zero inside it, nulls only where allowed, new
+  ids, objects that exist and are of the kind the handler needs). A broken message is answered with `wl_display.error` (or the interface's own error) and
+  the end of the connection; the teardown runs between messages, never inside one, and undoes everything the client made (windows, pools, focus).
+  Another user's client is refused (`getpeercred`), and at most 64 clients are connected.
+* **Globals**: `wl_compositor` 6, `wl_shm` 1 (`ARGB8888`, `XRGB8888`), `wl_output` 4, `wl_seat` 9, `wl_data_device_manager` 3 (its objects are accepted
+  and stay silent until the clipboard phase; GTK takes no input without it), `xdg_wm_base` 6, `zxdg_decoration_manager_v1` 1,
+  `org_kde_kwin_server_decoration_manager` 1. Not yet: `wl_subcompositor`, the viewporter and fractional scale, cursor shapes, `zxdg_output_manager_v1`,
+  primary selection, text input (W2 and later, as planned).
+* **A toplevel is a Fairies window** (`xdg.c`), made when the first buffer arrives after the first configure, with HakureiDE's frame when server-side
+  decorations were agreed (KDE's protocol: default mode server; xdg-decoration: the mode the client asks, server-side when it asks none) and without one
+  otherwise, Wayland's default. fairyd puts a window without a frame at (0, 0), and its Alt+drag needs a frame, so such a window cannot be moved yet: a
+  Fairies matter for W2 together with `FM_BEGIN_MOVE`. The copy: the bounding box of the commit's damage (`damage` times the buffer scale, `damage_buffer`
+  as is), cut to the window geometry, made opaque (the top byte cleared), nearest neighbour when the buffer's scale is not the window's; one `FM_COMMIT`;
+  `wl_buffer.release` at once. Frame callbacks go out at the next tick of the 60 Hz clock and wait while the window is minimized (fairyd's window list,
+  which the bridge subscribes to, says so and gives the windows' positions).
+* **Sizes**: fairyd's `FE_CONFIGURE` (a drag of the frame, maximize, focus) becomes `xdg_toplevel.configure` with the size and the states `activated` and
+  `maximized`, one in flight at a time, newer ones coalesced and sent when the client acknowledges. A buffer of another size gets the window a new Fairies
+  buffer (`fairy_window_resize`); when the client has caught up with every configure and still commits another size (its own choice: the `g` key of
+  `wl_raw`, a fixed-size dialog), the window takes it with `FM_MOVE` (the outer position from the window list, the content size: fairyd reads `FmMove`'s
+  `w` and `h` as the content size, as kappa's `kwin_move` does, although `fairy.h` calls them the outer size). `set_min_size` is `FM_SET_MINSIZE` when it
+  changes; min = max gives a window that cannot be resized; `set_maximized`, `unset_maximized`, `set_minimized` are `FM_SET_STATE`, and the first two are
+  answered with a configure, as is `set_fullscreen`, which Fairies cannot do yet (W4). The title is cut to 63 bytes at a character boundary. Popups are
+  dismissed at once with `popup_done` (W2 places them). Unmapping (a null buffer) closes the window, and the next commit starts over with a configure.
+* **Input** (`seat.c`): keys with their evdev codes (the set-1 code, or the table of 18 for the E0 keys), Fairies' repeats dropped, `repeat_info` 30
+  and 500; the modifiers from the bits of every key and pointer event plus Num Lock followed by its key (on at start, as in fairyd), sent after each key
+  that changes them and on every `enter`; the pointer in surface coordinates (the window geometry's offset added), the three buttons, the wheel as
+  `axis` 10 with `axis_discrete` (5 to 7) or `axis_value120` (8 and later), a `frame` after each event for version 5 and later; a cursor surface gives the
+  arrow and a null one hides the pointer (`FC_NONE`), images are W2.
+* **Fairies and libfairy are unchanged.** Nothing was missing for W1. Two notes for later: libfairy keeps no decoration sizes from `FeCreated` (not
+  needed: `FM_MOVE` takes the content size), and `fairy_window_create` waits for fairyd's answer, up to 10 s when fairyd is out of windows (128):
+  the bridge then does not ask again for that window for 10 s.
+* **Found on the way, outside the bridge.** (1) **A kernel #GP from an ordinary program**: libwayland sends `msg_controllen` = `CMSG_LEN` of its
+  descriptors (20 bytes for one), not `CMSG_SPACE`; `cmsg_collect` (`kernel/linux/net.c`) stepped by the aligned length past the end, `total - off`
+  wrapped, and the next header was read from beyond its buffer: `EINVAL` with luck, otherwise a panic in `memcpy` under `msg_send`, which GTK 3's
+  first `wl_shm.create_pool` in the guest did. The walk now ends where Linux's `CMSG_NXTHDR` ends it; since W0 the native `sendmsg` is the same
+  handler, so `user/test/fdpass.c` checks it from a native program (an `SCM_RIGHTS` with `CMSG_LEN`, 20 times; 37 checks, all pass on the real Linux
+  in WSL too). (2) Not changed, noted: `vfs_open` checks a newly created file's own mode for the access the creating `open` asks, so
+  `open(O_CREAT|O_WRONLY, 0400)` fails for anyone but root, where POSIX and Linux grant it; the bridge writes its keymap with `0600` and makes it
+  `0400` after (it first failed exactly so in reimu's session).
+* **When it starts: at login.** `hakurei-session` starts it in a desktop (not the login screen), after fairyd listens and before the shell, when the
+  bridge is installed and the Linux root has `libwayland-client.so.0` (`/usr/lib/x86_64-linux-gnu`, `/usr/lib64` or `/usr/lib`); it starts it again
+  after a crash (not after it ended by itself because fairyd went away), three times at most, and ends it with the session. Why not on demand: a Wayland program looks for `$WAYLAND_DISPLAY` once, when it
+  starts, and falls back or gives up when nobody answers (GTK says "cannot open display"), so the socket must be there before the first program; doing
+  that on demand means socket activation (the session listens and hands the socket over at the first connection), more code in the session for little:
+  the idle bridge is one sleeping process. Why only with such a root: without the library there is no client to serve. By hand it is
+  `wayland-bridge &` from a terminal of the desktop (or from the console after `fairyd` and `hakurei-shell`, as the tests do).
+* **`wl_raw`** (`user/test/wl_raw.c`, in `/ScarletDevilMansion/lib/kernel-tests`): our own client, no library: one window in a frame with a pattern
+  (four quadrants inside a 2-pixel border, a black square where each click landed), reports everything it hears on the kernel log (tag `wl_raw`); keys
+  `c` (other colours), `g` (grows itself by 40 x 30), `a` (60 frames through frame callbacks, timed), `q`; `--shadow N` (a transparent margin and a window
+  geometry), `--scale N`, `--no-deco`, and `--bad KIND`, eight ways of breaking the protocol.
+* **A host test with real toolkits** (`tests/host/test_wayland_bridge.py`, `python tools/hosttest.py discover -s tests/host -p "test_wayland_bridge.py"`):
+  the bridge's own sources built for Linux with gcc, with `tests/host/wayland_bridge/` standing in for what only TouhouOS has (`gensokyo.h`'s log, clock and
+  `getpeercred`; a libfairy whose windows are memory and whose input comes from a script), and real clients against it in WSL. Measured at 15:05:
+  `wl_raw` passes every check there too (pixels of its last frame included); **the probe's GTK 3, GTK 4 and Qt 6 windows open in a frame (360 x 160) and
+  "Hi" typed through the bridge arrives in their entries**; SDL 2's window opens and draws (1 659 frames in 3.3 s: it does not wait for frame callbacks);
+  every client ends on `xdg_toplevel.close`. GTK 3's last frame, dumped by the stand-in, is the label, the entry with "Hi" and the button, as drawn.
+  Twenty `wl_raw` windows at once with the eight broken clients among them: each broken one gets its own error (the same texts the QEMU test wants) and
+  the twenty draw to the end. And the tables: the 18 core interfaces of `proto.c` agree with the ones libwayland-client 1.22 exports, message by
+  message, for the versions offered (this check found `wl_shm.release`, which is version 2, listed under version 1). The whole file: 7 tests, all pass.
+* **QEMU tests** (`tests/case_wayland_bridge.py`; `python tools/qemu-slot.py --slots 3 -- python tests/run_all.py wayland_raw wayland_shadow wayland_two
+  wayland_bad wayland_gtk3_window`): `wayland_raw_window` (the pattern's pixels in the first window's place, the frame, keys with their codes and the
+  modifiers, a click at the right surface coordinates, the wheel, a drag of the frame's corner gives `configure 380x240` and a pattern that fills it, `g`
+  makes the window 420 x 270 by the client's choice, 60 frames through frame callbacks, the close button); `wayland_shadow_and_scale` (a 12-pixel
+  transparent margin cut away, the click's coordinates include it; a buffer at scale 2 on a scale-1 screen shown at its logical size; no decorations
+  asked: no frame, at (0, 0)); `wayland_two_clients` (keys go to the focused window only; a click moves the keyboard); `wayland_bad_clients` (the eight
+  broken clients one after the other, each with its error in its own log and the bridge's, then a good window); `wayland_gtk3_window_in_the_guest` (needs
+  WSL: the root built with `make-linux-root.py --python --gui`, 2 426 files, 94 MB; `hakurei-session` started by hand as root starts the bridge by itself;
+  the probe's GTK 3 window through Python's ctypes gets a frame, its first frame is on the screen, "Hi" typed reaches its entry, Alt+F4 ends it).
+* **Runs** (QEMU, 2026-12-08). 15:44: the bridge did not start in reimu's session (the keymap file's mode, above) and GTK 3 panicked the kernel
+  (the control-message walk, above): both fixed. 16:04, with the fixes: `wayland_shadow_and_scale`, `wayland_two_clients`, `wayland_bad_clients`,
+  `wayland_gtk3_window_in_the_guest`, `wayland_native_fd_passing` and `linux_net_sockets_match_linux` (the Linux `sendmsg` still answers as a real
+  Linux) pass; `wayland_raw_window` passed every check up to the click's black square, which it looked for under the arrow (the screenshot: the
+  square is there, the arrow on top of it). 16:09: `wayland_raw_window`, looking at a corner of the square, and `wayland_shadow_and_scale` pass: all
+  W1 tests pass; `wl_raw`'s 60 frames through frame callbacks took 1 213 ms in the guest. **GTK 3 in the guest**: the session started the bridge by itself, the
+  window's first frame came 10.5 s after `python3` started (Python, ctypes, GTK 3 and 60-odd libraries through the distribution's `ld.so`), "Hi"
+  arrived in the entry, Alt+F4 ended it through `xdg_toplevel.close`; GLib's file monitor asked for `inotify_init1` and went on without it.

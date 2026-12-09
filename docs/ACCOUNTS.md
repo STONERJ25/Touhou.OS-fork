@@ -29,10 +29,12 @@ and [PERSISTENT_ETC.md](PERSISTENT_ETC.md).
 
 * `/etc/passwd` -- `name:x:uid:gid:full name:home:shell`
 * `/etc/group` -- `name:x:gid:member,member`
-* `/etc/shadow` -- `name:hash:...`, owned by root, mode 0600. The hash is `$gap$<salt>$<sha256 hex>`, computed as
-  SHA-256 over salt and password. An **empty** hash means "no password needed", `!` means the account is locked.
-  This is a single salted SHA-256: enough to keep the residents out of each other's accounts, not a defence against
-  an attacker with a copy of the file and time. It does not pretend to be more.
+* `/etc/shadow` -- `name:hash:...`, owned by root, mode 0600. Since 2026-12-08 a new hash is SHA-512 crypt, `$6$<salt>$<86 characters>`
+  (5000 rounds; `user/libc/src/crypto.c`, written from the public specification "Unix crypt using SHA-256 and SHA-512"), the hash the Linux
+  distribution's `su`, `sudo`, `login` and `passwd` read and write through pam_unix, so one password works for both sides
+  ([UNIFIED_ROOT.md](UNIFIED_ROOT.md), "State: Linux privileges"). The older `$gap$<salt>$<sha256 hex>` (a salted SHA-256 repeated 3001 times)
+  is still accepted until the next `passwd`; `$5$` is read too; yescrypt (`$y$`) is a valid line that TouhouOS's tools cannot check.
+  An **empty** hash means "no password needed", `!` means the account is locked.
 * `/Hakurei/etc/sudoers` -- one rule per line: `name`, `name NOPASSWD`, `%group`, `%group NOPASSWD`, `ALL`; `#` starts a comment.
   It lives with TouhouOS's own settings, not in `/etc`, because a distribution's `sudo` reads `/etc/sudoers` in another format
   ([UNIFIED_ROOT.md](UNIFIED_ROOT.md), rule 4).
@@ -75,10 +77,15 @@ hand the volume the residents of `/etc/passwd` (`FATIOC_USERS_RELOAD`).
 
 ## Credentials in the kernel
 
-Each process carries an effective uid/gid (what permission checks use), a real uid/gid (who really started it) and up to
-16 supplementary groups. The kernel honours the setuid and setgid bits at `exec`, so a program owned by root with mode
-`4755` runs with root's effective uid whoever started it. `setuid`/`setgid` follow the usual rules: root may become
-anyone (real and effective ids both), everyone else may only re-assert the ids they already have.
+Each process carries an effective uid/gid (what permission checks use), a real uid/gid (who really started it), a saved
+set-user-ID and set-group-ID (since 2026-12-08: what `exec` gave it, so a set-user-ID program can step down to its user and
+back up) and up to 16 supplementary groups. The kernel honours the setuid and setgid bits at `exec`, for native and Linux
+programs alike since 2026-12-08, so a program owned by root with mode `4755` runs with root's effective uid whoever
+started it (not after `prctl(PR_SET_NO_NEW_PRIVS)`). A native program gets them only from the root tmpfs, where the initrd
+puts `su`, `passwd`, `eiki` and `pwcheck`; on a disk or in `/tmp` its bits are ignored (a Linux program's count wherever
+it lives, unless the mount is `nosuid`). `setuid`/`setgid` follow the usual rules: root may become anyone
+(all three ids), everyone else may only re-assert the ids they already have. The Linux personality's calls follow the
+manual pages exactly, as a real Linux's do (`tests/case_linux_privileges.py`); see COMPAT.md.
 
 Directories with the sticky bit (`/BambooForest`, i.e. `/tmp`, and `/Netherworld`, the trash) let everyone create
 entries but only the entry's owner, the directory's owner or root remove or rename them.

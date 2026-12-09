@@ -1,0 +1,29 @@
+mkdir by absolute path: 20 of 20 made; the deepest is 3837 bytes long
+a file at 3989 bytes: open ok, wrote 10, stat ok size 10, read back the same
+chdir by absolute path and getcwd at 20 levels: 20 gave the whole path
+getcwd into a buffer one byte short: ERANGE
+chdir .. from the bottom: getcwd gives the level above
+chdir by a relative name, down again: ok, getcwd gives the bottom
+readlink /proc/self/cwd there: the whole path
+open of the file by its own name there: ok
+stat of a path of 4095 bytes: ENOENT
+stat of a path of 4096 bytes: ENAMETOOLONG
+open with O_CREAT of a path of 4096 bytes: ENAMETOOLONG
+a link to the directory of level 14 (2832 bytes): symlink ok, readlink 2832 bytes, the same text
+  lstat: a symbolic link of 2832 bytes; the file through it (a path of 1184 bytes): read, the same
+  stat of the link and of the directory: the same inode
+a link whose target is 4095 bytes: symlink ok, readlink 4095 bytes (the same text), lstat size 4095, stat through it ENOENT
+  readlink into 100 bytes: 100 (the start of the target)
+  a target of 4096 bytes: symlink ENAMETOOLONG
+two directories below the bottom by relative names (absolute paths of 4038 and 4239 bytes): made, getcwd in the first: the whole path
+through a link to the bottom (a path of 431 bytes that leads 4239 bytes deep): stat a directory, a file made in it: ok, removed: ok, the directory removed through the link: ok
+a link to a directory with a slash after it: stat ok; a link to a file with a slash: stat ENOTDIR, lstat ENOTDIR
+linkat of a link to a file, no flag: ok, the new name is a symbolic link
+linkat of a link to a file, AT_SYMLINK_FOLLOW: ok, the new name is a file, the file itself, the file has 2 names
+linkat of a dangling link, AT_SYMLINK_FOLLOW: ENOENT
+linkat of a link to a directory, AT_SYMLINK_FOLLOW: EPERM
+linkat with an unknown flag: EINVAL
+linkat between two directory descriptors: ok, b/file2 is a file, a/file has 2 names
+linkat of a missing name between them: ENOENT
+cleaned: yes
+exit status: 0

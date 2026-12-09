@@ -24,6 +24,7 @@
 #include "stagemark.h"
 #include "syspaths.h"
 #include "smp.h"
+#include "spinlock.h"
 
 void virtio_blk_init(void);
 void ahci_init(void);
@@ -78,7 +79,7 @@ static void crash_test(const char *kind) {
         fn();
     } else if (!strcmp(kind, "ro")) {
         *(volatile char *)__kernel_start = 0;                       /* text is read-only */
-    } else {
+    } else if (!lockcheck_crash(kind)) {                            /* lockorder: kernel/sched/spinlock.c */
         hardening_crash(kind);                                      /* smap, smep, lockup: kernel/crash_hardening.c */
     }
 }
@@ -119,6 +120,7 @@ NORETURN void kmain(BootInfo *bi) {
     cpu_init();
     stage(5);
     gdt_init();
+    percpu_bsp_init();                  /* CPU 0's record (entry.asm pointed IA32_GS_BASE at it already): kernel/include/percpu.h */
     idt_init();
     stage(6);
 

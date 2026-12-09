@@ -149,6 +149,19 @@ static int check_group(char *line, int ln, Why *w, Seen *seen) {
     return 0;
 }
 
+/* The characters of crypt(3)'s base-64 alphabet, and those plus the '$', '=' and ',' of a setting ("rounds=5000$salt") between p and end. */
+static bool crypt_chars(const char *p) {
+    for (; *p; p++) if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '.' || *p == '/')) return false;
+    return true;
+}
+
+static bool crypt_chars_or_param(const char *p, const char *end) {
+    for (; p < end; p++)
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '.' || *p == '/' || *p == '$' || *p == '=' || *p == ','))
+            return false;
+    return true;
+}
+
 static int check_shadow(char *line, int ln, Why *w, Seen *seen, bool *root) {
     char *f[10];
     int fields = count_fields(line, ':');
@@ -159,8 +172,15 @@ static int check_shadow(char *line, int ln, Why *w, Seen *seen, bool *root) {
     if (!strncmp(h, "$gap$", 5)) {
         const char *salt = h + 5, *d = strchr(salt, '$');
         if (!d || d == salt || d - salt > 22 || !is_hex(d + 1, 64)) return bad(w, ln, "the password hash of %s is damaged", f[0]);
+    } else if (h[0] == '$' && (h[1] == '6' || h[1] == '5') && h[2] == '$') {          /* SHA-crypt, what TouhouOS writes since 2026-12-08 (crypto.c) */
+        const char *last = strrchr(h, '$');
+        size_t want = h[1] == '6' ? 86 : 43;
+        if (last - h < 4 || strlen(last + 1) != want || !crypt_chars(last + 1) || !crypt_chars_or_param(h + 3, last))
+            return bad(w, ln, "the password hash of %s is damaged", f[0]);
+    } else if (h[0] == '$') {                           /* another scheme of crypt(3) ($y$ yescrypt, $1$ ...): a valid line, which TouhouOS's own tools cannot check */
+        if (!crypt_chars_or_param(h, h + strlen(h))) return bad(w, ln, "the password hash of %s is damaged", f[0]);
     } else if (h[0] && h[0] != '!' && h[0] != '*') {
-        return bad(w, ln, "the password field of %s is neither a $gap$ hash, empty, '!' nor '*'", f[0]);
+        return bad(w, ln, "the password field of %s is neither a crypt hash ($6$ ...), a $gap$ hash, empty, '!' nor '*'", f[0]);
     }
     if (seen_before(seen, f[0])) return bad(w, ln, "%s is listed twice", f[0]);
     if (!strcmp(f[0], "root")) *root = true;
@@ -523,6 +543,104 @@ static bool line_id(const char *line, size_t ll, unsigned long *id) {
     return end != c2 + 1 && *end == ':';
 }
 
+/* The members field of a group line of LL bytes (after its third colon), or NULL. */
+static const char *group_members(const char *line, size_t ll) {
+    const char *c = line, *end = line + ll;
+    for (int k = 0; k < 3; k++) {
+        c = memchr(c, ':', (size_t)(end - c));
+        if (!c) return NULL;
+        c++;
+    }
+    return c;
+}
+
+/* "\nNAME\n" for every account of TouhouOS's own: the users of PWTEXT whose uid kept_id keeps (root, the people), and the names and members of the group lines
+ * of TEXT (O bytes) whose gid it keeps (root's, the people's own groups, shrine: every resident has a group of her name). A malloc'd text, or NULL. */
+static char *touhou_names(const char *pwtext, const char *text, size_t o) {
+    size_t pl = pwtext ? strlen(pwtext) : 0, n = 1;
+    char *names = malloc(2 * (pl + o) + 4);                             /* (every name and member with its newline: at most twice the texts) */
+    if (!names) return NULL;
+    names[0] = '\n';
+    for (int src = 0; src < 2; src++) {
+        const char *t = src ? text : pwtext;
+        size_t len = src ? o : pl;
+        for (size_t i = 0; t && i < len;) {
+            const char *line = t + i, *nl = memchr(line, '\n', len - i);
+            size_t ll = nl ? (size_t)(nl - line) : len - i;
+            const char *c1 = memchr(line, ':', ll), *m = src ? group_members(line, ll) : NULL;
+            unsigned long id;
+            if (c1 && line_id(line, ll, &id) && kept_id(line, (size_t)(c1 - line), id, src == 1)) {
+                memcpy(names + n, line, (size_t)(c1 - line));
+                n += (size_t)(c1 - line);
+                names[n++] = '\n';
+                for (const char *e = line + ll; m && m < e;) {                  /* the members, one per line */
+                    const char *comma = memchr(m, ',', (size_t)(e - m)), *stop = comma ? comma : e;
+                    if (stop > m) { memcpy(names + n, m, (size_t)(stop - m)); n += (size_t)(stop - m); names[n++] = '\n'; }
+                    m = stop + 1;
+                }
+            }
+            i += ll + (nl ? 1 : 0);
+        }
+    }
+    names[n] = 0;
+    return names;
+}
+
+/* The group lines of the volume name no account of TouhouOS's as a member (the lead, 2026-12-08, after F3 of docs/reviews/2026-12-08-phase4.md): the volume
+ * makes no account with TouhouOS's ids, but `sudo:x:27:reimu` in its /etc/group put a resident in the distribution's group sudo, and with the distribution's
+ * set-user-ID sudo honoured (docs/UNIFIED_ROOT.md, "State: Linux privileges") a volume changed offline handed her root that way; disk, shadow or adm give as
+ * much by other roads, so every group of the volume is cleaned, not sudo alone. TEXT (O bytes) is the merged group text: a line whose gid kept_id does not
+ * keep is the volume's, and its members that are TouhouOS's accounts (touhou_names) are left out. A resident joins a group of the distribution at run time
+ * (root's `adduser reimu sudo`, or an edit of /etc/group): that lasts until the next start, whose merge takes the volume's line without her. Returns the new
+ * length; *DROPPED counts the members left out, FIRST names the first of them. */
+static size_t people_out_of_volume_groups(char *text, size_t o, const char *pwtext, int *dropped, char *first, size_t fcap) {
+    char *names = touhou_names(pwtext, text, o), *res = names ? malloc(o + 1) : NULL;
+    if (!res) { free(names); return o; }
+    size_t w = 0;
+    for (size_t i = 0; i < o;) {
+        const char *line = text + i, *nl = memchr(line, '\n', o - i);
+        size_t ll = nl ? (size_t)(nl - line) : o - i;
+        const char *c1 = memchr(line, ':', ll), *m = group_members(line, ll), *e = line + ll;
+        unsigned long gid;
+        if (!c1 || !m || !line_id(line, ll, &gid) || kept_id(line, (size_t)(c1 - line), gid, true)) {
+            memcpy(res + w, line, ll);                                    /* TouhouOS's own line, or one that is not of that shape: as it is */
+            w += ll;
+        } else {
+            memcpy(res + w, line, (size_t)(m - line));
+            w += (size_t)(m - line);
+            bool any = false;
+            while (m < e) {
+                const char *comma = memchr(m, ',', (size_t)(e - m)), *stop = comma ? comma : e;
+                char key[40];
+                size_t ml = (size_t)(stop - m);
+                bool ours = false;
+                if (ml && ml < sizeof key - 2) {
+                    key[0] = '\n';
+                    memcpy(key + 1, m, ml);
+                    key[ml + 1] = '\n';
+                    key[ml + 2] = 0;
+                    ours = strstr(names, key) != NULL;
+                }
+                if (ours) {
+                    if (!(*dropped)++) snprintf(first, fcap, "%.*s in %.*s", (int)ml, m, (int)(c1 - line), line);
+                } else if (ml) {
+                    if (any) res[w++] = ',';
+                    memcpy(res + w, m, ml);
+                    w += ml;
+                    any = true;
+                }
+                m = stop + 1;
+            }
+        }
+        if (nl) res[w++] = '\n';
+        i += ll + (nl ? 1 : 0);
+    }
+    memcpy(text, res, w);
+    free(res);
+    free(names);
+    return w;
+}
+
 /* Is the live /etc/passwd's line for the user NAME (NLEN bytes) one the volume does not keep? A shadow line belongs to whoever the passwd
  * line of its name is (after `deluser --force games`, a distribution's, and `adduser games`, a resident, the name is a resident's:
  * docs/reviews/2026-12-01-unify.md, F15); a shadow line without a passwd line is kept (adduser writes shadow first). */
@@ -578,6 +696,29 @@ static int passwd_kind(const char *pw, const char *name, size_t nlen) {
     return 0;
 }
 
+/* The ids TouhouOS gives a meaning to itself (docs/reviews/2026-12-08-phase4.md, F3): 0 (root, the root group), the people's range, and the shrine's group (gid
+ * 100: the display and input devices, sys_reboot). An account of SYSTEM (the OUTSIDEWORLD volume's) that has one of them is never taken, whatever its name: kept_id
+ * looks at the name for 0 and 100 (the people's own root and shrine lines), so `toor:x:0:0` was a second root with the volume's empty password, `wheel:x:0:reimu`
+ * put a resident in root's group and `seat:x:100:daemon` gave an account of the volume the shrine's devices. A user's primary group counts as one of its ids. */
+#define SHRINE_GID 100
+
+static bool reserved_id(unsigned long id, bool group) {
+    return id == 0 || (id >= ETC_KEPT_ID_MIN && id <= ETC_KEPT_ID_MAX) || (group && id == SHRINE_GID);
+}
+
+/* The fourth field of a passwd line of LL bytes (the user's primary group); false when it has none. */
+static bool line_gid(const char *line, size_t ll, unsigned long *gid) {
+    const char *f = line, *end = line + ll;
+    for (int k = 0; k < 3; k++) {
+        f = memchr(f, ':', (size_t)(end - f));
+        if (!f) return false;
+        f++;
+    }
+    char *stop;
+    *gid = strtoul(f, &stop, 10);
+    return stop != f && stop <= end && (stop == end || *stop == ':');
+}
+
 /* Is there a line "NAME:" (NLEN bytes) in the first O bytes of OUT? */
 static bool has_name(const char *out, size_t o, const char *name, size_t nlen) {
     for (size_t i = 0; i < o;) {
@@ -591,9 +732,12 @@ static bool has_name(const char *out, size_t o, const char *name, size_t nlen) {
 
 char *etc_merge_accounts(const char *name, const char *people, size_t plen, const char *system, size_t slen, const char *pwtext, size_t *olen) {
     bool pw = !strcmp(name, "passwd"), gr = !strcmp(name, "group"), sh = !strcmp(name, "shadow");
-    char *out = malloc(plen + slen + 3);
+    char *out = malloc(plen + slen + 3 + slen / 2);                     /* (a SYSTEM shadow line can grow by one byte: its empty password becomes "!") */
     if (!out) return NULL;
     size_t o = 0;
+    int refused = 0;
+    char first[40] = "";
+    g_note[0] = 0;
     for (int pass = 0; pass < 2; pass++) {
         const char *t = pass ? system : people;
         size_t n = pass ? slen : plen;
@@ -613,18 +757,39 @@ char *etc_merge_accounts(const char *name, const char *people, size_t plen, cons
             } else {
                 bool has = line_id(line, ll, &id);
                 take = pass ? has && !kept_id(line, nlen, id, gr) : !has || kept_id(line, nlen, id, gr);
+                unsigned long gid;
+                if (take && pass && (reserved_id(id, gr) || (pw && (!line_gid(line, ll, &gid) || reserved_id(gid, true))))) {
+                    take = false;                                       /* an id TouhouOS keeps for itself, under another name (F3) */
+                    if (!refused++) snprintf(first, sizeof first, "%.*s", (int)(nlen < 32 ? nlen : 32), line);
+                }
             }
             if (take && pass && has_name(out, o, line, nlen)) take = false;     /* a name the people's side has already */
             if (take) {
-                memcpy(out + o, line, ll);
-                o += ll;
+                const char *c2 = sh && pass ? memchr(c1 + 1, ':', ll - nlen - 1) : NULL;
+                if (c2 == c1 + 1) {                                     /* SYSTEM's account with an empty password: locked ("!"), as su and login take "" for none */
+                    memcpy(out + o, line, nlen + 1);
+                    o += nlen + 1;
+                    out[o++] = '!';
+                    memcpy(out + o, c2, ll - nlen - 1);
+                    o += ll - nlen - 1;
+                } else {
+                    memcpy(out + o, line, ll);
+                    o += ll;
+                }
                 out[o++] = '\n';
             }
             i += ll + (nl ? 1 : 0);
         }
     }
+    int dropped = 0;                                                    /* members of the volume's groups that are TouhouOS's accounts, left out */
+    char first_out[80] = "";
+    if (gr) o = people_out_of_volume_groups(out, o, pwtext, &dropped, first_out, sizeof first_out);
+    if (dropped) note("%d member%s of the volume's groups left out (%s first): root and the people join a group of the distribution at run time only", dropped,
+                      dropped == 1 ? "" : "s", first_out);
     out[o] = 0;
     *olen = o;
+    if (refused) note("%d %s line%s of the volume left out (%s first): their ids are TouhouOS's own (0, the shrine's 100, the people's %d-%d)", refused, name,
+                      refused == 1 ? "" : "s", first, ETC_KEPT_ID_MIN, ETC_KEPT_ID_MAX);
     return out;
 }
 

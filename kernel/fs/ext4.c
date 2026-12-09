@@ -28,11 +28,13 @@
 #include "initcall.h"
 #include "ktime.h"
 #include "irq.h"
+#include "cmdline.h"
 
 #define E4_HASH 64
 #define E4_MAX_MOUNTS 8
 #define E4_FLUSH_AGE_MS   5000                  /* changes are on the disk at most this long after they were made (Linux's ext4 commits every 5 s) */
 #define E4_FLUSH_QUIET_MS 1000                  /* ... or once nobody has used the volume for this long */
+#define E4_CKPT_QUIET_MS  30000                 /* a journaled volume quiet this long gets its log written to its places (lazy checkpointing): a crash then finds nothing to replay */
 
 typedef struct Ext4Mnt Ext4Mnt;
 
@@ -252,7 +254,7 @@ static int wrap(Ext4Mnt *m, Ext4File *f, VNode **out) {
     u64 fl = irq_save();
     for (Ext4Inode *i = m->hash[h]; i; i = i->next) {
         if (i->f->ino != ino || !i->vn || i->vn->refs <= 0) continue;       /* a vnode on its way out is not reused */
-        i->vn->refs++;
+        __atomic_add_fetch(&i->vn->refs, 1, __ATOMIC_ACQ_REL);
         irq_restore(fl);
         ext4_file_close(f);                                                 /* (the vnode holds its own reference to the same Ext4File) */
         *out = i->vn;
@@ -285,7 +287,7 @@ static int iget(Ext4Mnt *m, u32 ino, VNode **out) {
     u64 fl = irq_save();
     for (Ext4Inode *i = m->hash[h]; i; i = i->next) {
         if (i->f->ino != ino || !i->vn || i->vn->refs <= 0) continue;
-        i->vn->refs++;
+        __atomic_add_fetch(&i->vn->refs, 1, __ATOMIC_ACQ_REL);
         irq_restore(fl);
         *out = i->vn;
         return 0;
@@ -580,26 +582,31 @@ static void pull_all(Ext4Mnt *m) {
 static int sync_locked(Ext4Mnt *m);
 
 /* fsync: the whole volume (with a journal, one commit holds everything, the file's blocks among it). */
-static int ext4_vsync(VNode *vn) {
+/* fsync and fdatasync: the file's data and the metadata it needs (ext4_fsync: on a journaled volume a commit of the running transaction when the file changed in it,
+ * written into the journal's log only; else a flush of the device). */
+static int fsync_vnode(VNode *vn, bool datasync) {
     Ext4Inode *ni = vn->priv;
     if (!ni) return 0;
     Ext4Mnt *m = ni->mnt;
     if (!m->rw) return 0;
     enter(m);
-    int rc = sync_locked(m);
+    int rc = ext4_fsync(ni->f, datasync);
     leave(m);
     return rc;
 }
 
+static int ext4_vsync(VNode *vn) { return fsync_vnode(vn, false); }
+static int ext4_vdatasync(VNode *vn) { return fsync_vnode(vn, true); }
+
 static const VNodeOps ext4_dir_ops = {
     .lookup = ext4_lookup, .readdir = ext4_readdir, .release = ext4_release,
     .create = ext4_vcreate, .mkdir = ext4_vmkdir, .symlink = ext4_vsymlink, .link = ext4_vlink, .unlink = ext4_vunlink, .rmdir = ext4_vrmdir,
-    .rename = ext4_vrename, .chmod = ext4_vchmod, .chown = ext4_vchown, .settimes = ext4_vsettimes, .sync = ext4_vsync,
+    .rename = ext4_vrename, .chmod = ext4_vchmod, .chown = ext4_vchown, .settimes = ext4_vsettimes, .sync = ext4_vsync, .datasync = ext4_vdatasync,
 };
 
 static const VNodeOps ext4_file_ops = {
     .read = ext4_vread, .release = ext4_release,
-    .write = ext4_vwrite, .truncate = ext4_vtruncate, .chmod = ext4_vchmod, .chown = ext4_vchown, .settimes = ext4_vsettimes, .sync = ext4_vsync,
+    .write = ext4_vwrite, .truncate = ext4_vtruncate, .chmod = ext4_vchmod, .chown = ext4_vchown, .settimes = ext4_vsettimes, .sync = ext4_vsync, .datasync = ext4_vdatasync,
 };
 
 static const VNodeOps ext4_link_ops = {
@@ -717,6 +724,19 @@ static int ext4_mount(const char *source, u32 flags, Mount *mt) {
             m->vol->now_sec = ns / 1000000000ull;
             m->vol->now_ns = (u32)(ns % 1000000000ull);
             rc = ext4_rw_begin(m->vol);
+            if (!rc && cmdline_flag("ext4.eager")) m->vol->test_eager = true;      /* (tests: every commit checkpointed at once, as before lazy checkpointing) */
+            if (!rc) {                                                  /* the test stop point (ext4_journal.c): ext4.stopcommit=N or =NAME */
+                char sv[32];
+                if (cmdline_value("ext4.stopcommit", sv, sizeof sv) && sv[0]) {
+                    bool num = true;
+                    u32 nv = 0;
+                    for (const char *q = sv; *q; q++) { if (*q < '0' || *q > '9') num = false; else nv = nv * 10 + (u32)(*q - '0'); }
+                    if (num) m->vol->stop_after = nv;
+                    else memcpy(m->vol->stop_name, sv, sizeof m->vol->stop_name);
+                    m->vol->stop_name[sizeof m->vol->stop_name - 1] = 0;
+                    klog("Keine", "ext4: %s: the test stop point is set (ext4.stopcommit=%s): the volume freezes after that commit", dev->name, sv);
+                }
+            }
             if (rc) snprintf(why, sizeof why, "marking it as mounted failed (%d)", rc);
         }
         if (rc) {
@@ -804,13 +824,13 @@ static void ext4_unmount(Mount *mt) {
         }
     }
     drain(m);
-    u64 reads = m->vol->n_reads, hits = m->vol->n_hits, writes = m->vol->n_writes, wbytes = m->vol->n_write_bytes, commits = m->vol->n_commits;
+    u64 reads = m->vol->n_reads, hits = m->vol->n_hits, writes = m->vol->n_writes, wbytes = m->vol->n_write_bytes, commits = m->vol->n_commits, ckpts = m->vol->n_checkpoints;
     bool journaled = (m->vol->compat & E4_COMPAT_HAS_JOURNAL) != 0;
     ext4_vol_close(m->vol);
     mutex_unlock(&m->lock);
     if (m->rw && journaled)
-        klog("Keine", "%s: %s unmounted (%lu device reads, %lu metadata cache hits, %lu writes of %lu KiB, %lu journal commits)%s", mt->type->name, m->dev->name,
-             (unsigned long)reads, (unsigned long)hits, (unsigned long)writes, (unsigned long)(wbytes >> 10), (unsigned long)commits,
+        klog("Keine", "%s: %s unmounted (%lu device reads, %lu metadata cache hits, %lu writes of %lu KiB, %lu journal commits, %lu checkpoints)%s", mt->type->name,
+             m->dev->name, (unsigned long)reads, (unsigned long)hits, (unsigned long)writes, (unsigned long)(wbytes >> 10), (unsigned long)commits, (unsigned long)ckpts,
              wrc ? ": a write failed, what was committed is in the journal (the next mount replays it; run e2fsck on it)" : ", clean");
     else if (m->rw)
         klog("Keine", "%s: %s unmounted (%lu device reads, %lu metadata cache hits, %lu writes of %lu KiB)%s", mt->type->name, m->dev->name, (unsigned long)reads,
@@ -829,12 +849,14 @@ static int sync_locked(Ext4Mnt *m) {
     return rc;
 }
 
-/* sync(2) and the shutdown: every changed inode and metadata block, the superblock's counts, the device's own cache. */
+/* sync(2) and the shutdown: every changed inode and metadata block, the superblock's counts, the device's own cache; on a journaled volume also the checkpoint, so that
+ * after a sync the blocks are at their places and the log is empty (fsync and the flusher only commit: lazy checkpointing, ext4_journal.c). */
 static int ext4_sync_op(Mount *mt) {
     Ext4Mnt *m = mt->priv;
     if (!m || !m->rw) return 0;
     enter(m);
     int rc = sync_locked(m);
+    if (!rc) rc = ext4_checkpoint(m->vol);
     leave(m);
     return rc;
 }
@@ -851,6 +873,11 @@ static void flusher_main(void *arg) {
             if (!m || !m->rw || m->dev->removed) continue;
             if (!m->dirty_since_ms) {
                 if (m->dead) { enter(m); leave(m); }                /* a release that found the lock taken is closed now; what it changed gets the clocks */
+                else if (ext4_log_live(m->vol) && ktime_at_least(uptime_ms(), m->last_op_ms, E4_CKPT_QUIET_MS)) {
+                    enter(m);                                       /* quiet for a while: the journal's log to its places (one checkpoint, not a periodic write) */
+                    ext4_checkpoint(m->vol);
+                    leave(m);
+                }
                 continue;
             }
             u64 now = uptime_ms();

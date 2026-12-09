@@ -43,16 +43,19 @@ static void cmd_ls(int argc, char **argv) {
     File *f;
     int rc = vfs_open(path, O_RDONLY, 0, NULL, NULL, &f);
     if (rc) { printk("ls: %s: error %d\n", path, rc); return; }
+    char *full = kmalloc(PATH_MAX);                                 /* (not on the stack: PATH_MAX is 4096) */
+    if (!full) { file_put(f); printk("ls: out of memory\n"); return; }
     struct gdirent de;
     while (vfs_readdir(f, &de) > 0) {
-        char full[PATH_MAX], ms[11];
+        char ms[11];
         struct gstat st;
-        snprintf(full, sizeof full, "%s/%s", path, de.d_name);
+        snprintf(full, PATH_MAX, "%s/%s", path, de.d_name);
         if (vfs_stat(full, NULL, NULL, LOOKUP_NOFOLLOW, &st)) memset(&st, 0, sizeof st);
         mode_string(st.st_mode, ms);
         printk("%s %4u %4u %8ld  %s%s\n", ms, st.st_uid, st.st_gid, (long)st.st_size, de.d_name,
                S_ISDIR(st.st_mode) ? "/" : S_ISLNK(st.st_mode) ? "@" : "");
     }
+    kfree(full);
     file_put(f);
 }
 

@@ -64,8 +64,11 @@ partition name has room for the full text. The mount policy accepts both spellin
    partition of an internal disk whose GPT type is "Linux filesystem data" and whose GPT name is `OUTSIDEWORLD`, holding an ext4 filesystem labelled
    `OUTSIDEWORLD` (the block layer reads that label from the superblock, as it always did for `lsblk`; nothing is written to find it). It is mounted on
    `/.boundary/OutsideWorld` only when the ext4 driver takes it read-write (clean, no errors, features it writes), after the initcalls and before the initrd is
-   unpacked, and its `usr var opt srv etc` are bind mounts on `/usr /var /opt /srv /etc` ("State: bind mounts"); otherwise it is left alone with one line and
-   the system runs as without it. Never a stick; the first one found; `nooutsideworld` skips it. Rule 2 above stays true for every other disk and partition.
+   unpacked, and its `usr var opt srv` are bind mounts on `/usr /var /opt /srv` ("State: bind mounts"); its `etc` is bound on `/etc` last, after the initrd's
+   files were put into it and read back, and a damaged or full volume keeps the RAM `/etc` ("State: after the review of phase 4"); otherwise it is left alone
+   with one line and the system runs as without it. Never a stick. **Of two candidates neither is used** (since 2026-12-08; it was "the first one found"):
+   `outsideworld=GUID` on the kernel command line names the partition to use, and a candidate the block layer keeps read-only is not counted;
+   `nooutsideworld` skips it. Rule 2 above stays true for every other disk and partition.
    A clean poweroff, restart or halt unmounts it after the last sync (the binds first, then the volume: `storage_shutdown`), so a journaled volume is left
    without `needs_recovery`; HUMANVILLAGE needs no unmount for that, since FAT is marked clean by every sync.
 

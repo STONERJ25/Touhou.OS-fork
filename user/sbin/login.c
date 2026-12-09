@@ -22,6 +22,7 @@ int main(int argc, char **argv) {
         char *pw = getpass("Password: ");
         struct passwd *p = getpwnam(user);
         if (p && gap_authenticate(user, pw)) {
+            if (gap_rundir_make(p->pw_uid, p->pw_gid, NULL, 0) < 0) perror("login: /run/user");     /* XDG_RUNTIME_DIR, still as root (docs/WAYLAND.md) */
             if (initgroups(user, p->pw_gid) < 0) perror("login: initgroups");
             setgid(p->pw_gid);
             setuid(p->pw_uid);
@@ -33,6 +34,7 @@ int main(int argc, char **argv) {
             setenv("PATH", "/ScarletDevilMansion/bin:/ScarletDevilMansion/sbin:/usr/bin:/usr/sbin", 1);
             setenv("HOSTNAME", "gensokyo", 1);
             setenv("TERM", "xterm", 1);
+            gap_session_env(p->pw_uid, "tty");
             execl(p->pw_shell, p->pw_shell, "-l", (char *)NULL);
             perror("login: cannot start the shell");
             return 127;

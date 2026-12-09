@@ -44,4 +44,12 @@ shrink to three pages in place: yes; the fourth page is gone: yes
 --- a big anonymous block
 64 MiB reserved: yes
 first and last byte written: 1 2, middle reads 0
+--- lengths past the end of the address space
+a length of 2^64 - 4096: Cannot allocate memory
+a length of 2^64 - 1 (a whole number of pages rounds it to 0): Cannot allocate memory
+a length of 2^63: Cannot allocate memory
+a shared mapping of 2^64 - 4096: Cannot allocate memory
+MAP_FIXED over a mapping, with a length that runs past 2^64: Cannot allocate memory; the mapping: read and write, holds k
+munmap of the same range: Invalid argument; the mapping: read and write, holds k
+a page mapped after them: yes
 exit status: 0

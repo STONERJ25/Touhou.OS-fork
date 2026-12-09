@@ -109,7 +109,7 @@ static int iget(NtfsMnt *m, u64 ref, VNode **out) {
     for (NtfsInode *i = m->hash[h]; i; i = i->next) {
         if (i->f->no != no || !i->vn || i->vn->refs <= 0) continue;     /* a vnode on its way out is not reused */
         if (seq && seq != i->f->seq) { irq_restore(fl); return -ENOENT; }
-        i->vn->refs++;
+        __atomic_add_fetch(&i->vn->refs, 1, __ATOMIC_ACQ_REL);
         irq_restore(fl);
         *out = i->vn;
         return 0;

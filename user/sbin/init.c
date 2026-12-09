@@ -118,10 +118,13 @@ static pid_t spawn_session(const Account *a, bool desktop) {
     setpgid(0, 0);
     tcsetpgrp(0, getpid());
     signal(SIGINT, SIG_DFL);
+    if (gap_rundir_make((unsigned)a->uid, (unsigned)a->gid, NULL, 0) < 0)          /* /run/user/UID, still as root (docs/WAYLAND.md, phase W0) */
+        printf(TAG " cannot make /run/user/%d: %s\n", a->uid, strerror(errno));
     if (a->uid) initgroups(a->name, (gid_t)a->gid);
     if (a->gid) setgid((gid_t)a->gid);
     if (a->uid) setuid((uid_t)a->uid);
     base_environment(a->name, a->home, a->shell);
+    gap_session_env((unsigned)a->uid, desktop ? "wayland" : "tty");
     if (desktop) {
         execl("/ScarletDevilMansion/bin/hakurei-session", "hakurei-session", (char *)NULL);
         perror("init: cannot start the desktop");
@@ -196,9 +199,11 @@ static void keine_says(const char *line) {
  * records are restored: root and the people from the initrd (Keine's records come after, by the same rule: etc_restore), every other account from the volume,
  * which keeps the accounts of the distribution and of its packages from one start to the next. A file that cannot be merged keeps its copy set aside (the next
  * start merges it again: the kernel never sets a second one aside over it), the initrd's is used until then, and the log says so. Nothing here moves /etc: the
- * kernel's DHCP writes resolv.conf into the same directory before and after (it waits for init to exist). */
+ * kernel's DHCP writes resolv.conf into the same directory before and after (it waits for init to exist). The volume never adds an account with an id TouhouOS
+ * keeps for itself (0, the shrine's gid, the people's range: etc_merge_accounts, docs/reviews/2026-12-08-phase4.md F3), and its files are read without following
+ * a link at their name (the kernel removes one there before init starts; O_NOFOLLOW all the same: a link would have init read any file of the machine as root). */
 static char *slurp_small(const char *path, size_t *len) {
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
     if (fd < 0) return NULL;
     size_t cap = ETC_MAX_BYTES + 1, n = 0;
     char *buf = malloc(cap + 1);
@@ -233,6 +238,10 @@ static void outside_world_accounts(void) {
         char *merged = people ? etc_merge_accounts(accounts[i], people, plen, system, slen, pw ? pw : "", &mlen) : NULL;
         free(people);
         free(system);
+        if (merged && etc_note()[0]) {                                    /* accounts of the volume with TouhouOS's own ids, left out */
+            snprintf(line, sizeof line, "the Outside World: %s", etc_note());
+            keine_says(line);
+        }
         bool ok = merged && etc_validate(accounts[i], merged, mlen, why, sizeof why) == 0;
         if (!merged) snprintf(why, sizeof why, "%s cannot be read", live);
         if (ok && etc_write_atomic(live, merged, mlen, etc_file_mode(accounts[i]), 0) < 0) { snprintf(why, sizeof why, "cannot write %s: %s", live, strerror(errno)); ok = false; }
@@ -424,6 +433,13 @@ static void send_home(int uid) {
     closedir(d);
 }
 
+/* After send_home: the resident's /run/user/UID goes once the processes it ended are gone (docs/WAYLAND.md, phase W0). Root's stays: send_home leaves root's
+ * processes alone, and init is one of them. */
+static void release_rundir(int uid) {
+    if (uid == 0) return;
+    if (gap_rundir_release((unsigned)uid, 2000) == 0) printf(TAG " /run/user/%d stays: a process of that user is still running\n", uid);
+}
+
 int main(void) {
     gap_setname("init");
     signal(SIGINT, SIG_IGN);
@@ -546,20 +562,24 @@ int main(void) {
             }
         } else if (state == ST_LOGIN) {
             ask = true;                                                  /* whoever it was has left: back to the door */
+            gap_rundir_sweep();                                          /* (login became the shell, so who it was is not known here: every user without a process) */
         } else if (in_desktop && code != 0) {
             /* A desktop that dies (or is shot down with Ctrl+Alt+Backspace) must not hand out a shell for free: the screen lock
              * may have been up. The text door asks who is there; when that session ends the login screen tries again. */
             printf(TAG " the desktop ended (status %d): the text door is open, then the login screen returns\n", code);
             send_home(cur.uid);
+            release_rundir(cur.uid);
             text_door_once = true;
             ask = true;
         } else if (in_desktop) {
             printf(TAG " %s left the shrine; the gate closes behind them\n", cur.name);
             send_home(cur.uid);
+            release_rundir(cur.uid);
             if (have_greeter) ask = true;
         } else {
             printf(TAG " %s left the shrine (status %d); a new maiden steps in\n", cur.name, code);
             send_home(cur.uid);
+            release_rundir(cur.uid);
             if (text_login) ask = true;
         }
     }

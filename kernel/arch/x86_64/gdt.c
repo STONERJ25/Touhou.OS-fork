@@ -1,45 +1,41 @@
-/* GDT with kernel/user flat segments and the TSS; layout chosen so SYSCALL/SYSRET can use it (see STAR). */
+/* GDT with kernel/user flat segments and the TSS; layout chosen so SYSCALL/SYSRET can use it (see STAR). One GDT and one TSS per CPU, in its
+ * per-CPU record (kernel/include/percpu.h; SMP phase B, docs/SMP.md): the TSS holds the CPU's own kernel stack pointer for ring 3 -> ring 0 and
+ * its own stacks for #DF, NMI and #MC (the IST entries idt.c names: 1, 2, 3). */
 #include "arch.h"
 #include "kernel.h"
+#include "percpu.h"
 
 typedef struct PACKED {
     u16 limit;
     u64 base;
 } DescPtr;
 
-typedef struct PACKED {
-    u32 reserved0;
-    u64 rsp[3];
-    u64 reserved1;
-    u64 ist[7];
-    u64 reserved2;
-    u16 reserved3;
-    u16 iopb;
-} Tss;
+static u8 g_ist_stacks[3][8192] ALIGNED(16);    /* CPU 0's #DF, NMI, #MC stacks (the others' come from kstack_alloc: smp.c) */
 
-static u64 g_gdt[7] ALIGNED(16);
-static Tss g_tss ALIGNED(16);
-static u8 g_ist_stacks[3][8192] ALIGNED(16);    /* #DF, NMI, #MC */
+void gdt_build(Cpu *c, u64 ist_df, u64 ist_nmi, u64 ist_mc) {
+    c->gdt[0] = 0;
+    c->gdt[1] = 0x00AF9A000000FFFFULL;          /* kernel code, 64-bit */
+    c->gdt[2] = 0x00CF92000000FFFFULL;          /* kernel data */
+    c->gdt[3] = 0x00CFF2000000FFFFULL;          /* user data */
+    c->gdt[4] = 0x00AFFA000000FFFFULL;          /* user code, 64-bit */
 
-void gdt_init(void) {
-    g_gdt[0] = 0;
-    g_gdt[1] = 0x00AF9A000000FFFFULL;           /* kernel code, 64-bit */
-    g_gdt[2] = 0x00CF92000000FFFFULL;           /* kernel data */
-    g_gdt[3] = 0x00CFF2000000FFFFULL;           /* user data */
-    g_gdt[4] = 0x00AFFA000000FFFFULL;           /* user code, 64-bit */
-
-    u64 base = (u64)&g_tss;
+    u64 base = (u64)&c->tss;
     u64 limit = sizeof(Tss) - 1;
-    g_gdt[5] = (limit & 0xFFFF) | ((base & 0xFFFFFF) << 16) | (0x89ULL << 40) |
-               (((limit >> 16) & 0xF) << 48) | (((base >> 24) & 0xFF) << 56);
-    g_gdt[6] = base >> 32;
+    c->gdt[5] = (limit & 0xFFFF) | ((base & 0xFFFFFF) << 16) | (0x89ULL << 40) |
+                (((limit >> 16) & 0xF) << 48) | (((base >> 24) & 0xFF) << 56);
+    c->gdt[6] = base >> 32;
 
-    memset(&g_tss, 0, sizeof g_tss);
-    g_tss.iopb = sizeof(Tss);                   /* no I/O bitmap: user mode may not touch ports */
-    for (int i = 0; i < 3; i++)
-        g_tss.ist[i] = (u64)g_ist_stacks[i] + sizeof g_ist_stacks[i];
+    memset(&c->tss, 0, sizeof c->tss);
+    c->tss.iopb = sizeof(Tss);                  /* no I/O bitmap: user mode may not touch ports */
+    c->tss.ist[0] = ist_df;
+    c->tss.ist[1] = ist_nmi;
+    c->tss.ist[2] = ist_mc;
+}
 
-    DescPtr p = { sizeof g_gdt - 1, (u64)g_gdt };
+/* The GDT, the segment registers and the task register. gs is not loaded: a selector load can clear the GS base (it does on Intel), and the GS
+ * base is the CPU's pointer to its own record. fs gets the null selector (its base is the FS_BASE MSR's business, set per task). */
+void gdt_load(Cpu *c) {
+    DescPtr p = { sizeof c->gdt - 1, (u64)c->gdt };
     __asm__ volatile ("lgdt %0" : : "m"(p) : "memory");
     __asm__ volatile (
         "pushq $%c[cs]\n\t"
@@ -53,14 +49,20 @@ void gdt_init(void) {
         "movw %%ax, %%ss\n\t"
         "xorl %%eax, %%eax\n\t"
         "movw %%ax, %%fs\n\t"
-        "movw %%ax, %%gs\n\t"
         : : [cs] "i"(KERNEL_CS), [ds] "i"(KERNEL_DS) : "rax", "memory");
     __asm__ volatile ("ltr %0" : : "r"((u16)TSS_SEL));
 }
 
-extern u64 g_syscall_kstack;
+void gdt_init(void) {
+    Cpu *c = &g_percpu[0];
+    gdt_build(c, (u64)g_ist_stacks[0] + sizeof g_ist_stacks[0], (u64)g_ist_stacks[1] + sizeof g_ist_stacks[1],
+              (u64)g_ist_stacks[2] + sizeof g_ist_stacks[2]);
+    gdt_load(c);
+}
 
+/* The running task's kernel stack top: where an interrupt from ring 3 lands (the TSS) and where SYSCALL switches to (gs:CPU_KSTACK, syscall.asm). */
 void tss_set_rsp0(u64 rsp0) {
-    g_tss.rsp[0] = rsp0;
-    g_syscall_kstack = rsp0;            /* SYSCALL does not switch stacks by itself */
+    Cpu *c = this_cpu();
+    c->tss.rsp[0] = rsp0;
+    c->kstack_top = rsp0;
 }

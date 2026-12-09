@@ -1,0 +1,5 @@
+; One GDI32.dll name, for the test that a DLL winrun does not build in is refused at load time (windows-proc: USER32.dll is built in now,
+; for console programs that import a few of its calls).
+LIBRARY GDI32.dll
+EXPORTS
+TextOutA

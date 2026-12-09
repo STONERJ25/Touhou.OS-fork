@@ -9,6 +9,9 @@ the same programs):
     python tools/make-linux-root.py --python            -> build/linux-inputs/linux-root-python.tar (the default root plus Python, see below; --gzip works as above)
     python tools/make-linux-root.py --gcc               -> build/linux-inputs/linux-root-gcc.tar    (the default root plus the C compiler; --python --gcc: linux-root-python-gcc.tar)
     python tools/make-linux-root.py --apt               -> build/linux-inputs/linux-root-apt.tar    (the default root plus dpkg and apt, see below; combines with the others)
+    python tools/make-linux-root.py --gui               -> build/linux-inputs/linux-root-gui.tar    (the default root plus GTK 3 and the Wayland client libraries, see below)
+    python tools/make-linux-root.py --mesa              -> build/linux-inputs/linux-root-mesa.tar   (plus EGL and OpenGL ES through Mesa's llvmpipe; --gui --mesa: linux-root-gui-mesa.tar)
+    python tools/make-linux-root.py --auth              -> build/linux-inputs/linux-root-auth.tar   (the default root plus su, sudo, passwd and PAM: see AUTH_* below)
 
 The archive holds a small distribution tree: the dynamic linker, the C library and the libraries the chosen programs need (found with ldd), bash, dash as /bin/sh and a set of
 coreutils and friends, the usr-merge symlinks (/bin -> usr/bin ...), a few files under /etc, and empty mount points. On the Dell the archive lives on the Human Village volume
@@ -38,6 +41,12 @@ The dpkg database is made to tell the truth about the archive: /var/lib/dpkg/sta
 system broken and refuse to install anything), /var/lib/dpkg/info/PACKAGE.list lists each one's files that are in the archive (PACKAGE:ARCH.list for a Multi-Arch:
 same package, the layout /var/lib/dpkg/info/format declares) and PACKAGE.md5sums their checksums (this machine's lines for those files). Also there: ldconfig, start-stop-daemon, tar, gzip, find, xargs, diff, cmp and which (dpkg runs them by
 name) and /usr/share/dpkg (apt reads its cputable). No repository is configured: a test writes its own sources line.
+
+--gui (docs/WAYLAND.md, phase W0) adds GTK 3 for windowed programs: a GTK program of this machine (gtk-query-settings, which opens the display and prints the settings)
+with every library ldd names for it (GTK, GLib, Pango, Cairo, fontconfig, FreeType, libwayland-client and friends, libxkbcommon ...), gdk-pixbuf's loaders without the SVG
+one, the DejaVu fonts with fontconfig's configuration, the GSettings schemas, the XKB data, the Adwaita and hicolor icon themes (with Adwaita's cursors) and the C.UTF-8
+locale. --mesa (phase W3) adds EGL and OpenGL ES through Mesa's software renderer, llvmpipe: GLVND's libEGL and its vendor file, libEGL_mesa and what ldd names for it
+(libgallium, libLLVM: about 220 MB), and the DRI loader's names of the software driver. Neither needs a package that is not already on the machine it is made on.
 
 The files are third-party data (GNU, glibc, Ubuntu): they are never committed and never go into an image; everything this script makes is under build/, which git ignores. Every
 file is stored as a plain regular file or symlink owned by root (there are no hard links, so any tar reader can unpack it); the times are fixed so that the same programs give
@@ -147,6 +156,36 @@ APT_DATA_DIRS = ["/usr/share/dpkg"]          # the architecture tables (cputable
 # dependency fields left out of the status stanzas (see the docstring: the archive holds parts of packages, nothing of their dependencies)
 DPKG_DROP_FIELDS = {"Depends", "Pre-Depends", "Recommends", "Suggests", "Enhances", "Breaks", "Conflicts", "Replaces"}
 
+# --gui (docs/WAYLAND.md, phase W0): GTK 3 and the Wayland client libraries of this machine, and what a GTK program reads besides its libraries. The program is a GTK
+# program of the distribution that opens the display and prints, gtk-query-settings (libgtk-3-bin); every library GTK needs comes with it through ldd (67 of them on
+# Ubuntu 24.04: GTK, GDK, GLib, Pango, Cairo, HarfBuzz, FreeType, fontconfig, libwayland-client, -cursor and -egl, libxkbcommon, libepoxy, the X11 libraries GDK's other
+# back end links ...).
+GUI_PROGRAMS = ["/usr/bin/gtk-query-settings"]
+# data trees: fonts with fontconfig's configuration (DejaVu, the fontconfig default), the GSettings schemas, the XKB data (libxkbcommon compiles a default keymap
+# from it before the compositor sends one), the Adwaita and hicolor icon themes (with the cursors libwayland-cursor loads), the C.UTF-8 locale
+GUI_DATA_DIRS = ["/usr/share/fonts/truetype/dejavu", "/etc/fonts", "/usr/share/fontconfig", "/usr/share/glib-2.0/schemas", "/usr/share/X11/xkb",
+                 "/usr/share/icons/Adwaita", "/usr/share/icons/hicolor", "/usr/share/icons/default", "/usr/lib/locale/C.utf8"]
+# gdk-pixbuf's loaders (PNG and JPEG are built in); the SVG one is left out: it pulls in librsvg (about 10 MB) and only symbolic icons need it
+GUI_PIXBUF_DIR = "/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0"
+GUI_PIXBUF_SKIP = ("libpixbufloader-svg",)
+
+# --mesa (docs/WAYLAND.md, phase W3): OpenGL ES and EGL through Mesa's software renderer (llvmpipe): GLVND's libEGL, which finds Mesa's through the vendor file, and
+# libEGL_mesa with everything ldd names for it (libgallium with the drivers, libLLVM: about 220 MB on Ubuntu 24.04), and the DRI loader's names for the software driver.
+MESA_LIBRARIES = ["/usr/lib/x86_64-linux-gnu/libEGL.so.1", "/usr/lib/x86_64-linux-gnu/libEGL_mesa.so.0", "/usr/lib/x86_64-linux-gnu/libGLESv2.so.2",
+                  "/usr/lib/x86_64-linux-gnu/libGLX_mesa.so.0", "/usr/lib/x86_64-linux-gnu/libGL.so.1"]
+MESA_FILES = ["/usr/share/glvnd/egl_vendor.d/50_mesa.json", "/usr/lib/x86_64-linux-gnu/dri/swrast_dri.so", "/usr/lib/x86_64-linux-gnu/dri/kms_swrast_dri.so",
+              "/usr/share/drirc.d/00-mesa-defaults.conf"]
+
+# --auth (docs/UNIFIED_ROOT.md, "State: Linux privileges"): the distribution's own account tools, which run set-user-ID root and check passwords through PAM: su
+# (util-linux), sudo with its plug-ins and its own /etc/sudoers, passwd (shadow), and pam_unix's helper unix_chkpwd (set-group-ID shadow). Every PAM module of this machine goes
+# in (1.6 MB: the stacks in /etc/pam.d name a dozen of them, and an absent one fails the whole stack), with /etc/pam.d, /etc/security and the files pam_env reads. /etc/sudoers
+# is readable by root only, so an --auth build runs as root in WSL (the script asks for that by itself).
+AUTH_PROGRAMS = ["/usr/bin/su", "/usr/bin/sudo", "/usr/bin/sudoedit", "/usr/bin/passwd", "/usr/sbin/unix_chkpwd", "/usr/sbin/visudo", "/usr/bin/login", "/usr/bin/groups",
+                 "/usr/bin/stty"]                     # (stty: the terminal modes sudo leaves behind, tests/case_linux_privileges.py)
+AUTH_TREES = ["/etc/pam.d", "/etc/security", "/usr/lib/x86_64-linux-gnu/security", "/usr/libexec/sudo"]
+AUTH_FILES = ["/etc/sudoers", "/etc/sudo.conf", "/etc/login.defs", "/etc/environment", "/etc/default/locale", "/etc/sudoers.d/README"]
+AUTH_DIRS = [("etc/sudoers.d", 0o750), ("var/lib/sudo", 0o700)]
+
 # ---------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 
@@ -167,7 +206,7 @@ def in_wsl():
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import wslcap                                           # (a capped scope, one heavy WSL job at a time, enough free memory: tools/wslcap.py)
     try:
-        return wslcap.call(["python3", wsl_path(__file__), *args])
+        return wslcap.call(["python3", wsl_path(__file__), *args], user="root" if "--auth" in args else None)     # (sudoers is root's to read)
     except RuntimeError as e:
         sys.exit(f"make-linux-root: {e}")
 
@@ -416,6 +455,41 @@ def add_apt(t, libs, left_out):
         left_out.append("package tools not found on this machine: " + ", ".join(missing))
 
 
+def add_auth(t, libs, left_out):
+    """--auth: su, sudo, passwd, PAM and their configuration (AUTH_* above). The libraries ldd names for each program and every module and plug-in go into `libs`."""
+    missing = []
+    for p in AUTH_PROGRAMS:
+        if not os.path.exists(p):
+            missing.append(p)
+            continue
+        t.add_host_file(p)                                              # (the modes come along: su, sudo and passwd 4755, unix_chkpwd 2755)
+        libs.update(ldd(os.path.realpath(p)))
+    for d in AUTH_TREES:
+        for dirpath, dirnames, filenames in os.walk(d):
+            dirnames.sort()
+            t.dir(merged(dirpath), os.stat(dirpath).st_mode & 0o7777)
+            for f in sorted(filenames):
+                full = os.path.join(dirpath, f)
+                t.add_host_file(full)
+                if f.endswith(".so") or ".so." in f:
+                    libs.update(ldd(os.path.realpath(full)))
+    for p in AUTH_FILES:
+        if os.path.exists(p):
+            t.add_host_file(p)
+        else:
+            missing.append(p)
+    for path, mode in AUTH_DIRS:
+        t.dir(path, mode)
+    # every file of the archive is root's (write_tar), so unix_chkpwd's set-group-ID bit would make it set-group-ID root instead of shadow: it is dropped. su, sudo and
+    # passwd run as root and read /etc/shadow themselves; only a caller that is not root (a screen locker) needs the helper.
+    e = t.entries.get("usr/sbin/unix_chkpwd")
+    if e and e[0] == "f":
+        t.entries["usr/sbin/unix_chkpwd"] = ("f", e[1] & ~0o2000, e[2])
+        left_out.append("the set-group-ID bit of unix_chkpwd (its group would be root in the archive)")
+    if missing:
+        left_out.append("account tools not found on this machine: " + ", ".join(missing))
+
+
 def dpkg_database(t):
     """--apt: /var/lib/dpkg/status and info/PACKAGE.list for exactly the packages the archive's files come from (dpkg-query -S of every path taken from this machine).
     The stanzas are this machine's, without the dependency fields (DPKG_DROP_FIELDS). Returns the number of packages and a note for the file list."""
@@ -461,7 +535,72 @@ def dpkg_database(t):
     return len(names), f"dpkg database: {len(names)} packages whose files are in the archive ({', '.join(n.split(':')[0] for n in names)})"
 
 
-def build_tree(programs, python=False, gcc=False, apt=False):
+def add_tree(t, top, skip=()):
+    """Every file and symbolic link under the directory `top` of this machine, at the same place in the tree (a link keeps its target, and a target outside the
+    directory comes along as a file); names that start with one of `skip` are left out. Returns the bytes added."""
+    added = 0
+    if not os.path.isdir(top):
+        return 0
+    for dirpath, dirnames, filenames in os.walk(top):
+        dirnames.sort()
+        t.dir(merged(dirpath), 0o755)
+        for f in sorted(filenames) + sorted(d for d in dirnames if os.path.islink(os.path.join(dirpath, d))):
+            if f.startswith(skip):
+                continue
+            full = os.path.join(dirpath, f)
+            if os.path.islink(full) and not os.path.isfile(full):
+                t.link(merged(full), os.readlink(full))             # a link to a directory, or one that leads nowhere: the link itself (os.walk does not go in)
+            elif os.path.isfile(full):
+                t.add_host_file(full)
+                added += os.path.getsize(os.path.realpath(full))
+    return added
+
+
+def add_gui(t, libs, left_out):
+    """--gui: GTK 3, its libraries (ldd of the GTK program) and the data a GTK program reads (GUI_DATA_DIRS), gdk-pixbuf's loaders and their cache."""
+    for prog in GUI_PROGRAMS:
+        if not os.path.exists(prog):
+            sys.exit(f"make-linux-root: --gui: {prog} is not here (apt install libgtk-3-bin on the machine the archive is made on)")
+        t.add_host_file(prog)
+        libs.update(ldd(os.path.realpath(prog)))
+    data = 0
+    for d in GUI_DATA_DIRS:
+        data += add_tree(t, d)
+    loaders = os.path.join(GUI_PIXBUF_DIR, "loaders")
+    if os.path.isdir(loaders):
+        for f in sorted(os.listdir(loaders)):
+            if f.endswith(".so") and not f.startswith(GUI_PIXBUF_SKIP):
+                t.add_host_file(os.path.join(loaders, f))
+                libs.update(ldd(os.path.join(loaders, f)))
+        cache = os.path.join(GUI_PIXBUF_DIR, "loaders.cache")
+        if os.path.exists(cache):                                  # the cache names every loader: the ones left out must not be in it
+            blocks = Path(cache).read_text(encoding="utf-8").split("\n\n")
+            kept = [b for b in blocks if not any(s in b for s in GUI_PIXBUF_SKIP)]
+            t.file(merged(cache), "\n\n".join(kept).encode(), 0o644)
+    left_out.append(f"GUI data: {data / 1e6:.1f} MB of fonts, icons, schemas and XKB data; gdk-pixbuf's SVG loader (librsvg) left out")
+
+
+def add_mesa(t, libs, left_out):
+    """--mesa: EGL and OpenGL ES through Mesa's llvmpipe (MESA_LIBRARIES with everything ldd names for them, MESA_FILES)."""
+    missing = []
+    for lib in MESA_LIBRARIES:
+        if not os.path.exists(lib):
+            missing.append(os.path.basename(lib))
+            continue
+        t.add_host_file(lib)
+        libs.update(ldd(os.path.realpath(lib)))
+    for f in MESA_FILES:
+        if os.path.exists(f):
+            t.add_host_file(f)
+            if f.endswith(".so"):
+                libs.update(ldd(os.path.realpath(f)))
+        else:
+            missing.append(f)
+    if missing:
+        left_out.append(f"Mesa files this machine does not have: {', '.join(missing)}")
+
+
+def build_tree(programs, python=False, gcc=False, apt=False, gui=False, mesa=False, auth=False):
     t = Tree()
     for path, mode in DIRECTORIES:
         t.dir(path, mode)
@@ -487,6 +626,12 @@ def build_tree(programs, python=False, gcc=False, apt=False):
         add_gcc(t, libs, left_out)
     if apt:
         add_apt(t, libs, left_out)
+    if gui:
+        add_gui(t, libs, left_out)
+    if mesa:
+        add_mesa(t, libs, left_out)
+    if auth:
+        add_auth(t, libs, left_out)
     for path in sorted(set(libs.values())):
         t.add_host_file(path)
     if "dash" in programs and os.path.exists("/usr/bin/dash"):
@@ -530,14 +675,18 @@ def main():
     ap.add_argument("--python", action="store_true", help="add Python and its standard library (linux-root-python.tar)")
     ap.add_argument("--gcc", action="store_true", help="add the C compiler, the assembler, the linker and the headers (linux-root-gcc.tar)")
     ap.add_argument("--apt", action="store_true", help="add dpkg, apt and a dpkg database of the archive's own packages (linux-root-apt.tar)")
+    ap.add_argument("--gui", action="store_true", help="add GTK 3, the Wayland client libraries, fonts, icons and schemas (linux-root-gui.tar)")
+    ap.add_argument("--mesa", action="store_true", help="add EGL and OpenGL ES through Mesa's llvmpipe, about 220 MB (linux-root-mesa.tar; with --gui linux-root-gui-mesa.tar)")
+    ap.add_argument("--auth", action="store_true", help="add su, sudo, passwd, PAM and sudoers (linux-root-auth.tar; runs as root in WSL)")
     args = ap.parse_args()
     if os.name == "nt":
         return in_wsl()
     programs = args.programs.split(",") if args.programs else PROGRAMS
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    tree, skipped, left_out = build_tree(programs, python=args.python, gcc=args.gcc, apt=args.apt)
-    stem = "linux-root" + ("-python" if args.python else "") + ("-gcc" if args.gcc else "") + ("-apt" if args.apt else "")      # each combination is an archive of its own: the default root stays what it was
+    tree, skipped, left_out = build_tree(programs, python=args.python, gcc=args.gcc, apt=args.apt, gui=args.gui, mesa=args.mesa, auth=args.auth)
+    stem = ("linux-root" + ("-python" if args.python else "") + ("-gcc" if args.gcc else "") + ("-apt" if args.apt else "") + ("-gui" if args.gui else "")
+            + ("-mesa" if args.mesa else "") + ("-auth" if args.auth else ""))      # each combination is an archive of its own: the default root stays what it was
     name = stem + (".tar.gz" if args.gzip else ".tar")
     write_tar(tree, out / name, args.gzip)
     total = sum(len(e[2]) for e in tree.entries.values() if e[0] == "f")

@@ -33,6 +33,7 @@ typedef struct {
     int ne;
     int base, index, scale;     /* memory: register numbers or -1 */
     int rel;        /* memory: 1 [rel x], 0 [abs x], -1 follow `default` */
+    int seg;        /* memory: the prefix byte of a segment override ([gs:x] 0x65, [fs:x] 0x64, es cs ss ds), 0 none */
     int msize;      /* size keyword before the operand (byte word dword qword), 0 none */
     int is_short, is_near;
 } Op;
@@ -170,7 +171,16 @@ static int size_word(const char *w) {
     return 0;
 }
 
-/* the inside of [ ... ]: registers (base, index*scale), the keywords rel / abs, and a displacement made of everything else */
+/* The prefix byte of a segment register's override, 0 for any other name. In 64-bit mode the CPU ignores es, cs, ss and ds (NASM writes them all the same, with a
+ * warning); fs and gs keep their base, which is how the kernel reaches its per-CPU record ([gs:CPU_KSTACK], kernel/arch/x86_64/syscall.asm). */
+static int seg_prefix(const char *s) {
+    static const struct { const char *name; int byte; } segs[] = {{"es", 0x26}, {"cs", 0x2E}, {"ss", 0x36}, {"ds", 0x3E}, {"fs", 0x64}, {"gs", 0x65}};
+    for (size_t i = 0; i < sizeof segs / sizeof segs[0]; i++)
+        if (!icmp(s, segs[i].name)) return segs[i].byte;
+    return 0;
+}
+
+/* the inside of [ ... ]: a segment override (gs:), registers (base, index*scale), the keywords rel / abs, and a displacement made of everything else */
 static void parse_mem(Op *o, Tok *t, int n) {
     Tok *disp = xmalloc((size_t)(n + 2) * sizeof(Tok));
     int nd = 0, sign = 1, i = 0;
@@ -178,6 +188,12 @@ static void parse_mem(Op *o, Tok *t, int n) {
         Tok *x = &t[i];
         if (x->kind == T_ID && !icmp(x->text, "rel")) { o->rel = 1; i++; continue; }
         if (x->kind == T_ID && !icmp(x->text, "abs")) { o->rel = 0; i++; continue; }
+        if (x->kind == T_ID && i + 1 < n && tok_is(&t[i + 1], T_OP, ":") && seg_prefix(x->text)) {
+            if (o->seg) fatal("two segment overrides in one address");
+            o->seg = seg_prefix(x->text);
+            i += 2;
+            continue;
+        }
         if (x->kind == T_OP && (!strcmp(x->text, "+") || !strcmp(x->text, "-"))) {
             if (x->text[0] == '-') sign = -sign;
             i++;

@@ -62,9 +62,11 @@ static int root_mounted(void) {
  *                             An archive that is not whole (no end-of-archive block, a .tar.gz without its gzip trailer) is refused before anything is written. A
  *                             member whose name the system cannot take (255 bytes a name, 1023 a path) is skipped with a line, like an unsafe one. A file that is
  *                             already there is kept, except TouhouOS's two fallbacks /usr/bin/sh and /usr/bin/env (rule 3), which the distribution's own files
- *                             replace. Setuid and setgid bits are dropped (root comes from TouhouOS's sudo until phase 4 has tested the credential calls a setuid
- *                             program makes). The distribution's system accounts are merged into passwd, group and shadow where both the name and the id are free
- *                             (and never with gid 0), in RAM only (etcstore.h). Everything written is listed, as it is written, in the manifest.
+ *                             replace. A set-user-ID or set-group-ID bit stays when the file keeps the archive's owner or group (root, or a merged system account:
+ *                             final_mode), so that the distribution's su, sudo and passwd work; a bit on a file whose owner had to be replaced is dropped. The
+ *                             distribution's system accounts are merged into passwd, group and shadow where both the name and the id are free (and never with
+ *                             gid 0), in RAM only (etcstore.h), and its login.defs and PAM are told to write SHA-512 crypt hashes (use_sha512). Everything written
+ *                             is listed, as it is written, in the manifest.
  *   linuxroot -d              removes exactly what the manifest lists: the files and links, the accounts, then the directories it made, deepest first, never one that
  *                             holds something else, and never through a link: a directory on the way that has become a link leaves what lies below it alone.
  *                             Then it puts the two fallbacks back. A program of the distribution that still runs is not stopped: like a package removal on Linux,
@@ -487,7 +489,7 @@ typedef struct { char *path; unsigned mode; int64_t mtime; uint32_t uid, gid; } 
 
 static struct {
     int mfd, merr;
-    unsigned long files, links, dirs, specials, kept, unsafe, setid;
+    unsigned long files, links, dirs, specials, kept, unsafe, setid, setid_kept;
     uint64_t bytes;
     char shared[600], outside[600], fallbacks[200];
     int noutside;
@@ -779,9 +781,17 @@ static int parents(const char *path, char *why, size_t wn) {
     return 0;
 }
 
-static unsigned final_mode(unsigned mode) {
-    if (mode & 06000) U.setid++;
-    return mode & 07777 & ~06000u;
+/* The mode a file of the archive gets (docs/UNIFIED_ROOT.md, "State: Linux privileges"): its set-user-ID bit stays when the file keeps the owner the archive gives it
+ * (root, or a system account linuxroot merged under the same id: owner() did not have to hand it to root), and its set-group-ID bit likewise for the group; a
+ * bit whose owner or group was replaced is dropped, so that no file becomes set-user-ID root by a clash of numbers. Since 2026-12-08 the kernel honours the
+ * bits for the Linux personality too (su, sudo, passwd of the distribution); before, every bit was dropped. */
+static unsigned final_mode(unsigned mode, uint32_t uid, uint32_t gid, bool dir) {
+    unsigned keep = mode & 07777 & ~06000u;
+    if ((mode & 04000) && !dir && owner(uid, true) == uid) keep |= 04000;
+    if ((mode & 02000) && owner(gid, false) == gid) keep |= 02000;
+    if (keep & 06000) U.setid_kept++;
+    if ((mode & 06000) & ~keep) U.setid++;
+    return keep;
 }
 
 /* May the member replace what is at PATH? Only a file of this run (an archive that names it twice: the later one wins) and TouhouOS's two fallbacks may be replaced. */
@@ -908,8 +918,8 @@ static int unpack_member(Arc *a, Member *m, const char *clean, char *fatal, size
                 if (rc == -2) { snprintf(fatal, fn, "cannot write %s: %s", path, strerror(e)); return -1; }
                 skip = 0;
                 U.bytes += m->size;
-                chmod(path, final_mode(m->mode));
-                chown(path, owner(m->uid, true), owner(m->gid, false));
+                chown(path, owner(m->uid, true), owner(m->gid, false));                 /* the owner first: a chown may clear set-id bits (chown(2)) */
+                chmod(path, final_mode(m->mode, m->uid, m->gid, false));
                 struct timeval tv[2] = { { (time_t)m->mtime, 0 }, { (time_t)m->mtime, 0 } };
                 utimes(path, tv);
             }
@@ -970,11 +980,106 @@ static void tally_outside(const char *clean) {
     U.noutside++;
 }
 
+/* The distribution writes the password hashes TouhouOS checks (docs/UNIFIED_ROOT.md, "State: Linux privileges"): /etc/login.defs says ENCRYPT_METHOD SHA512, and
+ * pam_unix in /etc/pam.d/common-password says sha512 where Ubuntu (22.04 on) says yescrypt, so that both sides' passwd and the distribution's su, sudo and login keep
+ * one kind of hash in the shared /etc/shadow: SHA-512 crypt ($6$), which libgap reads and writes (crypto.c). Only a file of this run is changed (one that was there
+ * before is the system's); the result is said in one line. */
+static bool rewrite_lines(const char *path, char *(*fix)(const char *line, size_t len, bool *changed), bool *changed) {
+    size_t len = 0;
+    char *old = slurp_file(path, &len);
+    if (!old) return false;
+    size_t cap = len * 2 + 64, o = 0;
+    char *text = malloc(cap);
+    if (!text) { free(old); return false; }
+    for (size_t i = 0; i < len;) {
+        const char *line = old + i, *nl = memchr(line, '\n', len - i);
+        size_t ll = nl ? (size_t)(nl - line) : len - i;
+        char *fixed = fix(line, ll, changed);
+        size_t fl = fixed ? strlen(fixed) : ll;
+        if (o + fl + 2 > cap) break;
+        memcpy(text + o, fixed ? fixed : line, fl);
+        o += fl;
+        text[o++] = '\n';
+        free(fixed);
+        i += ll + (nl ? 1 : 0);
+    }
+    struct stat st;
+    bool ok = true;
+    if (*changed && stat(path, &st) == 0) {
+        char tmp[300];
+        snprintf(tmp, sizeof tmp, "%s.linuxroot-new", path);
+        int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, st.st_mode & 07777);
+        ok = fd >= 0 && write(fd, text, o) == (ssize_t)o;
+        if (fd >= 0) close(fd);
+        ok = ok && rename(tmp, path) == 0;
+        if (!ok) unlink(tmp);
+    }
+    free(old);
+    free(text);
+    return ok;
+}
+
+static char *fix_login_defs(const char *line, size_t len, bool *changed) {
+    const char *p = line;
+    while (p < line + len && (*p == ' ' || *p == '\t')) p++;
+    if ((size_t)(line + len - p) < 15 || strncmp(p, "ENCRYPT_METHOD", 14) || (p[14] != ' ' && p[14] != '\t')) return NULL;
+    const char *v = p + 14;
+    while (v < line + len && (*v == ' ' || *v == '\t')) v++;
+    if ((size_t)(line + len - v) == 6 && !strncmp(v, "SHA512", 6)) return NULL;
+    *changed = true;
+    return strdup("ENCRYPT_METHOD SHA512");
+}
+
+static char *fix_common_password(const char *line, size_t len, bool *changed) {
+    char buf[1024];
+    if (len >= sizeof buf || line[0] == '#') return NULL;
+    memcpy(buf, line, len);
+    buf[len] = 0;
+    if (!strstr(buf, "pam_unix.so")) return NULL;
+    static const char *const others[] = { " gost_yescrypt", " yescrypt", " sha256", " md5", " bigcrypt", " blowfish" };
+    char out[1100];
+    size_t o = 0;
+    bool any = false, has = false;
+    for (const char *p = buf; *p;) {                                   /* every hashing word of pam_unix becomes sha512 (once) */
+        bool hit = false;
+        for (unsigned k = 0; k < sizeof others / sizeof others[0]; k++) {
+            size_t kl = strlen(others[k]);
+            if (!strncmp(p, others[k], kl) && (p[kl] == 0 || p[kl] == ' ' || p[kl] == '\t')) {
+                if (!has) { memcpy(out + o, " sha512", 7); o += 7; has = true; }
+                p += kl;
+                hit = any = true;
+                break;
+            }
+        }
+        if (!hit) {
+            if (!strncmp(p, " sha512", 7) && (p[7] == 0 || p[7] == ' ' || p[7] == '\t')) has = true;
+            out[o++] = *p++;
+        }
+    }
+    out[o] = 0;
+    if (!any) return NULL;
+    *changed = true;
+    return strdup(out);
+}
+
+static void use_sha512(void) {
+    static const struct { const char *path; char *(*fix)(const char *, size_t, bool *); } files[] = {
+        { "/etc/login.defs", fix_login_defs }, { "/etc/pam.d/common-password", fix_common_password } };
+    char said[200] = "";
+    for (unsigned i = 0; i < sizeof files / sizeof files[0]; i++) {
+        SetNode *n = set_find(files[i].path);
+        if (!n || n->kind != 'f') continue;                             /* not written by this run: the system's file, left alone */
+        bool changed = false;
+        if (rewrite_lines(files[i].path, files[i].fix, &changed) && changed) say_list(said, sizeof said, files[i].path);
+    }
+    if (said[0]) printf("linuxroot: the distribution writes SHA-512 crypt hashes ($6$), which TouhouOS checks too: %s\n", said);
+}
+
 static void finish_dirs(void) {
     for (int i = U.ndirs - 1; i >= 0; i--) {                            /* deepest first: a directory's own time is set after its children are in place */
         DirFix *d = &U.dirs_made[i];
-        chmod(d->path, final_mode(d->mode));
         chown(d->path, d->uid, d->gid);
+        chmod(d->path, final_mode(d->mode, d->uid, d->gid, true));             /* (the ids here are the ones owner() gave) */
         struct timeval tv[2] = { { (time_t)d->mtime, 0 }, { (time_t)d->mtime, 0 } };
         utimes(d->path, tv);
     }
@@ -1067,6 +1172,7 @@ static int install(const char *archive) {
         close(U.mfd);
         return 1;
     }
+    use_sha512();
     char done[160];
     snprintf(done, sizeof done, "%lu %lu %lu %d %d", U.files, U.links, U.dirs, g_plan.add_pw.n, g_plan.add_gr.n);
     record("done", done);
@@ -1087,8 +1193,9 @@ static int install(const char *archive) {
     char size[24];
     if (U.bytes < 1024) snprintf(size, sizeof size, "%lu bytes", (unsigned long)U.bytes);
     else kb_format_size(U.bytes, size, sizeof size);
-    printf("linuxroot: %s unpacked into /%s: %lu files, %lu symbolic links, %lu directories, %s of data; setuid and setgid bits dropped: %lu%s%s\n", archive,
-           g_on_volume ? " (on the OUTSIDEWORLD volume: it outlives a restart)" : "", U.files, U.links, U.dirs, size, U.setid, U.kept ? "; some paths kept, see above" : "",
+    printf("linuxroot: %s unpacked into /%s: %lu files, %lu symbolic links, %lu directories, %s of data; set-id files kept: %lu, set-id bits dropped: %lu%s%s\n",
+           archive, g_on_volume ? " (on the OUTSIDEWORLD volume: it outlives a restart)" : "", U.files, U.links, U.dirs, size, U.setid_kept, U.setid,
+           U.kept ? "; some paths kept, see above" : "",
            U.specials ? "; special files skipped" : "");
     return 0;
 }
@@ -1146,17 +1253,41 @@ static int read_manifest(Manifest *mf) {
     return 0;
 }
 
-/* Takes the accounts the manifest lists out of passwd, group and shadow again: a passwd or group line whose name and id are the listed ones, and the shadow line of a
- * listed user that has no passwd line any more. In RAM only, like their coming. 0, or -1 (said). */
-static int remove_accounts(const Manifest *mf, int *users, int *groups) {
+/* Could linuxroot have added this account of the manifest (F9 of docs/reviews/2026-12-08-phase4.md)? The merge (plan_accounts) adds a distribution's system
+ * accounts only (system_account: an id below 1000 other than root's, and nobody / nogroup), never one whose name or id TouhouOS's files have. The manifest is a
+ * file on the volume, and whatever it lists, -d takes none of TouhouOS's accounts out: never root (by name or by id 0), never an id of the people's range
+ * (ETC_KEPT_ID_MIN to ETC_KEPT_ID_MAX), never TouhouOS's seat group shrine (gid 100, initrd/etc/group). */
+static bool added_by_linuxroot(const Acct *a, bool user) {
+    if (!strcmp(a->name, "root") || a->id == 0) return false;
+    if (a->id >= ETC_KEPT_ID_MIN && a->id <= ETC_KEPT_ID_MAX) return false;
+    if (!user && (!strcmp(a->name, "shrine") || a->id == 100)) return false;
+    return system_account(a, user);
+}
+
+/* Takes the accounts the manifest lists out of passwd, group and shadow again, those linuxroot can have added (added_by_linuxroot; the others go to FOREIGN, a list
+ * of FCAP bytes, and stay): a passwd or group line whose name and id are the listed ones, and the shadow line of a listed user that has no passwd line any more. In RAM
+ * only, like their coming. 0, or -1 (said). */
+static int remove_accounts(const Manifest *manifest, int *users, int *groups, char *foreign, size_t fcap) {
     const char *names[3] = { "passwd", "group", "shadow" };
     *users = *groups = 0;
+    Manifest own = { 0 };                                               /* the manifest's accounts that linuxroot can have added: the only ones taken out */
+    const Manifest *mf = &own;
+    for (int k = 0; k < 2; k++) {
+        const Accts *l = k ? &manifest->groups : &manifest->users;
+        for (int i = 0; i < l->n; i++) {
+            const Acct *a = &l->v[i];
+            if (added_by_linuxroot(a, k == 0)) { accts_add(k ? &own.groups : &own.users, a->name, strlen(a->name), a->id, 0, NULL, 0); continue; }
+            char item[64];
+            snprintf(item, sizeof item, "%s:%s:%lu", k ? "group" : "user", a->name, a->id);
+            say_list(foreign, fcap, item);
+        }
+    }
     if (!mf->users.n && !mf->groups.n) return 0;
     char *pw_after = NULL;
     for (int f = 0; f < 3; f++) {
         size_t len = 0;
         char *old = slurp_file(etc_live_path(names[f]), &len);
-        if (!old) { kb_error("cannot read %s: %s", etc_live_path(names[f]), strerror(errno)); free(pw_after); return -1; }
+        if (!old) { kb_error("cannot read %s: %s", etc_live_path(names[f]), strerror(errno)); free(pw_after); free(own.users.v); free(own.groups.v); return -1; }
         char *out = malloc(len + 2);
         size_t o = 0;
         int removed = 0;
@@ -1193,11 +1324,13 @@ static int remove_accounts(const Manifest *mf, int *users, int *groups) {
         else if (removed) rc = etc_commit_ram(names[f], out, o);
         free(old);
         free(out);
-        if (rc < 0) { kb_error("cannot take the distribution's accounts out of %s: %s", etc_live_path(names[f]), out ? etc_note() : "out of memory"); free(pw_after); return -1; }
+        if (rc < 0) { kb_error("cannot take the distribution's accounts out of %s: %s", etc_live_path(names[f]), out ? etc_note() : "out of memory"); free(pw_after); free(own.users.v); free(own.groups.v); return -1; }
         if (f == 0) *users = removed;
         if (f == 1) *groups = removed;
     }
     free(pw_after);
+    free(own.users.v);
+    free(own.groups.v);
     return 0;
 }
 
@@ -1255,7 +1388,8 @@ static int uninstall(void) {
     }
     chdir("/");
     int users = 0, groups = 0;
-    if (remove_accounts(&mf, &users, &groups) < 0) { kb_error("the files are gone, the accounts are not: %s stays (linuxroot -d again tries once more)", MANIFEST); return 1; }
+    char foreign[400] = "";
+    if (remove_accounts(&mf, &users, &groups, foreign, sizeof foreign) < 0) { kb_error("the files are gone, the accounts are not: %s stays (linuxroot -d again tries once more)", MANIFEST); return 1; }
     for (int i = 0; i < 2; i++) {                                       /* rule 3: TouhouOS's fallbacks come back where the distribution's files were */
         struct stat st;
         if (lstat(FALLBACK[i][0], &st) < 0 && errno == ENOENT && symlink(FALLBACK[i][1], FALLBACK[i][0]) < 0)
@@ -1281,6 +1415,7 @@ static int uninstall(void) {
     if (refused) printf("linuxroot: %lu paths of the manifest lie outside the places a distribution is unpacked to: left alone\n", refused);
     if (moved) printf("linuxroot: %lu paths of the manifest lead through a symbolic link now, or are not what linuxroot made there: left alone\n", moved);
     if (kept[0]) printf("linuxroot: kept, because they hold something linuxroot did not unpack: %s\n", kept);
+    if (foreign[0]) printf("linuxroot: the manifest lists accounts linuxroot never adds (root, the people, TouhouOS's groups): they stay: %s\n", foreign);
     printf("linuxroot: the Linux distribution is gone; Linux programs that use shared libraries need one again (linuxroot FILE.tar)\n");
     return 0;
 }

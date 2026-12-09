@@ -10,6 +10,7 @@
 #include "kernel.h"
 #include "calls.h"
 #include "netabi.h"
+#include "cpu.h"
 
 struct lnx_termios {
     u32 c_iflag, c_oflag, c_cflag, c_lflag;
@@ -46,6 +47,54 @@ static void to_linux(const struct gtermios *n, struct lnx_termios *l) {
     static const u8 made_up[19] = { [8] = 021, [9] = 023, [12] = 022, [13] = 017, [14] = 027, [15] = 026 };       /* ^Q ^S ^R ^O ^W ^V */
     memcpy(l->c_cc, made_up, sizeof made_up);
     for (unsigned i = 0; i < ARRAY_SIZE(g_cc); i++) l->c_cc[g_cc[i].lnx] = n->c_cc[g_cc[i].nat];
+}
+
+/* What a Linux program set that the native terminal does not keep, per terminal: the flags and control characters the native terminal has no use for (flow
+ * control, IEXTEN, ECHOCTL, IUTF8, VSTART ...), the cflag and the line discipline. TCGETS gives them back, so a program that reads the settings it wrote finds
+ * them as it wrote them; the bits the native terminal has always come from the terminal itself (a native program may have changed them since). sudo 1.9 compares
+ * them before it puts a terminal back after a command and leaves alone one that someone else changed ("not restoring terminal, c_iflag changed"): with IXON and
+ * IEXTEN made up on the way out it left the console raw after every command it ran through its pseudo-terminal, and the shell kept that mode, so a password
+ * typed later could be read in two pieces (docs/UNIFIED_ROOT.md, "State: Linux privileges"). GNU stty checks the same way ("unable to perform all requested
+ * operations"). A terminal is known by its device number (by its vnode if it has none); 16 of them are remembered, the oldest is forgotten first. */
+#define LNX_I_MAPPED (0400u | 0100u | 0200u)
+#define LNX_O_MAPPED (01u | 04u)
+#define LNX_L_MAPPED (01u | 02u | 010u | 020u | 040u | 0400u)
+
+typedef struct { u64 key; struct lnx_termios set; } TermMemo;
+static TermMemo g_memo[16];
+static unsigned g_memo_next;
+
+static u64 term_key(const File *f) { return f->vn->rdev ? f->vn->rdev : (u64)(uintptr_t)f->vn; }
+
+static bool cc_mapped(int i) {
+    for (unsigned k = 0; k < ARRAY_SIZE(g_cc); k++) if (g_cc[k].lnx == i) return true;
+    return false;
+}
+
+static void memo_store(u64 key, const struct lnx_termios *l) {
+    u64 fl = irq_save();
+    TermMemo *slot = NULL;
+    for (unsigned i = 0; i < ARRAY_SIZE(g_memo) && !slot; i++) if (g_memo[i].key == key) slot = &g_memo[i];
+    if (!slot) { slot = &g_memo[g_memo_next]; g_memo_next = (g_memo_next + 1) % ARRAY_SIZE(g_memo); }
+    slot->key = key;
+    slot->set = *l;
+    irq_restore(fl);
+}
+
+static void memo_overlay(u64 key, struct lnx_termios *l) {
+    u64 fl = irq_save();
+    for (unsigned i = 0; i < ARRAY_SIZE(g_memo); i++) {
+        const struct lnx_termios *m = &g_memo[i].set;
+        if (g_memo[i].key != key) continue;
+        l->c_iflag = (l->c_iflag & LNX_I_MAPPED) | (m->c_iflag & ~LNX_I_MAPPED);
+        l->c_oflag = (l->c_oflag & LNX_O_MAPPED) | (m->c_oflag & ~LNX_O_MAPPED);
+        l->c_cflag = m->c_cflag;
+        l->c_lflag = (l->c_lflag & LNX_L_MAPPED) | (m->c_lflag & ~LNX_L_MAPPED);
+        l->c_line = m->c_line;
+        for (int c = 0; c < (int)sizeof l->c_cc; c++) if (!cc_mapped(c)) l->c_cc[c] = m->c_cc[c];
+        break;
+    }
+    irq_restore(fl);
 }
 
 /* n holds the current native attributes: what Linux cannot express stays as it is. */
@@ -101,12 +150,14 @@ long lnx_ioctl(TrapFrame *tf) {
     long rc = vfs_ioctl(f, TCGETS, buf);                    /* the current attributes (also the check that this is a terminal) */
     if (rc >= 0 && req == TCGETS) {
         to_linux(nat, &lnx);
+        memo_overlay(term_key(f), &lnx);
         rc = copy_to_user((void *)A2(tf), &lnx, sizeof lnx) ? -EFAULT : 0;
     } else if (rc >= 0) {
         if (copy_from_user(&lnx, (void *)A2(tf), sizeof lnx)) rc = -EFAULT;
         else {
             to_native(&lnx, nat);
             rc = vfs_ioctl(f, req, buf);
+            if (rc >= 0) memo_store(term_key(f), &lnx);
         }
     }
     file_put(f);

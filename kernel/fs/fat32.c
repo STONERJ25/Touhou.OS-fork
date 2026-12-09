@@ -225,7 +225,7 @@ static VNode *node_vnode(FatNode *n) {
     FatVol *v = n->vol;
     u64 f = irq_save();
     VNode *vn = n->vn;
-    if (vn && vn->refs > 0) { vn->refs++; irq_restore(f); return vn; }
+    if (vn && vn->refs > 0) { __atomic_add_fetch(&vn->refs, 1, __ATOMIC_ACQ_REL); irq_restore(f); return vn; }
     irq_restore(f);
     vn = vnode_alloc((n->flags & FN_DIR) ? &fat_dir_ops : &fat_file_ops, v->mount, 0);
     if (!vn) return NULL;

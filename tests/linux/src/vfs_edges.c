@@ -8,7 +8,10 @@
  * link(2) of a directory: Linux looks at the new name before it refuses the directory, so EEXIST, ENOENT and ENOTDIR come first where they apply and EPERM only
  * for a new name that could be made. link(2) itself never follows a final link of the old name (the new name is a second name for the link).
  *
- * The program runs as root in the guest and as an ordinary user under the oracle, so no case depends on permissions. A real Linux prints the same lines
+ * The open that creates a file has the access it asked for, whatever mode the new file gets (POSIX open; added 2026-12-08): O_CREAT|O_RDWR with 0444 writes,
+ * and only the next open for writing is EACCES.
+ *
+ * The program runs as an ordinary user both in the guest (reimu) and under the oracle: the last section depends on that. A real Linux prints the same lines
  * (tools/linux-oracle.py); tests/case_vfs_conformance.py compares.
  */
 #include <dirent.h>
@@ -191,6 +194,41 @@ int main(void) {
     at(q, sizeof q, "to_dir");
     struct stat a, b;
     printf("  the same link: %d\n", lstat(p, &a) == 0 && lstat(q, &b) == 0 && a.st_ino == b.st_ino && a.st_dev == b.st_dev);
+
+    /* POSIX (open): the mode is the new file's, and it governs the opens that come after; the open that creates the file has the access it asked for. (Run as an
+     * ordinary user: root's opens are never refused.) */
+    printf("-- the open that creates a file has the access it asked for, whatever the file's mode\n");
+    umask(022);
+    at(p, sizeof p, "readonly");
+    errno = 0;
+    fd = open(p, O_CREAT | O_RDWR | O_EXCL, 0444);
+    printf("open of a new name with O_CREAT|O_RDWR|O_EXCL and mode 0444: %s", fd >= 0 ? "ok" : err(errno));
+    if (fd >= 0) {
+        ssize_t w = write(fd, "data\n", 5);
+        char back[8] = "";
+        ssize_t r = pread(fd, back, sizeof back - 1, 0);
+        printf(", write %zd, read back %zd", w, r);
+        close(fd);
+    }
+    printf(", the file's mode %04o\n", stat(p, &st) == 0 ? (unsigned)(st.st_mode & 07777) : 0u);
+    errno = 0;
+    fd = open(p, O_WRONLY);
+    printf("a second open for writing: %s\n", fd >= 0 ? "ok" : err(errno));
+    if (fd >= 0) close(fd);
+    errno = 0;
+    fd = open(p, O_RDONLY);
+    printf("a second open for reading: %s\n", fd >= 0 ? "ok" : err(errno));
+    if (fd >= 0) close(fd);
+    errno = 0;
+    fd = open(p, O_CREAT | O_RDWR, 0644);
+    printf("O_CREAT|O_RDWR of it now that it exists: %s\n", fd >= 0 ? "ok" : err(errno));
+    if (fd >= 0) close(fd);
+    at(p, sizeof p, "nomode");
+    errno = 0;
+    fd = open(p, O_CREAT | O_WRONLY | O_TRUNC, 0);
+    printf("O_CREAT|O_WRONLY|O_TRUNC of a new name with mode 0: %s", fd >= 0 ? "ok" : err(errno));
+    if (fd >= 0) { printf(", write %zd", write(fd, "x", 1)); close(fd); }
+    printf(", the file's mode %04o\n", stat(p, &st) == 0 ? (unsigned)(st.st_mode & 07777) : 0u);
 
     remove_tree(T);
     printf("cleaned: %d\n", lstat(T, &st) != 0);

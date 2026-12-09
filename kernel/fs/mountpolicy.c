@@ -459,26 +459,40 @@ bool storage_automount_busy(void) { return g_workers > 0; }
  *      filesystem data" and the name OUTSIDEWORLD, and which holds an ext4 filesystem whose own label is OUTSIDEWORLD. Two markers in two places (the partition table
  *      and the filesystem): a Linux partition of another system on the owner's disks never matches unless someone named both. The name is the Linux personality's
  *      own in the kernel log ("Outside World"): the distribution comes from outside Gensokyo, and HUMANVILLAGE, the people's volume, has a name of the same shape.
- *   2. Exactly one: a second one is left alone with a line.
+ *   2. Exactly one, and never the first of several: SATA is probed before NVMe, so "the first one found" was a second disk's whenever one carried a lookalike
+ *      (docs/reviews/2026-12-08-phase4.md, F7). Of two candidates neither is used, with a line that gives each one's partition GUID; `outsideworld=GUID` on the
+ *      command line names the one to use, and then every other candidate is left alone. A candidate the block layer keeps read-only (blk.ro, not named by blk.rw=)
+ *      is not counted: it could not be mounted read-write anyway, and on a blk.ro machine (the Dell) blk.rw= names exactly the owner's own partitions.
  *   3. It is used only when the ext4 driver mounts it read-write (clean, no errors, every feature one it writes correctly): that is the check before the mount, and
  *      nothing is written to the volume before it. A volume that is not clean (a crash: e2fsck first), damaged or missing leaves the system as it always was, with
  *      the distribution's places in RAM, and one line from Keine says why.
  *   4. `nooutsideworld` on the kernel command line skips it.
+ *   5. What is on the volume is read as hostile: nothing the kernel writes at boot goes through a symbolic link of it (F1, F2). Its usr, var, opt, srv and etc must be
+ *      real directories of the volume or the volume is not used (a link there binds whatever it names: `etc -> /HumanVillage/reimu/notes` made a resident's FAT
+ *      directory /etc, which she could then write); a link (or a pipe, socket or device node) at a name in etc/ that the start or the kernel's DHCP writes is
+ *      removed with a line; TouhouOS's files go into etc/ under a new name that is renamed over the old one, which replaces a link instead of following it and
+ *      never truncates the old file.
+ *   6. /etc becomes the volume's only once TouhouOS's files are in its etc/ and read back as they were written (F6). A damaged etc/ or a full volume leaves /etc in
+ *      RAM with the initrd's files, so root and the people can always log in (ssh too); the volume's usr, var, opt and srv are used all the same, and the next
+ *      start tries etc/ again.
  *
- * The volume itself is mounted out of the way, on /.boundary/OutsideWorld (root's, 0700: hidden system metadata), and its usr/, var/, opt/, srv/ and etc/ are
- * bind mounts on /usr, /var, /opt, /srv and /etc (vfs.c, "bind mounts"): real mount points, so a Linux program sees a Linux-shaped root (/proc/self/exe and
- * realpath say /usr/..., /proc/mounts lists /usr as the volume's ext4, /usr/.. is /). The binds cover what the RAM root had there (the two fallbacks of rule 3
- * are on the volume too). /etc is bound here as well, before the initrd's files arrive, so that they are written into the volume's etc/ (TouhouOS's shared
- * files: rule 4) and nothing is ever written to /etc between two places: the kernel's DHCP and router advertisements write resolv.conf only once init runs, into
- * the volume's /etc. The volume's account files are set aside first (etc/.outside-passwd ...) because the initrd's passwd, group and shadow land on theirs; init
- * merges the two (user/sbin/init.c): root and the people from the initrd, every other account from the volume. Links at the top that the distribution keeps on
- * the volume (lib32 -> usr/lib32) are made in the RAM root as well. The homes stay on HUMANVILLAGE: the people's files, readable by Windows too.
+ * The volume itself is mounted out of the way, on /.boundary/OutsideWorld (root's, 0700: hidden system metadata), and its usr/, var/, opt/ and srv/ are bind mounts
+ * on /usr, /var, /opt and /srv (vfs.c, "bind mounts") before the initrd is unpacked: real mount points, so a Linux program sees a Linux-shaped root
+ * (/proc/self/exe and realpath say /usr/..., /proc/mounts lists /usr as the volume's ext4, /usr/.. is /). The binds cover what the RAM root had there (the two
+ * fallbacks of rule 3 are on the volume too). The initrd's files are unpacked into the RAM root as on a machine without the volume, /etc included; at the end of
+ * the unpack (storage_outside_world_etc, called by initrd_unpack) its /etc files (TouhouOS's shared files: rule 4 of UNIFIED_ROOT.md) are put into the volume's
+ * etc/, the volume's passwd, group and shadow set aside first (etc/.outside-passwd ...) because the initrd's land on theirs, and the volume's etc/ is bound on /etc.
+ * That is still before init exists, so nothing is ever written to /etc between two places: the kernel's DHCP and router advertisements write resolv.conf only once
+ * init runs. init merges the account files (user/sbin/init.c): root and the people from the initrd, every other account from the volume, but never one with an id
+ * TouhouOS keeps for itself (etc_merge_accounts). Links at the top that the distribution keeps on the volume (lib32 -> usr/lib32) are made in the RAM root as well.
+ * The homes stay on HUMANVILLAGE: the people's files, readable by Windows too.
  * ===================================================================================================================================================================== */
 
 #define OW_NAME  "OUTSIDEWORLD"
 #define OW_MOUNT "/.boundary/OutsideWorld"
 
 static char g_ow_dev[32];                                               /* the volume's partition while its session lasts ("vda2"); "" without one */
+static bool g_ow_etc_pending;                                           /* mounted, usr ... srv bound: etc/ waits for the initrd's files (storage_outside_world_etc) */
 
 static bool outside_world_candidate(const BlockDev *d) {
     if (!d->parent || d->removed) return false;
@@ -487,16 +501,158 @@ static bool outside_world_candidate(const BlockDev *d) {
     return !memcmp(d->part_type_guid, GPT_GUID_LINUX_FS, 16) && !strcasecmp(d->label, OW_NAME) && !strcmp(d->fstype, "ext4") && !strcmp(d->fslabel, OW_NAME);
 }
 
+/* ---- which partition (rule 2) ---- */
+
+static int guid_hex(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* A GUID as people write it ("0fc63daf-8483-4772-8e79-3d69d8477de4", either case) -> its 16 bytes in the order a GPT entry stores them (UEFI 2.x, appendix A: the
+ * first three fields little-endian, the last two as written). */
+static bool guid_parse(const char *s, u8 out[16]) {
+    static const u8 order[16] = { 3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15 };
+    u8 raw[16];
+    int n = 0;
+    for (; *s; s++) {
+        if (*s == '-') continue;
+        int hi = guid_hex(s[0]), lo = s[1] ? guid_hex(s[1]) : -1;
+        if (hi < 0 || lo < 0 || n >= 16) return false;
+        raw[n++] = (u8)(hi << 4 | lo);
+        s++;
+    }
+    if (n != 16) return false;
+    for (int i = 0; i < 16; i++) out[order[i]] = raw[i];
+    return true;
+}
+
+static void guid_format(const u8 g[16], char *out, size_t cap) {
+    snprintf(out, cap, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", g[3], g[2], g[1], g[0], g[5], g[4], g[7], g[6],
+             g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
+}
+
+/* The partition's own GUID (the unique one of its GPT entry, not the type), read from the partition table of its disk (two sectors at most, read only). */
+static bool part_guid(const BlockDev *d, u8 out[16]) {
+    BlockDev *disk = d->parent;
+    if (!disk || d->part_index < 1 || d->part_type_mbr || !disk->sector_size) return false;
+    const u32 ss = disk->sector_size;
+    u8 *buf = kmalloc(2 * (size_t)ss);
+    bool ok = false;
+    if (buf && blk_read(disk, 1, 1, buf) == 0 && !memcmp(buf, "EFI PART", 8)) {          /* the GPT header: entries at 72 (u64), count at 80, size at 84 */
+        u64 entries = (u64)rd32(buf + 72) | (u64)rd32(buf + 76) << 32;
+        u32 count = rd32(buf + 80), size = rd32(buf + 84);
+        if ((u32)d->part_index <= count && size >= 128 && size <= 1024) {
+            u64 at = (u64)(d->part_index - 1) * size;
+            u32 off = (u32)(at % ss);
+            if (blk_read(disk, entries + at / ss, off + 32 > ss ? 2 : 1, buf) == 0) {   /* the entry: its type at 0, its own GUID at 16 */
+                memcpy(out, buf + off + 16, 16);
+                ok = true;
+            }
+        }
+    }
+    kfree(buf);
+    return ok;
+}
+
+/* The volume to use, or NULL; each partition left out gets its line. */
+static BlockDev *ow_choose(void) {
+    char text[64];
+    u8 want[16];
+    const bool named = cmdline_value("outsideworld", text, sizeof text);
+    if (named && !guid_parse(text, want)) {
+        klog("Keine", "outsideworld=%s is not a partition GUID (like 0fc63daf-8483-4772-8e79-3d69d8477de4): no OUTSIDEWORLD volume is used, the Linux distribution's "
+             "places stay in RAM", text);
+        return NULL;
+    }
+    BlockDev *ow = NULL, *labelled = NULL;
+    int usable = 0, matched = 0;
+    char gt[40], list[160] = "";
+    for (BlockDev *d = blk_first(); d; d = blk_next(d)) {
+        if (!outside_world_candidate(d)) {
+            if (d->parent && !strcasecmp(d->label, OW_NAME) && !labelled) labelled = d;   /* the partition's name without the rest: said below */
+            continue;
+        }
+        u8 g[16];
+        bool has = part_guid(d, g);
+        if (has) guid_format(g, gt, sizeof gt);
+        else strlcpy(gt, "unknown", sizeof gt);
+        if (named) {
+            if (has && !memcmp(g, want, 16)) { ow = d; matched++; }
+            else klog("Keine", "ignoring the OUTSIDEWORLD volume on %s (partition GUID %s): outsideworld= on the command line names another one", d->name, gt);
+            continue;
+        }
+        if (d->readonly) {
+            if (whole_disk(d)->ro_policy)
+                klog("Keine", "ignoring the OUTSIDEWORLD volume on %s (partition GUID %s): its disk is kept read-only (blk.ro), so it could not be mounted "
+                     "read-write; blk.rw=%s on the command line makes this one partition writable", d->name, gt, gt);
+            else klog("Keine", "ignoring the OUTSIDEWORLD volume on %s (partition GUID %s): its disk is write-protected", d->name, gt);
+            continue;
+        }
+        if (!ow) ow = d;
+        usable++;
+        size_t used = strlen(list);
+        snprintf(list + used, sizeof list - used, "%s%s (%s)", used ? ", " : "", d->name, gt);
+    }
+    if (named && !ow) klog("Keine", "outsideworld=%s names no OUTSIDEWORLD volume of this machine: the Linux distribution's places stay in RAM", text);
+    if (named && matched > 1) {                                         /* a copy of the whole disk carries the same partition GUIDs */
+        klog("Keine", "outsideworld=%s names %d partitions (a copy of a disk carries its GUIDs): none is used, the Linux distribution's places stay in RAM", text,
+             matched);
+        return NULL;
+    }
+    if (!named && usable > 1) {
+        klog("Keine", "%d OUTSIDEWORLD volumes: %s. None is used, since another disk could carry a lookalike of the machine's own; outsideworld=GUID on the kernel "
+             "command line names the one to use. The Linux distribution's places stay in RAM", usable, list);
+        return NULL;
+    }
+    if (!ow && labelled) {
+        char has[64];
+        if (labelled->fstype[0]) snprintf(has, sizeof has, "%s labelled '%s'", labelled->fstype, labelled->fslabel);
+        else snprintf(has, sizeof has, "no ext2/3/4 filesystem");
+        klog("Keine", "the partition %s is named OUTSIDEWORLD but is not the Linux distribution's volume (that needs the type 'Linux filesystem data', an internal disk "
+             "and an ext4 filesystem labelled OUTSIDEWORLD; it has %s): it is not used, the Linux distribution's places stay in RAM", labelled->name, has);
+    }
+    return ow;
+}
+
+/* ---- what is on the volume (rule 5) ---- */
+
+enum { OW_NONE, OW_FILE, OW_DIR, OW_LINK, OW_NODE };                   /* nothing there; a regular file; a directory; a symbolic link; a pipe, socket or device node */
+
+/* What PATH is, its last name not followed; -errno when it cannot be looked up (a damaged directory says EIO). */
+static int ow_kind(const char *path, struct gstat *st) {
+    struct gstat own;
+    if (!st) st = &own;
+    int rc = vfs_stat(path, NULL, NULL, LOOKUP_NOFOLLOW, st);
+    if (rc == -ENOENT) return OW_NONE;
+    if (rc) return rc;
+    return S_ISREG(st->st_mode) ? OW_FILE : S_ISDIR(st->st_mode) ? OW_DIR : S_ISLNK(st->st_mode) ? OW_LINK : OW_NODE;
+}
+
+/* "a symbolic link to X", "a directory" ... for the log. */
+static void ow_what(const char *path, int kind, char *out, size_t cap) {
+    if (kind == OW_LINK) {
+        char t[64];
+        ssize_t n = vfs_readlink(path, t, sizeof t - 1, NULL, NULL);
+        t[n > 0 ? n : 0] = 0;
+        snprintf(out, cap, "a symbolic link to %s", t);
+    } else if (kind < 0) snprintf(out, cap, "a name that cannot be looked up (%d)", kind);
+    else snprintf(out, cap, "%s", kind == OW_FILE ? "a file" : kind == OW_DIR ? "a directory" : kind == OW_NODE ? "a pipe, socket or device node" : "missing");
+}
+
 static bool ow_place(const char *path, bool dir) {
     int rc = dir ? vfs_mkdir(path, 0755, NULL, NULL) : 0;
     if (rc && rc != -EEXIST) { klog("Keine", "the Outside World: cannot make %s (%d)", path, rc); return false; }
     return true;
 }
 
-/* The places a distribution owns (each bound on /NAME), the account files set aside for init's merge, and the other files TouhouOS writes into /etc. */
+/* The places a distribution owns (each bound on /NAME; etc last: it is bound after the initrd's files are in, storage_outside_world_etc), the account files set
+ * aside for init's merge, and the file the kernel's DHCP writes into /etc. */
 static const char *const OW_PLACES[] = { "usr", "var", "opt", "srv", "etc" };
+#define OW_EARLY 4                                                      /* usr, var, opt, srv: bound before the initrd is unpacked */
 static const char *const OW_ACCOUNTS[] = { "passwd", "group", "shadow" };
-static const char *const OW_SHARED[] = { "hostname", "hosts", "motd", "os-release", "resolv.conf" };    /* the initrd's other files in /etc, and the DHCP's */
+#define OW_DHCP "resolv.conf"
 
 /* The links at the top that the distribution keeps on the volume (lib32 -> usr/lib32): made in the RAM root too, where nothing of that name is. */
 static void ow_top_links(void) {
@@ -524,33 +680,39 @@ static void ow_top_links(void) {
     vnode_put(top);
 }
 
-/* The distribution's places move onto the volume. On the volume: usr/ (with bin, sbin, lib, lib64), var/, opt/, srv/, etc/, the two fallbacks of rule 3 when usr/bin
- * has neither the distribution's sh and env nor ours, and the account files set aside for init's merge. In the RAM root: /opt and /srv are made, and usr, var,
- * opt, srv and etc of the volume are bound on /usr ... /etc. 0, or -1 when a bind failed (the binds made are taken away and the volume is let go again). */
-static int ow_switch_places(void) {
-    static const char *const vol_dirs[] = { OW_MOUNT "/usr", OW_MOUNT "/usr/bin", OW_MOUNT "/usr/sbin", OW_MOUNT "/usr/lib", OW_MOUNT "/usr/lib64", OW_MOUNT "/var",
-                                            OW_MOUNT "/opt", OW_MOUNT "/srv", OW_MOUNT "/etc" };
-    for (unsigned i = 0; i < ARRAY_SIZE(vol_dirs); i++) if (!ow_place(vol_dirs[i], true)) return -1;
-    struct gstat st;
-    if (vfs_stat(OW_MOUNT GAP_FALLBACK_SH, NULL, NULL, LOOKUP_NOFOLLOW, &st)) vfs_symlink(GAP_SHELL, OW_MOUNT GAP_FALLBACK_SH, NULL, NULL);
-    if (vfs_stat(OW_MOUNT GAP_FALLBACK_ENV, NULL, NULL, LOOKUP_NOFOLLOW, &st)) vfs_symlink(GAP_ENV, OW_MOUNT GAP_FALLBACK_ENV, NULL, NULL);
-    for (unsigned i = 0; i < ARRAY_SIZE(OW_ACCOUNTS); i++) {           /* the initrd's passwd, group and shadow land where these are: init merges the two */
-        char a[64], b[64];
-        snprintf(a, sizeof a, OW_MOUNT "/etc/%s", OW_ACCOUNTS[i]);
-        snprintf(b, sizeof b, OW_MOUNT "/etc/.outside-%s", OW_ACCOUNTS[i]);
-        if (vfs_stat(b, NULL, NULL, LOOKUP_NOFOLLOW, &st) == 0) continue;               /* an earlier start set it aside and did not get to the merge: it stays */
-        if (vfs_stat(a, NULL, NULL, LOOKUP_NOFOLLOW, &st) == 0 && vfs_rename(a, b, NULL, NULL))
-            klog("Keine", "the Outside World: %s cannot be set aside for the merge of the accounts", a);
+/* The distribution's places move onto the volume. On the volume: usr/ (with bin, sbin, lib, lib64), var/, opt/, srv/, etc/, and the two fallbacks of rule 3 when
+ * usr/bin has neither the distribution's sh and env nor ours. In the RAM root: /opt and /srv are made, and usr, var, opt and srv of the volume are bound on /usr ...
+ * /srv (etc waits for the initrd: storage_outside_world_etc). 0; -1 when something could not be made or bound (the binds made are taken away), -2 when a place is
+ * not a real directory of the volume (rule 5, said in a line): the volume is let go again either way. */
+static int ow_switch_places(const char *dev) {
+    struct gstat top, st;
+    if (vfs_stat(OW_MOUNT, NULL, NULL, 0, &top)) return -1;
+    for (unsigned i = 0; i < ARRAY_SIZE(OW_PLACES); i++) {             /* all five are looked at before anything is made */
+        char p[64], what[112];
+        snprintf(p, sizeof p, OW_MOUNT "/%s", OW_PLACES[i]);
+        int k = ow_kind(p, &st);
+        if (k == OW_NONE || (k == OW_DIR && st.st_dev == top.st_dev)) continue;
+        if (k == OW_DIR) snprintf(what, sizeof what, "the root of another filesystem");
+        else ow_what(p, k, what, sizeof what);
+        klog("Keine", "the OUTSIDEWORLD volume on %s is not used: its %s is %s, and only a real directory of the volume is bound on /%s (a link there would make any "
+             "directory of the machine /%s)", dev, OW_PLACES[i], what, OW_PLACES[i], OW_PLACES[i]);
+        return -2;
     }
-    for (unsigned i = 0; i < ARRAY_SIZE(OW_SHARED); i++) {             /* a distribution's link there (os-release -> ../usr/lib/os-release) would carry TouhouOS's file into */
-        char a[64];                                                     /* a package's: the link goes, the file is written in its place (as etc_write_atomic does) */
-        snprintf(a, sizeof a, OW_MOUNT "/etc/%s", OW_SHARED[i]);
-        if (vfs_stat(a, NULL, NULL, LOOKUP_NOFOLLOW, &st) == 0 && S_ISLNK(st.st_mode)) vfs_unlink(a, NULL, NULL);
+    for (unsigned i = 0; i < ARRAY_SIZE(OW_PLACES); i++) {
+        char p[64];
+        snprintf(p, sizeof p, OW_MOUNT "/%s", OW_PLACES[i]);
+        if (!ow_place(p, true)) return -1;                              /* (a missing one: mkdir never follows its last name) */
+    }
+    static const char *const vol_dirs[] = { OW_MOUNT "/usr/bin", OW_MOUNT "/usr/sbin", OW_MOUNT "/usr/lib", OW_MOUNT "/usr/lib64" };
+    for (unsigned i = 0; i < ARRAY_SIZE(vol_dirs); i++) if (!ow_place(vol_dirs[i], true)) return -1;   /* (inside a real usr/: mkdir never follows its last name) */
+    if (ow_kind(OW_MOUNT "/usr/bin", NULL) == OW_DIR) {                 /* the fallbacks go into a real usr/bin only (rule 5) */
+        if (ow_kind(OW_MOUNT GAP_FALLBACK_SH, NULL) == OW_NONE) vfs_symlink(GAP_SHELL, OW_MOUNT GAP_FALLBACK_SH, NULL, NULL);
+        if (ow_kind(OW_MOUNT GAP_FALLBACK_ENV, NULL) == OW_NONE) vfs_symlink(GAP_ENV, OW_MOUNT GAP_FALLBACK_ENV, NULL, NULL);
     }
     ow_place("/opt", true);
     ow_place("/srv", true);
     int bound = 0, rc = 0;
-    for (unsigned i = 0; i < ARRAY_SIZE(OW_PLACES) && !rc; i++, bound += !rc) {
+    for (unsigned i = 0; i < OW_EARLY && !rc; i++, bound += !rc) {
         char from[64], to[16];
         snprintf(from, sizeof from, OW_MOUNT "/%s", OW_PLACES[i]);
         snprintf(to, sizeof to, "/%s", OW_PLACES[i]);
@@ -571,22 +733,7 @@ static int ow_switch_places(void) {
 /* Called by kmain once the filesystem types are registered (after the initcalls) and before the initrd is unpacked. */
 void storage_mount_outside_world(void) {
     if (cmdline_flag("nooutsideworld")) { klog("Keine", "nooutsideworld: the Linux distribution's places stay in RAM"); return; }
-    BlockDev *ow = NULL, *named = NULL;
-    for (BlockDev *d = blk_first(); d; d = blk_next(d)) {
-        if (!outside_world_candidate(d)) {
-            if (d->parent && !strcasecmp(d->label, OW_NAME) && !named) named = d;      /* the partition's name without the rest: said below */
-            continue;
-        }
-        if (!ow) ow = d;
-        else klog("Keine", "ignoring a second OUTSIDEWORLD volume on %s (%s is the one)", d->name, ow->name);
-    }
-    if (!ow && named) {
-        char has[64];
-        if (named->fstype[0]) snprintf(has, sizeof has, "%s labelled '%s'", named->fstype, named->fslabel);
-        else snprintf(has, sizeof has, "no ext2/3/4 filesystem");
-        klog("Keine", "the partition %s is named OUTSIDEWORLD but is not the Linux distribution's volume (that needs the type 'Linux filesystem data', an internal disk "
-             "and an ext4 filesystem labelled OUTSIDEWORLD; it has %s): it is not used, the Linux distribution's places stay in RAM", named->name, has);
-    }
+    BlockDev *ow = ow_choose();
     if (!ow) return;                                                    /* nothing else to say: most machines have none */
     char source[32];
     snprintf(source, sizeof source, "/dev/%s", ow->name);
@@ -599,33 +746,181 @@ void storage_mount_outside_world(void) {
         vfs_rmdir(OW_MOUNT, NULL, NULL);
         return;
     }
-    if (ow_switch_places() < 0) {
+    if (ow_switch_places(ow->name) < 0) {
         vfs_umount(OW_MOUNT);
         klog("Keine", "the OUTSIDEWORLD volume on %s was let go again: the Linux distribution's places stay in RAM", ow->name);
         return;
     }
-    klog("Keine", "the Outside World is on %s (partition and ext4 label OUTSIDEWORLD), mounted on " OW_MOUNT ": its usr, var, opt, srv and etc are bound on /usr, "
-         "/var, /opt, /srv and /etc", ow->name);
     strlcpy(g_ow_dev, ow->name, sizeof g_ow_dev);
+    g_ow_etc_pending = true;
+}
+
+/* ---- etc/: TouhouOS's files go in, and only then is it bound on /etc (rules 5 and 6) ---- */
+
+typedef struct { char name[40]; void *data; size_t len; u32 mode; } OwFile;
+#define OW_FILES_MAX 16                                                 /* the initrd brings seven (tools/build.py, SHARED_ETC) */
+
+static bool ow_is_account(const char *name) {
+    for (unsigned i = 0; i < ARRAY_SIZE(OW_ACCOUNTS); i++) if (!strcmp(name, OW_ACCOUNTS[i])) return true;
+    return false;
+}
+
+/* A name in the volume's etc/ that the start or the DHCP writes: a link, pipe, socket or device node there is removed (one line), a directory refuses etc/ when
+ * the name must be a file. 0, or -errno with WHY filled in. */
+static int ow_clear(const char *name, bool must_be_file, char *why, size_t cap) {
+    char path[72], what[112];
+    snprintf(path, sizeof path, OW_MOUNT "/etc/%s", name);
+    int k = ow_kind(path, NULL);
+    if (k == OW_NONE || k == OW_FILE || (k == OW_DIR && !must_be_file)) return 0;
+    ow_what(path, k, what, sizeof what);
+    if (k == OW_LINK || k == OW_NODE) {
+        int rc = vfs_unlink(path, NULL, NULL);
+        if (!rc) {
+            klog("Keine", "the Outside World: etc/%s on the volume was %s: removed, so that nothing the start writes goes through it", name, what);
+            return 0;
+        }
+        snprintf(why, cap, "etc/%s is %s and cannot be removed (%d)", name, what, rc);
+        return rc;
+    }
+    snprintf(why, cap, "etc/%s is %s", name, what);
+    return k < 0 ? k : -EISDIR;
+}
+
+/* DATA becomes the volume's etc/NAME the way etc_write_atomic writes a file (user/libc/src/etcstore.c): NAME.new is made anew (whatever is there goes first;
+ * O_CREAT | O_EXCL | O_NOFOLLOW), written whole and renamed over NAME, which replaces a link instead of following it and never truncates the old file, so a
+ * write that fails (a full volume) leaves NAME as it was. An account file is set aside as .outside-NAME for init's merge just before the rename, unless an earlier
+ * start left one there that was not merged yet (then NAME is the initrd's copy of that start). 0 or -errno. */
+static int ow_install(const OwFile *f) {
+    char path[72], tmp[80], aside[80];
+    snprintf(path, sizeof path, OW_MOUNT "/etc/%s", f->name);
+    snprintf(tmp, sizeof tmp, "%s.new", path);
+    int rc = ow_kind(tmp, NULL);
+    if (rc == OW_DIR) return -EISDIR;
+    if (rc < 0) return rc;
+    if (rc != OW_NONE && (rc = vfs_unlink(tmp, NULL, NULL))) return rc;
+    File *file;
+    if ((rc = vfs_open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, f->mode, NULL, NULL, &file))) return rc;
+    for (size_t done = 0; done < f->len;) {
+        ssize_t w = vfs_write(file, (const u8 *)f->data + done, f->len - done);
+        if (w <= 0) { rc = w < 0 ? (int)w : -EIO; break; }
+        done += (size_t)w;
+    }
+    file_put(file);
+    if (!rc && ow_is_account(f->name)) {
+        snprintf(aside, sizeof aside, OW_MOUNT "/etc/.outside-%s", f->name);
+        if (ow_kind(aside, NULL) == OW_NONE && ow_kind(path, NULL) == OW_FILE) rc = vfs_rename(path, aside, NULL, NULL);
+    }
+    if (!rc) rc = vfs_rename(tmp, path, NULL, NULL);
+    if (rc) vfs_unlink(tmp, NULL, NULL);
+    return rc;
+}
+
+/* Does the volume's etc/NAME read back as F's text? 0, or -errno (-EIO: it differs). */
+static int ow_read_back(const OwFile *f) {
+    char path[72];
+    snprintf(path, sizeof path, OW_MOUNT "/etc/%s", f->name);
+    File *file;
+    int rc = vfs_open(path, O_RDONLY | O_NOFOLLOW, 0, NULL, NULL, &file);
+    if (rc) return rc;
+    u8 *buf = kmalloc(512);
+    size_t at = 0;
+    while (buf) {
+        ssize_t r = vfs_read(file, buf, 512);
+        if (r < 0) { rc = (int)r; break; }
+        if (r == 0) { if (at != f->len) rc = -EIO; break; }
+        if (at + (size_t)r > f->len || memcmp(buf, (const u8 *)f->data + at, (size_t)r)) { rc = -EIO; break; }
+        at += (size_t)r;
+    }
+    if (!buf) rc = -ENOMEM;
+    kfree(buf);
+    file_put(file);
+    return rc;
+}
+
+/* The initrd's /etc files, as initrd_unpack wrote them into the RAM /etc (which the bind is not covering yet). Returns how many. */
+static int ow_initrd_files(OwFile *files, int max) {
+    VNode *etc;
+    if (vfs_lookup("/etc", NULL, NULL, 0, &etc) != 0) return 0;
+    int n = 0;
+    u64 idx = 0;
+    for (u32 k = 0; etc->ops->readdir && k < 256 && n < max; k++) {
+        DirEntry de;
+        de.next = 0;
+        if (etc->ops->readdir(etc, idx, &de) <= 0) break;
+        idx = de.next ? de.next : idx + 1;
+        if (de.type != DT_REG || strlen(de.name) >= sizeof files[n].name - 8) continue;
+        char path[64];
+        snprintf(path, sizeof path, "/etc/%s", de.name);
+        struct gstat st;
+        OwFile *f = &files[n];
+        if (vfs_stat(path, NULL, NULL, LOOKUP_NOFOLLOW, &st) || !S_ISREG(st.st_mode) || vfs_read_file(path, &f->data, &f->len)) continue;
+        strlcpy(f->name, de.name, sizeof f->name);
+        f->mode = st.st_mode & 0777;
+        n++;
+    }
+    vnode_put(etc);
+    return n;
+}
+
+/* Called at the end of initrd_unpack (kernel/fs/initrd.c), before init exists: the initrd's /etc files go into the volume's etc/, and the volume's etc/ becomes
+ * /etc once they read back as written; otherwise /etc stays the RAM one, which holds them already (rule 6). */
+void storage_outside_world_etc(void) {
+    if (!g_ow_etc_pending) return;
+    g_ow_etc_pending = false;
+    OwFile *files = kzalloc(sizeof(OwFile) * OW_FILES_MAX);
+    char why[160] = "";
+    int n = files ? ow_initrd_files(files, OW_FILES_MAX) : 0, rc = files ? 0 : -ENOMEM;
+    if (rc) snprintf(why, sizeof why, "no memory for the initrd's /etc files");
+    else if (!n) { rc = -ENOENT; snprintf(why, sizeof why, "the initrd brought no /etc files"); }
+    for (int i = 0; !rc && i < n; i++) rc = ow_clear(files[i].name, true, why, sizeof why);           /* first the names, before anything is written */
+    for (unsigned i = 0; !rc && i < ARRAY_SIZE(OW_ACCOUNTS); i++) {
+        char aside[24];
+        snprintf(aside, sizeof aside, ".outside-%s", OW_ACCOUNTS[i]);
+        rc = ow_clear(aside, true, why, sizeof why);
+    }
+    if (!rc) rc = ow_clear(OW_DHCP, false, why, sizeof why);
+    for (int i = 0; !rc && i < n; i++)
+        if ((rc = ow_install(&files[i]))) snprintf(why, sizeof why, "TouhouOS's %s cannot be written there (%d%s)", files[i].name, rc,
+                                                   rc == -ENOSPC ? ": the volume is full" : rc == -EIO ? ": an I/O error, or etc/ is damaged" : "");
+    for (int i = 0; !rc && i < n; i++)
+        if ((rc = ow_read_back(&files[i]))) snprintf(why, sizeof why, "its %s does not read back as written (%d)", files[i].name, rc);
+    if (!rc && (rc = vfs_bind(OW_MOUNT "/etc", "/etc"))) snprintf(why, sizeof why, "etc/ cannot be bound on /etc (%d)", rc);
+    for (int i = 0; files && i < n; i++) kfree(files[i].data);
+    kfree(files);
+    if (rc) {
+        klog("Keine", "the Outside World: the volume's etc/ is not used (%s): /etc stays in RAM with the initrd's files, so root and the people can log in; the next "
+             "start tries again%s", why, rc == -ENOSPC ? " (make room on the volume: its usr, var, opt and srv are mounted)" : "");
+        klog("Keine", "the Outside World is on %s (partition and ext4 label OUTSIDEWORLD), mounted on " OW_MOUNT ": its usr, var, opt and srv are bound on /usr, /var, "
+             "/opt and /srv; /etc is the RAM one", g_ow_dev);
+        return;
+    }
+    klog("Keine", "the Outside World is on %s (partition and ext4 label OUTSIDEWORLD), mounted on " OW_MOUNT ": its usr, var, opt, srv and etc are bound on /usr, "
+         "/var, /opt, /srv and /etc", g_ow_dev);
 }
 
 /* ---- the end of the session: a clean poweroff, restart or halt leaves the volume clean ----
  * A journaled ext4 volume says needs_recovery from its read-write mount to its unmount, and a shutdown that only syncs leaves it so: every start would then look
  * like one after a crash, and a real crash could not be told apart. So every shutdown path (the reboot call, the power button, the kernel shell), after its last
  * sync, calls storage_shutdown(): the binds go first (etc, srv, opt, var, usr), then the volume is unmounted, which writes everything and clears needs_recovery
- * (the ext4 driver's unmount). A volume still in use (a Linux program running from /usr, a file open on it, a shell standing in it) cannot be unmounted: the other
- * user processes are ended then (SIGKILL; init and the caller excepted, as Linux's init does before it unmounts), the caller is moved to /, and it is tried again.
- * When it still cannot be, the log says so and the volume keeps needs_recovery: the next start finds its journal empty, which is the safe side. */
+ * (the ext4 driver's unmount). A volume still in use (a Linux program running from /usr, a file open on it, a shell standing in it) cannot be unmounted. Then the
+ * caller is moved to / (it may stand in the volume itself), and the other user processes are asked to end as Linux's shutdown asks them: SIGTERM (and SIGCONT,
+ * so that a stopped one hears it; init and the caller excepted), with up to 2 s to finish what they are doing (a dpkg between two steps: docs/reviews/2026-12-08-
+ * phase4.md, F8; until then they had SIGKILL at once); only when the volume is still in use after that is every one of them killed (SIGKILL, up to 3 s more). The
+ * unmount is tried every 20 ms meanwhile, so the shutdown goes on the moment the volume is free (init starts a new session for the one that ended, which never
+ * stands in the volume: waiting until no process is left would always wait the whole time). When it still cannot be unmounted, the log says so and the volume
+ * keeps needs_recovery: the next start finds its journal empty, which is the safe side. */
 
-static void kill_cb(Process *p, void *ctx) {
-    int *n = ctx;
+#define OW_TERM_MS 2000
+#define OW_KILL_MS 3000
+
+typedef struct { int sig, sent; } OwSignal;
+
+static void signal_cb(Process *p, void *ctx) {                          /* every user process but init and the caller */
+    OwSignal *s = ctx;
     if (p->state != PROC_RUNNING || p == g_init_proc || (current && p == current->proc)) return;
-    signal_send(p, SIGKILL);
-    (*n)++;
-}
-
-static void alive_cb(Process *p, void *ctx) {
-    if (p->state == PROC_RUNNING && p != g_init_proc && !(current && p == current->proc)) (*(int *)ctx)++;
+    signal_send(p, s->sig);
+    if (s->sig == SIGTERM) signal_send(p, SIGCONT);
+    s->sent++;
 }
 
 static int ow_unbind_and_unmount(void) {
@@ -633,31 +928,48 @@ static int ow_unbind_and_unmount(void) {
         char to[16];
         snprintf(to, sizeof to, "/%s", OW_PLACES[i]);
         int rc = vfs_umount(to);
-        if (rc && rc != -EINVAL) return rc;                             /* (-EINVAL: not bound any more, an earlier try took it away) */
+        if (rc && rc != -EINVAL) return rc;                             /* (-EINVAL: not bound, or not any more: /etc left in RAM, an earlier try) */
     }
     return vfs_umount(OW_MOUNT);
+}
+
+/* Tries the unmount every 20 ms for up to MS milliseconds (the processes end in their own context: the processor is theirs meanwhile). The last result; *TOOK
+ * gets the time it took. */
+static int ow_unmount_within(int ms, int *took) {
+    for (int waited = 0;; waited += 20) {
+        int rc = ow_unbind_and_unmount();
+        *took = waited;
+        if (rc != -EBUSY || waited >= ms) return rc;
+        task_sleep_ms(20);
+    }
 }
 
 void storage_shutdown(void) {
     if (!g_ow_dev[0]) return;                                           /* no volume, or its session ended already */
     int rc = ow_unbind_and_unmount();
     if (rc == -EBUSY) {
-        int killed = 0, alive = 0;
-        process_for_each(kill_cb, &killed);
-        for (int waited = 0; waited < 3000; waited += 20) {              /* they end in their own context: give them the processor */
-            alive = 0;
-            process_for_each(alive_cb, &alive);
-            if (!alive) break;
-            task_sleep_ms(20);
-        }
         VNode *root = vfs_root();
         if (current && current->proc && root && current->proc->cwd != root) {   /* the caller itself may stand in the volume */
             vnode_get(root);
             process_set_cwd(current->proc, root, "/");
         }
         rc = ow_unbind_and_unmount();
-        klog("Keine", "the Outside World was in use at the shutdown: %d process%s ended first%s", killed, killed == 1 ? "" : "es",
-             alive ? " (some did not end in 3 s)" : "");
+    }
+    if (rc == -EBUSY) {
+        OwSignal term = { SIGTERM, 0 }, kill = { SIGKILL, 0 };
+        int took = 0, took_kill = 0;
+        process_for_each(signal_cb, &term);
+        rc = ow_unmount_within(OW_TERM_MS, &took);
+        if (rc == -EBUSY) {
+            process_for_each(signal_cb, &kill);
+            rc = ow_unmount_within(OW_KILL_MS, &took_kill);
+        }
+        if (kill.sent)
+            klog("Keine", "the Outside World was in use at the shutdown: %d process%s asked to end (SIGTERM); still in use after %d s, so %d killed (SIGKILL)%s",
+                 term.sent, term.sent == 1 ? "" : "es", OW_TERM_MS / 1000, kill.sent, rc ? "" : ", and then it was free");
+        else
+            klog("Keine", "the Outside World was in use at the shutdown: %d process%s asked to end (SIGTERM), the volume free after %d ms", term.sent,
+                 term.sent == 1 ? "" : "es", took);
     }
     if (rc) klog("Keine", "the OUTSIDEWORLD volume on %s cannot be unmounted at the shutdown (%d): it was synced but stays marked as in use, and the next start finds "
                  "its journal empty", g_ow_dev, rc);

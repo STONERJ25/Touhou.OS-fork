@@ -172,7 +172,7 @@ static void wd_opened(VNode *v, File *f) {
     f->priv = NULL;                                 /* set when the last write carried the magic 'V' */
     Process *p = current ? current->proc : NULL;
     u64 fl = irq_save();
-    bool first = ++W.opens == 1;
+    bool first = __atomic_add_fetch(&W.opens, 1, __ATOMIC_ACQ_REL) == 1;
     bool takes = first && W.armed && !W.shutdown && !W.test;
     if (takes) { W.feeder = TCOWDT_USER; feed_locked(); }
     if (first) {
@@ -200,7 +200,7 @@ static void wd_closed(VNode *v, File *f) {
     (void)v;
     bool magic = f->priv != NULL;
     u64 fl = irq_save();
-    bool last = --W.opens <= 0;
+    bool last = __atomic_sub_fetch(&W.opens, 1, __ATOMIC_ACQ_REL) <= 0;
     if (W.opens < 0) W.opens = 0;
     bool stop = last && magic && W.armed && !W.shutdown;
     bool orphan = last && !magic && W.armed && !W.shutdown && !W.test;

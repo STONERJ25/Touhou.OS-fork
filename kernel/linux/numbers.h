@@ -91,6 +91,10 @@
 #define LNX_setresgid           119
 #define LNX_getresgid           120
 #define LNX_getpgid             121
+#define LNX_setfsuid            122
+#define LNX_setfsgid            123
+#define LNX_capget              125
+#define LNX_capset              126
 #define LNX_rt_sigpending       127
 #define LNX_rt_sigtimedwait     128
 #define LNX_rt_sigqueueinfo     129

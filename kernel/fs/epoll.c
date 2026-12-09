@@ -121,7 +121,7 @@ static bool item_unlink(EpItem *it) {
 
 static void item_put(EpItem *it) {
     u64 f = irq_save();
-    int r = --it->refs;
+    int r = __atomic_sub_fetch(&it->refs, 1, __ATOMIC_ACQ_REL);
     irq_restore(f);
     if (r == 0) kfree(it);
 }
@@ -156,7 +156,7 @@ static u32 item_poll(EpItem *it) {
 /* A reference on the file if it is not already on its way out (the last reference gone, the release hook not yet run). IRQs off. */
 static bool file_try_ref(File *f) {
     if (f->refs <= 0) return false;
-    f->refs++;
+    __atomic_add_fetch(&f->refs, 1, __ATOMIC_ACQ_REL);
     return true;
 }
 
@@ -168,7 +168,7 @@ static int ep_collect(Epoll *ep, struct EpEvent *out, int max) {
     while (ep->ready_head) {
         EpItem *it = ep->ready_head;
         ready_del(it);
-        it->refs++;
+        __atomic_add_fetch(&it->refs, 1, __ATOMIC_ACQ_REL);
         it->txnext = NULL;
         *tail = it;
         tail = &it->txnext;
@@ -349,7 +349,7 @@ static int ep_poll(File *f) {
     int np = 0;
     u64 fl = irq_save();
     for (EpItem *it = ep->ready_head; it && np < 8; it = it->rnext) {
-        it->refs++;
+        __atomic_add_fetch(&it->refs, 1, __ATOMIC_ACQ_REL);
         probe[np++] = it;
     }
     irq_restore(fl);

@@ -87,6 +87,7 @@ static void emit_rm(Item *it, Enc *e, int p66, int w, int forcerex, const u8 *op
     Val d = ev_op(it, rm);
     int use_rel = rm->rel >= 0 ? rm->rel : default_rel;
     if (d.kind == V_CONST) use_rel = 0;                         /* a plain number is an absolute address even under `default rel` (NASM warns) */
+    if (rm->rel < 0 && (rm->seg == 0x64 || rm->seg == 0x65)) use_rel = 0;     /* an fs: or gs: address is an offset in that segment, never RIP-relative */
     if (rm->base < 0 && rm->index < 0) {
         if (use_rel) {
             eb(e, (r << 3) | 5);
@@ -215,6 +216,8 @@ static void enc_insn(Item *it, Enc *e) {
     const char *m = it->mn;
     Op *o = it->op;
     int n = it->nops;
+    for (int i = 0; i < n; i++)                                 /* a segment override comes first, before lock and rep (NASM's order) */
+        if (o[i].kind == 3 && o[i].seg) { eb(e, (u32)o[i].seg); break; }
     if (it->lock) eb(e, 0xF0);
     if (it->rep) eb(e, (u32)it->rep);
 

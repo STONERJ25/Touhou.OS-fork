@@ -23,6 +23,7 @@
  */
 #include "kernel.h"
 #include "cpu.h"
+#include "serial.h"
 #include "irq.h"
 #include "arch.h"
 #include "task.h"
@@ -168,12 +169,22 @@ void panicrec_shutdown(void) {
 
 static volatile int g_depth;
 static int g_stage;                 /* how far panic_end() got: 1 the record, 2 the netconsole, 3 the restart */
+static volatile int g_owner = -1;   /* the CPU that panicked first (SMP phase B, docs/SMP.md): it alone writes the incident */
 
 bool panic_in_progress(void) { return g_depth > 0; }
 
+/* The first CPU to panic wins a compare-and-swap and owns the panic; a panic of the same CPU while it is handling its own counts as a second
+ * incident (g_depth 2, as before). Another CPU that panics meanwhile writes one line straight to the serial port (the console may be the owner's
+ * at that moment) and halts with interrupts off. Stopping the others with an NMI comes with phase C, when they run anything. */
 int panic_begin(void) {
     cli();
-    int d = ++g_depth;
+    int me = (int)this_cpu()->index, owner = -1;
+    if (!__atomic_compare_exchange_n(&g_owner, &owner, me, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && owner != me) {
+        static const char msg[] = "\n[panic] a second CPU panicked while the first one handles its panic: the second one halts\n";
+        serial_write(msg, sizeof msg - 1);
+        for (;;) { cli(); hlt(); }
+    }
+    int d = __atomic_add_fetch(&g_depth, 1, __ATOMIC_ACQ_REL);
     if (d == 1) fbcon_force_on();   /* the window server may own the screen: a panic must be readable (there is no serial port on a PC) */
     return d;
 }

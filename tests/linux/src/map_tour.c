@@ -7,6 +7,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -136,6 +137,27 @@ int main(void) {
     char *b = mmap(NULL, big, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     printf("64 MiB reserved: %s\n", b != MAP_FAILED ? "yes" : strerror(errno));
     if (b != MAP_FAILED) { b[0] = 1; b[big - 1] = 2; printf("first and last byte written: %d %d, middle reads %d\n", b[0], b[big - 1], b[big / 2]); munmap(b, big); }
+
+    /* Lengths near 2^64 (added 2026-12-08: TouhouOS's search for a free range let addr + len wrap, and MAP_FIXED unmapped before it checked the range). */
+    printf("--- lengths past the end of the address space\n");
+    void *e1 = mmap(NULL, -(size_t)PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    printf("a length of 2^64 - 4096: %s\n", e1 == MAP_FAILED ? strerror(errno) : "accepted");
+    void *e2 = mmap(NULL, (size_t)-1, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    printf("a length of 2^64 - 1 (a whole number of pages rounds it to 0): %s\n", e2 == MAP_FAILED ? strerror(errno) : "accepted");
+    void *e3 = mmap(NULL, 1UL << 63, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    printf("a length of 2^63: %s\n", e3 == MAP_FAILED ? strerror(errno) : "accepted");
+    void *e4 = mmap(NULL, -(size_t)PAGE, PROT_READ, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    printf("a shared mapping of 2^64 - 4096: %s\n", e4 == MAP_FAILED ? strerror(errno) : "accepted");
+    char *k = mmap(NULL, 2 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    k[0] = 'k';
+    void *e5 = mmap(k, -(uintptr_t)k + PAGE, PROT_READ, MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0);
+    const char *e5err = e5 == MAP_FAILED ? strerror(errno) : "accepted";
+    printf("MAP_FIXED over a mapping, with a length that runs past 2^64: %s; the mapping: %s, holds %c\n", e5err, state(k), k[0]);
+    int e6 = munmap(k, -(uintptr_t)k + PAGE);
+    const char *e6err = e6 ? strerror(errno) : "accepted";
+    printf("munmap of the same range: %s; the mapping: %s, holds %c\n", e6err, state(k), k[0]);
+    char *n = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    printf("a page mapped after them: %s\n", n != MAP_FAILED && n != k && (n[0] = 'n') == 'n' ? "yes" : "no");
     close(fd);
     return 0;
 }

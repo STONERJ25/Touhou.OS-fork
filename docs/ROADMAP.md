@@ -54,7 +54,8 @@ since 2026-11-03; see the project notes.)
 - [x] read-only ext2/ext3/ext4 (`mount -t ext4 -o ro`), so a Linux disk or stick can be read and the Linux root can live on a disk instead of in RAM (docs/EXT4.md; checked in QEMU on generated images and under AddressSanitizer on the host, not yet on a real Linux disk)
 - [x] ext4, second round (2026-11-30): hash-tree lookups for huge directories, journal replay in memory (the disk untouched), extended attributes and ACLs read (docs/EXT4.md)
 - [x] ext4 that writes, with a jbd2 journal (2026-12-01, phases 3a and 3b of [UNIFIED_ROOT](UNIFIED_ROOT.md)): randomized runs against Linux and e2fsck, crash cuts replayed to the last commit, an independent review fixed ([EXT4](EXT4.md))
-- [ ] ext4, next: lazy checkpoints, casefold directories, ACLs in permission checks, a Linux kernel mounting our volumes, a real Linux stick on the Dell
+- [x] ext4: lazy checkpoints and per-file `fsync`, a TouhouOS `mkfs.ext4` equal to `mke2fs` byte for byte, a fuzzing review fixed (2026-12-08, [EXT4](EXT4.md))
+- [ ] ext4, next: casefold directories, ACLs in permission checks, a Linux kernel mounting our volumes, a real Linux stick on the Dell
 - [x] consistency check of a dirty FAT volume at mount, an `fsck` tool (not yet run on real hardware) and a power-cut-safe FAT write order (docs/STORAGE.md)
 - [x] kernel hardening: syscall fuzzer fixes and larger `exec` limits (docs/HARDENING.md)
 - [x] kernel hardening, second round: SMAP, resource limits (`ulimit`), a reserve of pages and an OOM killer, a soft-lockup detector (docs/HARDENING.md; QEMU only, not yet on the Dell)
@@ -64,13 +65,14 @@ since 2026-11-03; see the project notes.)
 - [ ] package format and `gapget`, text editor syntax colours for more languages
 
 ## Long term
-- [ ] **one tree for every personality**: a Linux distribution's root and Windows' `C:\` are the system's own root and homes, on an ext4 root that TouhouOS writes ([UNIFIED_ROOT](UNIFIED_ROOT.md); planned with the owner on 2026-11-30). Phases 1 to 4 done on 2026-12-01 in QEMU (the layout, the Windows view, ext4 with a journal, the OUTSIDEWORLD volume with bind mounts: `apt-get install` survives a restart); 1A and 1B also on the Dell; next: phase 5, the Dell's own OUTSIDEWORLD partition (the owner's go), a TouhouOS-side mkfs
-- [ ] SMP (the other cores are idle), IOAPIC/MSI instead of polling
+- [ ] **one tree for every personality**: a Linux distribution's root and Windows' `C:\` are the system's own root and homes, on an ext4 root that TouhouOS writes ([UNIFIED_ROOT](UNIFIED_ROOT.md); planned with the owner on 2026-11-30). Phases 1 to 4 done on 2026-12-01 in QEMU (the layout, the Windows view, ext4 with a journal, the OUTSIDEWORLD volume with bind mounts: `apt-get install` survives a restart); 1A and 1B also on the Dell; the phase-4 review's 12 findings fixed and the distribution's set-id programs reviewed and allowed (2026-12-08); `mkfs.ext4` and `mkoutside` exist; next: phase 5, the Dell's own OUTSIDEWORLD partition (the owner's go: convert p5, or shrink it and add p6)
+- [ ] SMP, IOAPIC/MSI instead of polling ([SMP](SMP.md)): phases A (the cores start and park) and B (per-CPU data through GS, Giant, the lock checker, an NMI-safe trap path) done on 2026-12-08, also on the Dell; next: C, the other cores enter the scheduler
+- [ ] Linux programs with windows ([WAYLAND](WAYLAND.md)): W0 and W1 done on 2026-12-08 (`wayland-bridge`: GTK 3 from Ubuntu in a TouhouOS window); next: popups, clipboard, cursors (W2), Mesa's llvmpipe (W3), Xwayland
 - [ ] Japanese text (a double-width bitmap font for kana and common kanji)
 - [ ] self-hosting toolchain: userland rebuilt by `make` + `mcc` + `mas` inside the OS is done; the kernel (needs named sections, a no-SSE mode and a kernel layout in `mld`) and the libraries other than libgap are not ([SELFHOST.md](SELFHOST.md))
 - [x] PC-98 emulator for the user's own game copies (see ASSETS.md): the five games run on its 386 model, TH01's first stage plays, and it is a desktop application ([PC98](PC98.md), [PC98_APP](PC98_APP.md)); next: the games played through on real hardware
 - [x] dpkg and apt in the Linux root (2026-12-01), real file locks shared with native programs, the owner's PATH rule across personalities
-- [ ] Linux programs, next: setuid for the distribution's programs (after a review of the credential calls), a page cache that outlives the last close for disk files, `PATH_MAX` 4096, the remaining calls of [COMPAT](COMPAT.md)
+- [ ] Linux programs, next: a page cache that outlives the last close for disk files, the remaining calls of [COMPAT](COMPAT.md) (done 2026-12-08: setuid for the distribution's programs after the review of the credential calls, `PATH_MAX` 4096)
 - [x] Windows console programs built by others (2026-12-01): twelve real programs from the development PC run with Windows 11's output; C runtime start-up, consolidated unwinds, stack overflow ([WINDOWS](WINDOWS.md))
-- [ ] Windows programs, next: `CreateProcessW`, a built-in `msvcrt.dll`, a real C++ runtime's exceptions, then graphical programs
-- [x] JavaScript in the browser, `fetch`/XHR with CORS, cookies, `localStorage` (2026-12-01, [BROWSER](BROWSER.md)); next: modules, script navigation, persistent cookies
+- [ ] Windows programs, next: a real C++ runtime's exceptions, then graphical programs (done 2026-12-08: `CreateProcessW` with pipes and jobs, a built-in `msvcrt.dll`: Git for Windows and OpenSSL run)
+- [x] JavaScript in the browser, `fetch`/XHR with CORS, cookies, `localStorage` (2026-12-01, [BROWSER](BROWSER.md)); modules, script navigation, persistent cookies and uploads followed on 2026-12-08 with a review's 21 findings fixed; next: WebSocket

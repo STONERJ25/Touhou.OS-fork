@@ -1,0 +1,135 @@
+-- setuid and the saved id
+root: uid 0 0 0, gid 0 0 0
+setresuid(1000, 1000, 0): ok
+  then: uid 1000 1000 0, gid 0 0 0
+setuid(0) back to the saved id: ok
+  then: uid 1000 0 0, gid 0 0 0
+setuid(1000) as root: ok
+  then: uid 1000 1000 1000, gid 0 0 0
+setuid(0) with nothing left: EPERM
+seteuid(0): EPERM
+setuid(-1): EINVAL
+-- setreuid
+setreuid(1000, 2000) as root: ok
+  then: uid 1000 2000 2000, gid 0 0 0
+setreuid(-1, 1000): the effective id to the real one: ok
+  then: uid 1000 1000 2000, gid 0 0 0
+setreuid(-1, 2000): back to the saved id: ok
+  then: uid 1000 2000 2000, gid 0 0 0
+setreuid(3000, -1): an id it does not have: EPERM
+setreuid(2000, 1000): swap: ok
+  then: uid 2000 1000 1000, gid 0 0 0
+-- setresuid
+setresuid(1000, 2000, 3000) as root: ok
+  then: uid 1000 2000 3000, gid 0 0 0
+setresuid(3000, 1000, 2000): a permutation: ok
+  then: uid 3000 1000 2000, gid 0 0 0
+setresuid(-1, 4000, -1): a new id: EPERM
+setresuid(-1, -1, -1): ok
+  then: uid 3000 1000 2000, gid 0 0 0
+-- group ids and setgroups
+setresgid(100, 200, 300) as root: ok
+setregid(300, -1): ok
+  then: uid 0 0 0, gid 300 200 200
+setgid(500) as root: ok
+  then: uid 0 0 0, gid 500 500 500
+setgroups(2, {10, 20}) as root: ok
+  getgroups: 2: 10 20
+getgroups(1, ...) with two: EINVAL
+setresuid(1000, 1000, 1000): ok
+setgid(500) as a user with it: ok
+setgid(600) as a user: EPERM
+setgroups(0, NULL) as a user: EPERM
+setresgid(500, 500, 500) as a user who has 500: ok
+  then: uid 1000 1000 1000, gid 500 500 500
+-- setfsuid
+setfsuid(-1) as root: 0
+setfsgid(-1) as root: 0
+setfsuid(-1) as 1000: 1000
+setfsuid(0) as 1000 (refused, the old one): 1000
+setfsuid(-1) after it: 1000
+setfsuid(1000) as 1000: 1000
+-- capget, capset
+capget with version 0 and no data: ok, version now 0x20080522
+capget with version 0 and data: EINVAL, version now 0x20080522
+capget probe (no data): ok
+root: capabilities effective all, permitted all, inheritable none
+capset of the same sets: ok
+capset of another process: EPERM
+euid 1000, saved 0: capabilities effective none, permitted all, inheritable none
+back to euid 0: capabilities effective all, permitted all, inheritable none
+1000 1000 1000: capabilities effective none, permitted none, inheritable none
+capset raising everything as a user: EPERM
+-- prctl
+dumpable at the start: yes
+PR_SET_DUMPABLE 0: ok
+  dumpable: no
+PR_SET_DUMPABLE 2: EINVAL
+PR_SET_DUMPABLE 1: ok
+  dumpable: yes
+dumpable after the effective id changed: no
+no_new_privs at the start: 0
+PR_SET_NO_NEW_PRIVS 0: EINVAL
+PR_SET_NO_NEW_PRIVS 1 with a stray argument: EINVAL
+PR_SET_NO_NEW_PRIVS 1: ok
+  no_new_privs: 1
+  in a child: 1
+-- /proc/<pid>
+/proc/<pid> of an undumpable process of 1000 belongs to: 1000
+  its environ, read by another process of 1000: EACCES
+  its stat, read by another process of 1000: readable
+after PR_SET_DUMPABLE 1 it belongs to: 1000
+  its environ, read by another process of 1000: readable
+-- execve of a set-user-ID-root program by 1000
+-- the copy, started set-user-ID
+  ids: uid 1000 0 0, gid 1000 1000 1000
+  AT_SECURE: 1
+  dumpable: no
+  : /proc/self/status Uid: 1000 0 0 0
+  : /proc/self/status Gid: 1000 1000 1000 1000
+  /proc/self belongs to: 0
+  LD_PRELOAD removed, LD_LIBRARY_PATH removed, FOO kept
+  RLIMIT_STACK soft: 8 MiB
+  SIGUSR1: ignored
+  SIGUSR2: default
+  SIGTERM blocked: yes
+  descriptor 7: open, descriptor 8 (close-on-exec): closed
+  : capabilities effective all, permitted all, inheritable none
+  seteuid(1000): ok
+    then: uid 1000 1000 0, gid 1000 1000 1000
+    : capabilities effective none, permitted all, inheritable none
+  seteuid(0) back: ok
+    then: uid 1000 0 0, gid 1000 1000 1000
+  setuid(0): all three: ok
+    then: uid 0 0 0, gid 1000 1000 1000
+-- the same after PR_SET_NO_NEW_PRIVS
+-- the copy, started no-new-privs
+  ids: uid 1000 1000 1000, gid 1000 1000 1000
+  AT_SECURE: 0
+  dumpable: yes
+  : /proc/self/status Uid: 1000 1000 1000 1000
+  : /proc/self/status Gid: 1000 1000 1000 1000
+  /proc/self belongs to: 1000
+  LD_PRELOAD kept, LD_LIBRARY_PATH kept, FOO kept
+  RLIMIT_STACK soft: 16 MiB (kept)
+  SIGUSR1: ignored
+  SIGUSR2: default
+  SIGTERM blocked: yes
+  descriptor 7: open, descriptor 8 (close-on-exec): closed
+  : capabilities effective none, permitted none, inheritable none
+-- the same by root
+-- the copy, started root
+  ids: uid 0 0 0, gid 0 0 0
+  AT_SECURE: 0
+  dumpable: yes
+  : /proc/self/status Uid: 0 0 0 0
+  : /proc/self/status Gid: 0 0 0 0
+  /proc/self belongs to: 0
+  LD_PRELOAD removed, LD_LIBRARY_PATH removed, FOO removed
+  RLIMIT_STACK soft: 8 MiB
+  SIGUSR1: default
+  SIGUSR2: default
+  SIGTERM blocked: no
+  descriptor 7: closed, descriptor 8 (close-on-exec): closed
+  : capabilities effective all, permitted all, inheritable none
+exit status: 0

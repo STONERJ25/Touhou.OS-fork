@@ -178,7 +178,7 @@ static Sock *sock_alloc(int type) {
 /* Drops a reference; the last one frees the socket. Any context. */
 static void sock_unref(Sock *s) {
     u64 fl = irq_save();
-    int left = --s->refs;
+    int left = __atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL);
     if (left == 0) g_nunix--;
     irq_restore(fl);
     if (left == 0) kfree(s);
@@ -256,7 +256,7 @@ static void msgs_to_drop(UMsg *m, UMsg **mdrop) {
 /* IRQs disabled by the caller. The last reference frees the connection; descriptors still queued on it are put on *drop (records of a sequenced-packet
  * connection on *mdrop), for the caller to drop with IRQs on. */
 static void conn_unref(Conn *c, Anc **drop, UMsg **mdrop) {
-    if (--c->refs > 0) return;
+    if (__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL) > 0) return;
     for (int s = 0; s < 2; s++) {
         Anc *a = c->anc[s];
         while (a) {
@@ -616,7 +616,7 @@ static ssize_t dgram_send(File *f, const void *buf, size_t n, int mflags, u64 ut
         rc = -ECONNREFUSED;
         goto fail;
     }
-    dst->refs++;                                                                             /* it must not go away while we wait for room in it */
+    __atomic_add_fetch(&dst->refs, 1, __ATOMIC_ACQ_REL);                                                                             /* it must not go away while we wait for room in it */
     u64 deadline = 0;
     while (dst->rq_bytes + m->len + DGRAM_OVERHEAD > DGRAM_BUDGET && dst->rq) {
         if (nb) { rc = -EAGAIN; break; }
@@ -1142,8 +1142,8 @@ static long sys_socketpair(TrapFrame *tf) {
     } else {                                                 /* two datagram sockets, each the default destination of the other */
         a->peer = b;
         b->peer = a;
-        a->refs++;
-        b->refs++;
+        __atomic_add_fetch(&a->refs, 1, __ATOMIC_ACQ_REL);
+        __atomic_add_fetch(&b->refs, 1, __ATOMIC_ACQ_REL);
     }
     File *fa = sock_file(a, type & SOCK_NONBLOCK ? O_NONBLOCK : 0);
     File *fb = fa ? sock_file(b, type & SOCK_NONBLOCK ? O_NONBLOCK : 0) : NULL;
@@ -1292,7 +1292,7 @@ static long dgram_connect(File *f, u64 uaddr, u64 ulen) {
     if (!dst || dst->dead) rc = -ECONNREFUSED;
     else if (dst->type != SOCK_DGRAM) rc = -EPROTOTYPE;
     else {
-        dst->refs++;
+        __atomic_add_fetch(&dst->refs, 1, __ATOMIC_ACQ_REL);
         old = s->peer;
         s->peer = dst;
     }

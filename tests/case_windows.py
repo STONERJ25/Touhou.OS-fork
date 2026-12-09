@@ -6,6 +6,7 @@ downloaded into the guest and run with `winrun PROGRAM.EXE`. One boot runs them 
 import functools
 import hashlib
 import http.server
+import os
 import shlex
 import shutil
 import subprocess
@@ -95,7 +96,7 @@ def windows_console_programs_run():
         assert "ImageBase 0x400000 not used" in out and "relocations applied" in out and "reloc table ok" in out and "consistent\n" in out and rc == 0, f"{rc}\n{out}"
         assert "image at 0x400000 " not in out, out
         out, rc = run(vm, "winrun /tmp/win/otherdll.exe")
-        assert rc == 126 and "USER32.dll, which is not built in" in out and "must not" not in out, f"{rc} {out!r}"
+        assert rc == 126 and "GDI32.dll, which is not built in" in out and "must not" not in out, f"{rc} {out!r}"
         out, rc = run(vm, "winrun /tmp/win/damaged.exe")
         assert rc == 126 and "winrun: /tmp/win/damaged.exe:" in out, f"{rc} {out!r}"
         out, rc = run(vm, "winrun /tmp/win/files.exe /tmp/win/out.txt")
@@ -336,15 +337,163 @@ def windows_console_crt():
         assert rc == 0x09 and out.startswith("before\nwinrun: fast fail (code 7) at "), f"{rc}\n{out}"
 
 
+# ---------------------------------------------------------------------- windows-proc: other processes, the environment in Windows form (docs/WINDOWS.md)
+
+@test
+def windows_create_process():
+    """windows-proc: CreateProcessW over fork and exec: the command line reaches the child exactly as written, the program is found without a path and
+    without ".exe", the 32-bit exit code comes back, standard handles through pipes (ERROR_BROKEN_PIPE at the end), an environment block and an inherited
+    variable, a current directory, CREATE_SUSPENDED and ResumeThread, TerminateProcess, a job's TerminateJobObject, WaitForMultipleObjects, a program that
+    is not there, PATH in Windows form, inherited handles (an inheritable one reaches the child at the same value, the others do not: a pipe whose other
+    end stayed in the parent ends at once); the expected text is what spawn.exe prints on Windows 11. Then a native program that a Windows one starts sees
+    its paths in native form again."""
+    with W4Guest("t-windows-proc", ["spawn.exe"]) as vm:
+        # (the kernel announces the two children killed by TerminateProcess and TerminateJobObject on the console: "[Eiki] ... exorcised by signal 9")
+        out, rc = run(vm, "cd /tmp/win && winrun spawn.exe", timeout=180)
+        out, killed = without_kernel_log(out)
+        assert out == SPAWN and rc == 0 and killed == 2, f"{rc} {killed}\n{out}"
+        out, rc = run(vm, "cd /tmp/win && winrun spawn.exe native", timeout=180)
+        out, _ = without_kernel_log(out)
+        head, _, native = out.partition("native:\n")
+        assert head + "done\n" == SPAWN and rc == 0, f"{rc}\n{out}"
+        lines = native.split("\n")
+        assert lines[0] == "/HumanVillage" and "/ScarletDevilMansion/bin" in lines[1].split(":") and ";" not in lines[1], f"{native}"
+        assert native.endswith("  exit code 0\ndone\n"), native
+
+
+GIT_FILES = ["git.exe", "scalar.exe", "libiconv-2.dll", "libintl-8.dll", "libpcre2-8-0.dll", "zlib1.dll"]
+# (the guest's standard output is its console, a terminal: no pager, colours or decorations there, as on Windows where the output goes to a pipe)
+GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_DATE": "1700000000 +0000", "GIT_COMMITTER_DATE": "1700000000 +0000", "GIT_AUTHOR_NAME": "Reimu",
+           "GIT_AUTHOR_EMAIL": "reimu@shrine", "GIT_COMMITTER_NAME": "Reimu", "GIT_COMMITTER_EMAIL": "reimu@shrine", "GIT_PAGER": "cat",
+           "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "color.ui", "GIT_CONFIG_VALUE_0": "never", "GIT_CONFIG_KEY_1": "log.decorate",
+           "GIT_CONFIG_VALUE_1": "no"}
+GIT_STEPS = [["--version"], ["hash-object", "f.txt"], ["init", "-q", "-b", "main", "repo"], ["-C", "repo", "add", "f.txt"],
+             ["-C", "repo", "commit", "-q", "-m", "first"], ["-C", "repo", "rev-parse", "HEAD"], ["-C", "repo", "log", "--oneline"],
+             ["-C", "repo", "cat-file", "-p", "HEAD"], ["-C", "repo", "status", "--porcelain"], ["-C", "repo", "gc", "--quiet"],
+             ["-C", "repo", "count-objects", "-v"], ["-C", "repo", "fsck", "--no-progress"], ["-C", "repo", "log", "--oneline"],
+             ["-C", "repo", "bundle", "create", "../b.bundle", "main"], ["config", "--global", "--add", "scalar.repo", "shrine"], ["scalar", "list"]]
+TRACED = ("commit", "gc", "bundle", "scalar")       # the steps whose children are checked (GIT_TRACE)
+
+
+def git_step(args):
+    """The command of a step: commit for [-C, repo, commit, ...], --version for [--version], scalar for a step of scalar.exe ([scalar, list])"""
+    return args[2] if args[:1] == ["-C"] else args[0]
+
+
+def git_program(args):
+    """The program and its arguments: scalar.exe for [scalar, ...], else git.exe"""
+    return ("scalar", args[1:]) if args[0] == "scalar" else ("git", args)
+
+
+def git_children(trace):
+    """The commands a traced Git ran as built-ins, in order, with the temporary pack's process number taken out"""
+    import re
+    lines = [ln.split("trace: ", 1)[-1] for ln in trace.replace("\r", "").splitlines()]
+    return [re.sub(r"\.tmp-\d+-pack", ".tmp-N-pack", ln[len("built-in: "):]) for ln in lines if ln.startswith("built-in: ")]
+
+
+@test
+def windows_git():
+    """windows-proc: Git for Windows (a MinGW program: msvcrt.dll, user32 and ws2_32 imported, its own DLLs next to it) makes a repository, adds a file and
+    commits it with a fixed author and date, packs it with git gc, checks it with fsck and writes a bundle: every step prints what it prints on Windows 11
+    (run natively here as the oracle), the commit has the same hash and the bundle the same bytes; the commit starts a child the way it does on Windows (git
+    maintenance run --auto, through CreateProcessW), git gc starts the same eight children with the same command lines (pack-refs, reflog, repack, which
+    starts two pack-objects through pipes, prune, worktree prune, rerere), git bundle a pack-objects that writes the pack through a pipe, and Scalar (another
+    program) runs git config to list its repositories. The programs are the owner's files: never committed, copied in at run time, skipped when they are not
+    on this PC."""
+    if sys.platform != "win32":
+        print("SKIP: the oracle is the program run natively on the Windows development PC")
+        return
+    git = find_real("git.exe", GIT_BIN)
+    if not git or not all((git.parent / n).is_file() for n in GIT_FILES):
+        print(f"SKIP: Git for Windows is not in {GIT_BIN}")
+        return
+    build_programs()
+    for n in GIT_FILES:
+        shutil.copyfile(git.parent / n, PROGS / n)
+    (PROGS / "wc-f.txt").write_bytes(b"hello gensokyo\n")
+    # the oracle: a fresh directory, a home of its own (no global configuration), no system configuration
+    work = PROGS / f"gitwork-{os.getpid()}"            # (a fresh one each time: the detached maintenance of an earlier run may still hold files)
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir()
+    shutil.copyfile(PROGS / "wc-f.txt", work / "f.txt")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_ENV, HOME=str(work))
+    expected, children = [], {}
+    for args in GIT_STEPS:
+        if args[:3] == ["-C", "repo", "add"]:
+            shutil.copyfile(work / "f.txt", work / "repo" / "f.txt")
+        e = dict(env, GIT_TRACE="1") if git_step(args) in TRACED else env
+        prog, argv = git_program(args)
+        r = subprocess.run([prog, *argv], executable=str(git.parent / f"{prog}.exe"), cwd=work, env=e, capture_output=True, timeout=120)
+        expected.append((args, r.stdout.decode("utf-8", "replace").replace("\r", ""), r.returncode & 0xFF))
+        if git_step(args) in TRACED:
+            children[git_step(args)] = git_children(r.stderr.decode("utf-8", "replace"))
+    bundle_md5 = hashlib.md5((work / "b.bundle").read_bytes()).hexdigest()
+    genv = "env HOME=/tmp/win/gw PATH=/tmp/win:$PATH " + " ".join(f"{k}={shlex.quote(v)}" for k, v in GIT_ENV.items()) + " "
+    with W4Guest("t-windows-git", GIT_FILES + ["wc-f.txt"]) as vm:
+        run(vm, "mkdir -p /tmp/win/gw && cp /tmp/win/wc-f.txt /tmp/win/gw/f.txt")
+        failures = []
+        for args, want, want_rc in expected:
+            if args[:3] == ["-C", "repo", "add"]:
+                run(vm, "cp /tmp/win/gw/f.txt /tmp/win/gw/repo/f.txt")
+            traced = git_step(args) in TRACED
+            prog, argv = git_program(args)
+            cmd = "cd /tmp/win/gw && " + genv + ("GIT_TRACE=1 " if traced else "") + f"winrun /tmp/win/{prog}.exe " + " ".join(shlex.quote(a) for a in argv)
+            out, rc = run(vm, cmd + (f" 2>/tmp/win/trace-{git_step(args)}.txt" if traced else " 2>/dev/null"), timeout=300)
+            if out != want or rc != want_rc:
+                failures.append(f"{prog} {' '.join(argv)}: status {rc} (Windows {want_rc})\n--- winrun:\n{out}\n--- Windows:\n{want}")
+            else:
+                print(f"  {prog} {' '.join(argv)}: the same as on Windows ({len(want.splitlines())} lines)")
+        trace, _ = run(vm, "cat /tmp/win/trace-commit.txt")
+        if ("start_command: git maintenance run --auto" not in trace or "built-in: git maintenance run --auto" not in trace or "cannot spawn" in trace
+                or "error" in trace.lower()):
+            failures.append(f"the commit's child process:\n{trace}")
+        else:
+            print("  git commit started git maintenance run --auto as on Windows")
+        for step in TRACED[1:]:
+            trace, _ = run(vm, f"cat /tmp/win/trace-{step}.txt")
+            got = git_children(trace)
+            if got != children[step] or "cannot spawn" in trace or "error" in trace.lower() or "fatal" in trace.lower():
+                failures.append(f"{step}'s children:\n" + "\n".join(got) + "\n--- Windows:\n" + "\n".join(children[step]) + "\n--- the trace:\n" + trace)
+            else:
+                kids = [c for c in got if not c.startswith(f"git {step}")]
+                print(f"  {step} ran the same {len(kids)} children as on Windows: " + ", ".join(" ".join(c.split()[1:2]) for c in kids))
+        out, _ = run(vm, "md5sum /tmp/win/gw/b.bundle")
+        if out.split()[:1] != [bundle_md5]:
+            failures.append(f"the bundle: {out} (Windows {bundle_md5})")
+        else:
+            print(f"  the bundle has the same bytes as on Windows (MD5 {bundle_md5})")
+        assert not failures, "\n\n".join(failures)
+
+
+@test
+def windows_msvcrt():
+    """windows-proc: the built-in msvcrt.dll as a MinGW program calls it: printf's conversions with Microsoft's lengths and its floating point (three-digit
+    exponents, half away from zero, 1.#INF00, %n refused), _snprintf, sscanf, strtol at its limits, strerror, text and binary mode through stdio and _open,
+    qsort, ctype, the environment, gmtime and strftime, __getmainargs, atexit and exit's code; the expected text is what mscrt.exe prints on Windows 11
+    with the system's msvcrt.dll"""
+    with W4Guest("t-windows-msvcrt", ["mscrt.exe"]) as vm:
+        out, rc = run(vm, "cd /tmp/win && winrun mscrt.exe first 2>/dev/null", timeout=120)
+        assert out == MSCRT and rc == 3, f"{rc}\n{out}"
+        out, rc = run(vm, "cd /tmp/win && winrun mscrt.exe first 2>&1 >/dev/null", timeout=120)
+        assert out == "to stderr\n", f"standard error: {out!r}"
+
+
 # Real programs already on the development PC, built by others with Microsoft's C runtime: linked in (KERNEL32 alone: JxrDecApp; with ADVAPI32 and ntdll:
 # the LLVM tools, which also bring their own memory allocator), or as DLLs (Graphviz's dot and neato as the MATLAB Runtime ships them, HDF5's h5repack), which
 # then come from the redistributable copies next to the MATLAB Runtime's programs (ucrtbase.dll, vcruntime140.dll, the api-ms-win-crt-* forwarders). They are
 # the owner's files, like the Linux root: never committed. The test copies the ones it finds into build/winprogs and skips the others with a message; each
 # runs here on Windows first (the oracle) and then under winrun, with the same arguments and input files: standard output and the exit status must be the
-# same. (file, directory or glob on this PC, [arguments of each run], the directory whose DLL C runtime comes along, or None)
+# same. windows-proc: MinGW programs of Git for Windows (msvcrt.dll, built into winrun now) with the DLLs they bring. (file, directory or glob on this PC,
+# [arguments of each run], what comes along: None, the directory whose DLL C runtime does, or the names of DLLs next to the program)
 LLVM_BIN = r"C:\Program Files\LLVM\bin"
 MATLAB_BIN = r"C:\Program Files\MATLAB\MATLAB Runtime\v95\bin\win64"
+GIT_BIN = r"C:\Program Files\Git\mingw64\bin"
 UCRT_DLLS = ("ucrtbase.dll", "vcruntime140.dll", "api-ms-win-crt-*.dll")
+OPENSSL_DLLS = ("libcrypto-3-x64.dll", "libssl-3-x64.dll")
+BROTLI_DLLS = ("libbrotlicommon.dll", "libbrotlidec.dll", "libbrotlienc.dll")
+OPENSSL_ENC = ["enc", "-aes-256-cbc", "-pbkdf2", "-pass", "pass:reimu", "-S", "0102030405060708"]     # (a fixed salt: the same bytes each time)
 REAL_PROGRAMS = [
     ("lldb-argdumper.exe", LLVM_BIN, [["one", "two words", "3"]], None),
     ("llvm-cxxfilt.exe", LLVM_BIN, [["_ZN3foo3barEv", "_Z1fv", "_ZNSt6vectorIiSaIiEE9push_backERKi", "not_mangled"]], None),
@@ -357,17 +506,55 @@ REAL_PROGRAMS = [
     ("mwdot.exe", MATLAB_BIN, [["-Tplain", "wc-graph.dot"], ["-Tplain", "wc-small.dot"]], MATLAB_BIN),
     ("mwneato.exe", MATLAB_BIN, [["-Tplain", "wc-graph.dot"]], MATLAB_BIN),
     ("h5repack.exe", r"C:\Program Files\Keithley Instruments\KickStart", [["--version"]], MATLAB_BIN),
+    ("xz.exe", GIT_BIN, [["--version"]], ("liblzma-5.dll",)),
+    ("xmlwf.exe", GIT_BIN, [["wc-ok.xml", "wc-bad.xml"]], ("libexpat-1.dll",)),
+    ("envsubst.exe", GIT_BIN, [["--variables", "a $X b ${Y} c"]], ("libiconv-2.dll", "libintl-8.dll")),
+    ("gettext.exe", GIT_BIN, [["-s", "hello"], ["--version"]], ("libiconv-2.dll", "libintl-8.dll")),
+    ("openssl.exe", GIT_BIN, [["version"], ["dgst", "-sha256", "wc-ok.xml"], ["prime", "97"], ["base64", "-in", "wc-graph.dot"], ["list", "-digest-commands"],
+                              ["enc", "-aes-256-cbc", "-pbkdf2", "-pass", "pass:reimu", "-S", "0102030405060708", "-a", "-in", "wc-ok.xml"]], OPENSSL_DLLS),
+    ("brotli.exe", GIT_BIN, [["--version"]], BROTLI_DLLS),
+    ("odt2txt.exe", GIT_BIN, [["wc-doc.odt"], ["--width=30", "wc-doc.odt"]], ("libiconv-2.dll", "libpcre2-8-0.dll", "libpcre2-posix-3.dll", "zlib1.dll")),
 ]
-REAL_WRITERS = [       # (program, directory, arguments, the file it writes)
-    ("llvm-objcopy.exe", LLVM_BIN, ["--remove-section=.pdata", "wc-crt.obj", "wc-out.obj"], "wc-out.obj"),
-    ("llvm-objcopy.exe", LLVM_BIN, ["-O", "binary", "hello.exe", "wc-out.bin"], "wc-out.bin"),
+# (program, directory, arguments, the file it writes, what comes along, 1 when that file is its standard output)
+REAL_WRITERS = [
+    ("llvm-objcopy.exe", LLVM_BIN, ["--remove-section=.pdata", "wc-crt.obj", "wc-out.obj"], "wc-out.obj", None, 0),
+    ("llvm-objcopy.exe", LLVM_BIN, ["-O", "binary", "hello.exe", "wc-out.bin"], "wc-out.bin", None, 0),
+    ("xz.exe", GIT_BIN, ["-T1", "-0", "-c", "hello.exe"], "wc-out.xz", ("liblzma-5.dll",), 1),
+    ("xz.exe", GIT_BIN, ["-d", "-c", "wc-out.xz"], "wc-back.bin", ("liblzma-5.dll",), 1),
+    ("bzip2.exe", GIT_BIN, ["-c", "hello.exe"], "wc-out.bz2", ("libbz2-1.dll",), 1),
+    ("bzip2.exe", GIT_BIN, ["-d", "-c", "wc-out.bz2"], "wc-back2.bin", ("libbz2-1.dll",), 1),
+    ("brotli.exe", GIT_BIN, ["-c", "hello.exe"], "wc-out.br", BROTLI_DLLS, 1),
+    ("brotli.exe", GIT_BIN, ["-d", "-c", "wc-out.br"], "wc-back3.bin", BROTLI_DLLS, 1),
+    ("openssl.exe", GIT_BIN, OPENSSL_ENC + ["-in", "hello.exe", "-out", "wc-out.enc"], "wc-out.enc", OPENSSL_DLLS, 0),
+    ("openssl.exe", GIT_BIN, OPENSSL_ENC + ["-d", "-in", "wc-out.enc", "-out", "wc-back4.bin"], "wc-back4.bin", OPENSSL_DLLS, 0),
 ]
+
+
+def odt_document():
+    """A small OpenDocument text (a zip: the mimetype stored first, then content.xml) for odt2txt"""
+    import io
+    import zipfile
+    content = ('<?xml version="1.0" encoding="UTF-8"?>\n<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+               'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.2"><office:body><office:text>'
+               '<text:h text:outline-level="1">Hakurei Shrine</text:h><text:p>The shrine stands at the border of Gensokyo.</text:p>'
+               '<text:p>Visitors: few. Donations: fewer.</text:p><text:list><text:list-item><text:p>sweep the steps</text:p></text:list-item>'
+               '<text:list-item><text:p>tea</text:p></text:list-item></text:list></office:text></office:body></office:document-content>\n').encode()
+    b = io.BytesIO()
+    with zipfile.ZipFile(b, "w") as z:
+        z.writestr(zipfile.ZipInfo("mimetype", (2020, 1, 1, 0, 0, 0)), b"application/vnd.oasis.opendocument.text", compress_type=zipfile.ZIP_STORED)
+        z.writestr(zipfile.ZipInfo("content.xml", (2020, 1, 1, 0, 0, 0)), content, compress_type=zipfile.ZIP_DEFLATED)
+    return b.getvalue()
+
+
 REAL_INPUTS = {
+    "wc-ok.xml": b"<a><b x='1'>text</b></a>\n",
+    "wc-bad.xml": b"<a>\n<b></a>\n",
     "wc-strings.bin": b"\x00\x01Gensokyo strings\x00\xff\xfeshort\x00Hakurei Shrine, and more\x07\x08tail text here",
     "wc-fmt.c": b"int  main( void ){return 0 ;}\nstatic int x=1+2;\n",
     "wc-small.dot": b"digraph G { a -> b; b -> c; a -> c; }\n",
     "wc-graph.dot": b'digraph G { rankdir=LR; node [shape=box]; start -> parse -> check -> load -> resolve -> run; check -> fail [label="damaged"]; '
                     b'resolve -> stub [label="missing"]; run -> exit; stub -> exit; }\n',
+    "wc-doc.odt": odt_document(),
 }
 
 
@@ -393,12 +580,24 @@ def find_real(name, where):
     return None
 
 
+def along(program, extra):
+    """The files that come along with a program found at program: [] for None, the DLL C runtime of a directory, or DLLs next to it; None when one is
+    missing"""
+    if not extra:
+        return []
+    if isinstance(extra, str):
+        return ucrt_dlls(extra) or None
+    files = [program.parent / n for n in extra]
+    return files if all(f.is_file() for f in files) else None
+
+
 @test
 def windows_real_programs():
     """windows-console: real Windows console programs built by someone else run under winrun and print what they print on Windows 11 (run natively here
     as the oracle): LLVM's lldb-argdumper, llvm-cxxfilt, llvm-strings, llvm-size, llvm-readobj, llvm-ar and clang-format, the JPEG XR decoder JxrDecApp
     (its usage text), and with the DLL C runtime Graphviz's dot and neato (layouts) and HDF5's h5repack; Intel's cpuinfo (CST STUDIO SUITE) runs as well,
-    its output naming QEMU's processor instead"""
+    its output naming QEMU's processor instead. windows-proc: MinGW programs of Git for Windows on the built-in msvcrt.dll: xz, bzip2, xmlwf, envsubst,
+    gettext, OpenSSL (a digest, a prime, Base64, AES encryption with a fixed salt and back), brotli (both ways) and odt2txt (a small OpenDocument file)"""
     if sys.platform != "win32":
         print("SKIP: the oracle is the programs run natively on the Windows development PC")
         return
@@ -409,9 +608,9 @@ def windows_real_programs():
         if not p:
             print(f"SKIP {name}: not on this PC ({where})")
             continue
-        extra = ucrt_dlls(crt) if crt else []
-        if crt and not extra:
-            print(f"SKIP {name}: no DLL C runtime in {crt}")
+        extra = along(p, crt)
+        if extra is None:
+            print(f"SKIP {name}: what it needs is not next to it ({crt})")
             continue
         shutil.copyfile(p, PROGS / name)
         for d in extra:
@@ -436,18 +635,26 @@ def windows_real_programs():
             expected.append((name, args, r.stdout.decode("utf-8", "replace").replace("\r", ""), r.returncode & 0xFF))
     # programs that write a file (through a temporary file, a mapped view and a rename by handle): the file's MD5 must be the same
     writes, writers = [], set()
-    for name, where, args, out_name in REAL_WRITERS:
+    for name, where, args, out_name, crt, redirect in REAL_WRITERS:
         p = find_real(name, where)
-        if not p:
-            print(f"SKIP {name} {' '.join(args)}: not on this PC ({where})")
+        extra = along(p, crt) if p else None
+        if not p or extra is None:
+            print(f"SKIP {name} {' '.join(args)}: not on this PC, or what it needs is not next to it ({where})")
             continue
         shutil.copyfile(p, PROGS / name)
+        for d in extra:
+            if d.name not in dlls:
+                shutil.copyfile(d, PROGS / d.name)
+                dlls.add(d.name)
         writers.add(name)
-        (PROGS / out_name).unlink(missing_ok=True)
-        r = subprocess.run([name, *args], executable=str(p), cwd=PROGS, capture_output=True, timeout=120)
         made = PROGS / out_name
-        writes.append((name, args, out_name, r.returncode & 0xFF, hashlib.md5(made.read_bytes()).hexdigest() if made.exists() else None))
         made.unlink(missing_ok=True)
+        if redirect:
+            with open(made, "wb") as f:
+                r = subprocess.run([name, *args], executable=str(p), cwd=PROGS, stdout=f, stderr=subprocess.DEVNULL, timeout=120)
+        else:
+            r = subprocess.run([name, *args], executable=str(p), cwd=PROGS, capture_output=True, timeout=120)
+        writes.append((name, args, out_name, r.returncode & 0xFF, hashlib.md5(made.read_bytes()).hexdigest() if made.exists() else None, redirect))
     files = ([n for n, _, _ in found] + sorted(writers - {n for n, _, _ in found}) + sorted(dlls) + list(REAL_INPUTS) + ["wc-crt.obj", "hello.exe", "kernel32.lib"]
              + (["cpuinfo.exe"] if cpuinfo else []))
     with W4Guest("t-windows-real", files) as vm:
@@ -459,8 +666,8 @@ def windows_real_programs():
                 failures.append(f"{name} {args}: status {rc} (Windows {want_rc})\n--- winrun:\n{out}\n--- Windows:\n{want}")
             else:
                 print(f"  {name} {' '.join(args)}: the same as on Windows ({len(want.splitlines())} lines)")
-        for name, args, out_name, want_rc, want_md5 in writes:
-            cmd = (f"cd /tmp/win && rm -f {out_name} && winrun " + " ".join([name] + [shlex.quote(a) for a in args]) +
+        for name, args, out_name, want_rc, want_md5, redirect in writes:
+            cmd = (f"cd /tmp/win && rm -f {out_name} && winrun " + " ".join([name] + [shlex.quote(a) for a in args]) + (f" > {out_name}" if redirect else "") +
                    f" 2>/dev/null; echo status $?; md5sum {out_name} 2>&1; ls /tmp/win | grep -c '\\.tmp'")
             out, rc = run(vm, cmd, timeout=300)
             lines = out.split("\n")
@@ -643,6 +850,87 @@ stack overflow:
   main: stack overflow caught, 2 parameters
   deep calls work again: 100
   thread: stack overflow caught, 2 parameters
+done
+"""
+
+
+
+
+MSCRT = """args: 2 [first]
+ints: [42] [   42] [42   |] [00042] [+42] [ 42] [ff] [FF] [0xff] [10] [010] [4294967295]
+lengths: [591751049] [4294967295] [76543210] [-5] [1099511627776] [9029] [1] [8589934592] [511]
+strings: [abc] [       abc] [abc       |] [abc] [x] [    y] [wide] [too] [(null)]
+pointer: [0000000000001234] percent: [%]
+floats: [3.141590] [1.234500e+003] [1.234000E-004] [100000] [1E-005] [0.667] [    3.1416] [1.23e+004 |] [+2.3] [ 2.50]
+rounding: [1] [2] [3] [0.3] [3.] [1e+006] [1e+016] [0.1] [-0]
+special: [1.#INF00] [-1.#INF00] [-1.#IND00e+000] [-1.#IND]
+countsprintf: 3 [7-x]
+_snprintf: -1 [abcd#]
+_snprintf: 3 [abc], _scprintf 5
+_snwprintf: 6 6
+sscanf: 4 42 [hello] 31 3.50
+strtol: 2147483647 34, strtoul 4294967295 0, _strtoi64 -9223372036854775808 34, strtod 125 [xyz], atoi -17
+strerror: [No error] [No such file or directory] [Bad file descriptor] [Not enough space] [Permission denied] [File exists] [Invalid argument] [No space left on device] [Broken pipe] [Result too large] [Unknown error]
+text mode wrote 6 bytes: 61 0d 0a 62 0d 0a
+text read: [a\\n] len 2, ftell 3, next b again b
+  at the end: -1 feof 1
+_write text: 4, read binary 6
+remove: 0, again -1 errno 2
+fopen missing: 1 errno 2
+_setmode: 4000 8000
+qsort: 1 3 3 5 7 9, bsearch 4
+ctype: 1 0 1 1 0 Q, _stricmp 0
+environment: 1 [yes], PATH set 1
+time: 2001-09-09 01:46:40 Sun Sunday Sep September 252 0 01 AM 01 % yday 251
+locale: [C] [.]
+  child: 5 arguments: [two] [words] [xy]
+_spawnl: 45
+  child: 2 arguments:
+_spawnlp: a handle 1, _cwait 1, status 42
+_spawnl of nothing: -1 errno 2
+atexit ran
+"""
+
+SPAWN = """command lines:
+  child: [spawn child 2a "two words" a\\\\\\"b "x""y" tail\\\\ "q\\\\"], 8 arguments: [2a] [two words] [a\\"b] [x"y] [tail\\\\] [q\\]
+  exit code 2a
+  child: [spawn.exe child 12345678], 3 arguments: [12345678]
+  exit code 12345678
+pipes:
+  created 1 1; read until error 109:
+out: 10 bytes [HELLO PIPE] end error 109
+err: a line on standard error
+  exit code 3
+environment:
+  env: SPAWNTEST from the block, PATH C:\\Windows
+  this PATH in Windows form 1
+  env: SPAWNTEST inherited, PATH C:\\Windows;C:\\Program Files
+current directory:
+  cwd: ends with \\sub 1
+suspended:
+  waited 258, resumed 1
+  child: [spawn child 0 late], 4 arguments: [0] [late]
+  exit code 0
+terminate:
+  running: 259
+  terminated 1, exit code 77
+job:
+  assigned 1, terminated 1, exit code 5
+two at once:
+  child: [spawn child 11 first], 4 arguments: [11] [first]
+  child: [spawn child 22 second], 4 arguments: [22] [second]
+  wait all 0, exit codes 11 22
+not there:
+  CreateProcess failed, error 2
+inherited handles:
+  flags 1 0 0
+  the pipe the child did not get: read 0, 0 bytes, error 109
+  the pipe the child got: [written through the inherited handle (information 1, flags 1)]
+  exit code 4
+  a handle list: 0 1 1, created 1
+  the pipe that was not listed: read 0, 0 bytes, error 109
+  the listed pipe: [written through the inherited handle (information 1, flags 1)]
+  exit code 4
 done
 """
 

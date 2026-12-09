@@ -23,8 +23,9 @@
  * all. "clock=ticks" on the kernel command line keeps the tick count from the start. /proc/clock shows which clock runs, its rate, the watch
  * and how many ticks arrived against how many should have.
  *
- * One CPU is assumed: the clock's fields change only with interrupts off (in the tick, or before interrupts are on), and a reader turns them
- * off for the few instructions it needs, so it never sees half an update. A second CPU will need a sequence count here.
+ * The clock's fields change only on CPU 0, with interrupts off (in its tick, or before interrupts are on), inside a sequence count (SMP phase B,
+ * kernel/include/seqcount.h): a reader on any CPU reads them without turning anything off and reads again if a change was under way, so it
+ * never sees half an update. Code that runs inside a change (the tick's own watch) reads them directly.
  */
 #include "irq.h"
 #include "kernel.h"
@@ -36,6 +37,7 @@
 #include "cmdline.h"
 #include "vfs.h"
 #include "initcall.h"
+#include "seqcount.h"
 
 #define PIT_CH0  0x40
 #define PIT_CMD  0x43
@@ -65,6 +67,7 @@ static struct {
     u64 hz;                             /* the TSC rate in use */
     const char *why;                    /* ticks: why */
 } C = { .why = "the timer is not set up yet" };
+static SeqCount g_clock_seq;            /* around every change of C (CPU 0 only, interrupts off) */
 
 /* The ACPI PM timer's watch over the TSC. */
 static struct {
@@ -102,9 +105,12 @@ static u64 clock_ns_locked(void) {
 }
 
 u64 uptime_ns(void) {
-    u64 f = irq_save();
-    u64 v = clock_ns_locked();
-    irq_restore(f);
+    u32 seq;
+    u64 v;
+    do {
+        seq = seq_read_begin(&g_clock_seq);
+        v = clock_ns_locked();
+    } while (seq_read_retry(&g_clock_seq, seq));
     return v;
 }
 
@@ -117,19 +123,23 @@ u64 uptime_ms_ceil(void) { return (uptime_ns() + 999999) / 1000000; }
 
 /* A new rate from now on: the uptime goes on from where it is, only its slope changes. Interrupts are off. */
 static void clock_rebase(u64 hz) {
+    seq_write_begin(&g_clock_seq);
     u64 now = rdtsc();
     C.ns0 += mul_shr32(now > C.tsc0 ? now - C.tsc0 : 0, C.mult);
     C.tsc0 = now;
     C.hz = hz;
     C.mult = mult_of(hz);
+    seq_write_end(&g_clock_seq);
 }
 
 /* The tick count again, from the uptime the TSC had reached. Interrupts are off. */
 static void clock_to_ticks(const char *why) {
+    seq_write_begin(&g_clock_seq);
     C.ns0 = clock_ns_locked();
     C.ticks0 = g_ticks;
     C.tsc = false;
     C.why = why;
+    seq_write_end(&g_clock_seq);
     W.on = false;
 }
 
@@ -297,10 +307,12 @@ static void clock_start(void) {
         klog("Sakuya", "the uptime counts the ticks (%s)", no);
         return;
     }
+    seq_write_begin(&g_clock_seq);
     C.ns0 = clock_ns_locked();
     C.tsc0 = rdtsc();
     C.mult = mult_of(C.hz);
     C.tsc = true;
+    seq_write_end(&g_clock_seq);
     if (pm) {
         W.port = port;
         W.mask = wide ? 0xFFFFFFFFu : 0x00FFFFFFu;

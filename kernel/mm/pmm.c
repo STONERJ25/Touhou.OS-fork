@@ -276,7 +276,7 @@ void pmm_free_page(paddr_t p) {
     u64 f = irq_save();
     Page *pg = pmm_page(p);
     if (pg && pg->refcount > 1) {
-        pg->refcount--;
+        __atomic_sub_fetch(&pg->refcount, 1, __ATOMIC_ACQ_REL);
         irq_restore(f);
         return;
     }
@@ -287,7 +287,7 @@ void pmm_free_page(paddr_t p) {
 void pmm_get_page(paddr_t p) {
     u64 f = irq_save();
     Page *pg = pmm_page(p);
-    if (pg) pg->refcount++;
+    if (pg) __atomic_add_fetch(&pg->refcount, 1, __ATOMIC_ACQ_REL);
     irq_restore(f);
 }
 

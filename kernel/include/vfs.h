@@ -13,7 +13,10 @@
 #include "abi.h"
 #include "syscall.h"
 
-#define PATH_MAX 1024
+/* Linux's limit (and POSIX's PATH_MAX as Linux gives it): a path, with its NUL, fits in 4096 bytes; a longer one is ENAMETOOLONG. It was 1024 until 2026-12-08,
+ * when the path code's buffers left the 16 KiB kernel stacks for the heap (resolve, vfs_open_root, path_normalize, exec; docs/COMPAT.md). Keep it off the stack:
+ * a function that needs a path buffer kmallocs it. */
+#define PATH_MAX 4096
 
 typedef struct VNode VNode;
 typedef struct VNodeOps VNodeOps;
@@ -24,9 +27,14 @@ typedef struct FsType FsType;
 #define NGROUPS_MAX 16
 
 typedef struct Cred {
-    u32 uid, gid;
+    u32 uid, gid;                   /* effective user and group: what permission checks use (the real ones are Process.ruid and rgid) */
     u32 ngroups;                    /* supplementary groups */
     u32 groups[NGROUPS_MAX];
+    /* The rest of a process's credentials (credentials(7)); fork copies them with the ids, kernel/linux/ids.c and the set-id step of execve
+     * (kernel/sys/exec.c) keep them. The file system ids of Linux are the effective ones here. */
+    u32 suid, sgid;                 /* saved set-user-ID and set-group-ID: every execve sets them to the effective ids; an unprivileged process may go back to them */
+    bool no_new_privs;              /* PR_SET_NO_NEW_PRIVS: execve grants no ids (set-id bits are not honoured); kept by fork and execve, never cleared */
+    bool undumpable;                /* PR_SET_DUMPABLE 0, or after a set-id execve or a change of the effective ids: /proc/<pid> is root's (prctl(2), proc(5)) */
 } Cred;
 
 static inline bool cred_in_group(const Cred *c, u32 gid) {
@@ -91,12 +99,15 @@ struct VNodeOps {
     int     (*chmod)(VNode *v, u32 mode);
     int     (*chown)(VNode *v, u32 uid, u32 gid);
     int     (*sync)(VNode *v);
+    int     (*datasync)(VNode *v);                                   /* optional: fdatasync, the data and what reading it back needs (NULL: sync) */
     int     (*settimes)(VNode *v, u64 atime, u64 mtime);            /* utimes(): the vnode's times already changed; write them out (optional) */
     void    (*release)(VNode *v);                                    /* last reference dropped; VFS frees the VNode */
 };
 
+#define MOUNT_PATH_MAX 256          /* a mount point's path, with its NUL (PATH_MAX / 4 while PATH_MAX was 1024; it stays 256 so that mount, umount and the
+                                       Mount records keep their size) */
 struct Mount {
-    char target[PATH_MAX / 4];
+    char target[MOUNT_PATH_MAX];
     const FsType *type;
     VNode *root;
     VNode *covered;         /* directory this is mounted on (referenced) */
@@ -209,7 +220,9 @@ int    vfs_unlink(const char *path, const Cred *c, VNode *cwd);
 int    vfs_rmdir(const char *path, const Cred *c, VNode *cwd);
 int    vfs_rename(const char *from, const char *to, const Cred *c, VNode *cwd);
 int    vfs_symlink(const char *target, const char *path, const Cred *c, VNode *cwd);
-int    vfs_link(const char *from, const char *to, const Cred *c, VNode *cwd);     /* hard link: -EPERM for a directory or a filesystem without them, -EXDEV across mounts */
+/* hard link: from (looked up from fromdir; its final link followed only with follow, linkat's AT_SYMLINK_FOLLOW) gets the name to (from todir); -EPERM for a
+ * directory or a filesystem without hard links, -EXDEV across mounts */
+int    vfs_link(VNode *fromdir, const char *from, VNode *todir, const char *to, const Cred *c, bool follow);
 ssize_t vfs_readlink(const char *path, char *buf, size_t n, VNode *cwd, const Cred *c);
 int    vfs_truncate(const char *path, u64 size, const Cred *c, VNode *cwd);
 int    vfs_chmod(const char *path, u32 mode, const Cred *c, VNode *cwd);

@@ -3,6 +3,7 @@
 #define K_CPU_H
 
 #include "types.h"
+#include "percpu.h"
 
 static inline void outb(u16 port, u8 v)  { __asm__ volatile ("outb %0, %1" : : "a"(v), "Nd"(port)); }
 static inline void outw(u16 port, u16 v) { __asm__ volatile ("outw %0, %1" : : "a"(v), "Nd"(port)); }
@@ -47,13 +48,23 @@ static inline u64 rdtsc(void) {
     return ((u64)hi << 32) | lo;
 }
 
-/* Interrupt-flag save/restore, used by every lock in the kernel (single CPU for now). */
+/* Interrupt-flag save/restore, the lock of every interrupts-off section in the kernel. Since SMP phase B it also takes Giant (recursive per CPU,
+ * the depth travelling with the task across schedule(): kernel/include/spinlock.h, kernel/sched/spinlock.c), so that "interrupts off" stays
+ * "nothing else runs this part of the kernel" once more than one CPU runs it. Uncontended (phase B: one CPU), it costs a locked xadd at depth 0. */
+void giant_lock_slow(Cpu *c);
+void giant_unlock_slow(Cpu *c);
+void giant_underflow(void);
 static inline u64 irq_save(void) {
     u64 f = read_rflags();
     cli();
+    Cpu *c = this_cpu();
+    if (c->giant_depth++ == 0) giant_lock_slow(c);
     return f;
 }
 static inline void irq_restore(u64 f) {
+    Cpu *c = this_cpu();
+    if (unlikely(c->giant_depth == 0)) giant_underflow();
+    else if (--c->giant_depth == 0) giant_unlock_slow(c);
     if (f & (1UL << 9)) sti();
 }
 

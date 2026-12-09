@@ -61,26 +61,11 @@ static long sigmask_swap(u64 usig, u64 size) {
 
 /* ------------------------------------------------------------------ poll and ppoll */
 
+/* struct lnx_pollfd is the native struct gpollfd byte for byte (int fd, short events, short revents), so the vector is handled by the code the native poll uses
+ * (pollq_poll_user, kernel/fs/pollq.c: at most RLIMIT_NOFILE entries, duplicates allowed below it), with POSIX's rule for a negative descriptor. */
 static long poll_user(u64 ufds, u64 nfds, u64 deadline) {
-    if (nfds > (u64)rlimit_nofile(me())) return -EINVAL;                /* poll(2): more entries than RLIMIT_NOFILE (duplicates are allowed below it) */
-    struct lnx_pollfd *u = kmalloc(nfds ? nfds * sizeof *u : 1);
-    PollEntry *e = kmalloc(nfds ? nfds * sizeof *e : 1);
-    long rc = (u && e) ? 0 : -ENOMEM;
-    if (!rc && nfds && copy_from_user(u, (const void *)ufds, nfds * sizeof *u)) rc = -EFAULT;
-    if (!rc) {
-        for (u64 i = 0; i < nfds; i++) {
-            e[i].fd = u[i].fd;
-            e[i].events = u[i].events;
-        }
-        rc = pollq_wait(e, (int)nfds, deadline, PQ_SKIP_NEGATIVE);
-        if (rc >= 0) {
-            for (u64 i = 0; i < nfds; i++) u[i].revents = e[i].revents;
-            if (nfds && copy_to_user((void *)ufds, u, nfds * sizeof *u)) rc = -EFAULT;
-        }
-    }
-    kfree(u);
-    kfree(e);
-    return rc;
+    _Static_assert(sizeof(struct lnx_pollfd) == sizeof(struct gpollfd), "struct pollfd is the native one");
+    return pollq_poll_user(ufds, nfds, deadline, PQ_SKIP_NEGATIVE);
 }
 
 /* poll(fds, nfds, timeout): the timeout is an int in milliseconds, negative for never. */

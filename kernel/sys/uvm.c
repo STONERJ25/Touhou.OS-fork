@@ -6,6 +6,7 @@
 #include "fb.h"
 #include "cmdline.h"
 #include "pagecache.h"
+#include "spinlock.h"
 
 u64 pte_flags_for(u32 prot, u32 vflags) {
     u64 f = (prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) ? PTE_U : 0;       /* PROT_NONE: a page that is there but that user code may not touch (a guard page that was already in use) */
@@ -183,7 +184,10 @@ int uvm_protect(AddrSpace *as, u64 addr, u64 len, u32 prot) {
     return 0;
 }
 
+/* A free range of len bytes in the mmap area, or 0. A length beyond the area is refused first: every sum below then stays far from 2^64 (addresses and lengths are below
+ * 2^47), where a length near 2^64 made addr + len wrap, the search answer an address, and mmap_next move backwards (seen by the ShrineC session, 2026-12-08). */
 u64 uvm_find_free(AddrSpace *as, u64 len) {
+    if (!len || len > USER_STACK_TOP - USER_STACK_MAX) return 0;
     u64 addr = as->mmap_next;
     for (;;) {
         bool clash = false;
@@ -329,9 +333,11 @@ bool uvm_fault(AddrSpace *as, TrapFrame *tf, u64 addr) {
     if (!as->pml4 || addr >= USER_TOP) return false;
     if (!mutex_trylock(&as->lock)) {
         if (!(tf->rflags & RFLAGS_IF)) return false;        /* interrupted code that could not be preempted: cannot wait either */
+        u32 giant = giant_release_all();                    /* interrupts on: Giant is given back for the window (docs/SMP.md) */
         sti();
         mutex_lock(&as->lock);
         cli();
+        giant_reacquire(giant);
     }
     bool ok = uvm_fault_locked(as, tf, addr);
     mutex_unlock(&as->lock);
@@ -367,9 +373,11 @@ static bool uvm_fault_locked(AddrSpace *as, TrapFrame *tf, u64 addr) {
     if (v->mfile && va < v->file_vend) {                    /* a page of a file (docs/PAGECACHE.md): the cache's page, shared read-only, or at a write a copy of it */
         if (!can_sleep) return false;                       /* the file system's read may sleep: code that runs with interrupts off gets EFAULT */
         paddr_t pg = 0;
+        u32 giant = giant_release_all();
         sti();                                              /* as->lock is held: the mapping cannot change while the file is read */
         int rc = pagecache_get(v->mfile, (v->file_off + (va - v->start)) >> PAGE_SHIFT, &pg);
         cli();
+        giant_reacquire(giant);
         if (rc) {
             if (rc == -ENOMEM && (tf->cs & 3) == 3 && oom_current_is_dying()) return true;
             klog("Yuyuko", "page %#lx of a file mapping could not be read (%d)", (unsigned long)addr, rc);

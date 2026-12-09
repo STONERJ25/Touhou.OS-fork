@@ -238,7 +238,8 @@ def stage_static(m, rep, orc):
     for n in names:
         if n in have:
             args, env = orc.HOSTED_PROGRAMS[n]
-            run_compared(m, rep, n, f"{env_prefix(env)}linux -r /tmp/{n} {' '.join(args)}".strip(), DEFAULT_LIMIT)
+            root = "sudo " if n in getattr(orc, "ROOT_ONLY", ()) else ""        # cred_probe: the oracle ran it as root, so it runs as root here too
+            run_compared(m, rep, n, f"{root}{env_prefix(env)}linux -r /tmp/{n} {' '.join(args)}".strip(), DEFAULT_LIMIT)
 
 
 MANIFEST = "/var/lib/touhouos/linuxroot.manifest"
