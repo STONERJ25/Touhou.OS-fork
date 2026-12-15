@@ -178,7 +178,7 @@ class Gen:
         self.big = big_dir
         self.long = long_names
         self.handle = 0
-        self.max_path = max_path        # a guest run: no operation names a path longer than this (bytes; TouhouOS's PATH_MAX is 1024, Linux's 4096); None: any
+        self.max_path = max_path        # a guest run: no operation names a path longer than this (bytes; guest_max_path); None: any
 
     def fits(self, p):
         return self.max_path is None or len(p.encode()) <= self.max_path
@@ -280,6 +280,29 @@ class Gen:
         if x < 0.985:
             return "sync", []
         return "remount", []
+
+    def deep(self, pool):
+        """For a guest run: a chain of directories as deep as max_path lets a path be (names of 246 bytes), and at its bottom a file made, written, linked,
+        renamed and chmod'ed, a symbolic link, a directory that is not empty refused by rmdir and a name one byte too long refused by both kernels (ENAMETOOLONG
+        for a name of 256 bytes, in the first directory of the chain); then all of it removed again, bottom up, so that the tree the host compares afterwards is
+        the random walk's. A random
+        walk seldom goes deeper than 800 bytes, and the paths of more than 1024 bytes are the ones TouhouOS could not take before PATH_MAX became 4096.
+        Returns [(op, args, the model's answer)]."""
+        ops, d, k = [], "", 0
+        while self.max_path is not None and len((d + "/" + "x" * 246 + "/" + "f" * 40).encode()) <= self.max_path:
+            d += "/" + f"deep{k:02d}" + "q" * 240
+            ops.append(("mkdir", [d, "755"]))
+            k += 1
+        if not d:
+            return []
+        f, g, h = d + "/" + "f" * 40, d + "/" + "g" * 40, d + "/" + "h" * 40
+        ops += [("create", [f, "644"]), ("write", [f, "0", "70000", "123"]), ("link", [f, h]), ("rename", [f, g]), ("chmod", [g, "600"]),
+                ("symlink", ["../" + "t" * 40, d + "/" + "l" * 40]), ("rmdir", [d]), ("create", [d.split("/", 2)[1].join(("/", "/")) + "n" * 256, "644"]),
+                ("unlink", [d + "/" + "l" * 40]), ("unlink", [g]), ("unlink", [h])]
+        while d:
+            ops.append(("rmdir", [d]))
+            d = d.rsplit("/", 1)[0]
+        return [(op, a, self.m.apply(op, a, pool)) for op, a in ops]
 
     def sequence(self, n, pool):
         """n operations, each applied to the model as soon as it is made (the next one is chosen from what is there then); now and then an open file whose name
@@ -804,7 +827,15 @@ def journal_cuts(tool, workdir, ops_n=400, cuts=40, seed=5, block=4096, mkfs=("-
 
 
 RUNNER_SRC = Path(__file__).resolve().parent / "ext4ops_run.c"
-GUEST_MAX_PATH = 1000       # TouhouOS's PATH_MAX is 1024 with the NUL (kernel/include/vfs.h; Linux's is 4096), and the guest puts its mount point before each path
+PATH_MAX = 4096             # with the NUL: Linux's, and TouhouOS's since 2026-12-08 (kernel/include/vfs.h; 1024 before, when a guest run named 1000 bytes at most)
+GUEST_BASE = "/mnt/w"       # where tests/case_ext4.py mounts the volume in the guest: the runner puts it before every path
+
+
+def guest_max_path(model_root, guest_base=GUEST_BASE):
+    """The longest path (bytes) an operation of a guest run may name: PATH_MAX without its NUL, less the longer of the two prefixes the path gets on its way, the
+    model's directory on the Linux side (WORKDIR/model: Linux's answers come from there, and a path it makes too long is ENAMETOOLONG there alone) and the guest's
+    mount point. Both sides then see every path whole, and a long one tells the two kernels apart only if they differ."""
+    return PATH_MAX - 1 - max(len(str(model_root).encode()), len(guest_base.encode()))
 
 
 def vfs_difference(model, op, a):
@@ -849,7 +880,10 @@ def guest_prepare(workdir, imgdir, steps, seed=61, block=4096, size_mb=256, mkfs
     (workdir / "model").mkdir()
     model = GuestModel(workdir / "model")
     seq = [(op, a, model.apply(op, a, pool)) for op, a in (("mkdir", ["/big", "755"]), ("mkdir", ["/small", "700"]))]
-    seq += Gen(rnd, model, max_path=GUEST_MAX_PATH).sequence(steps, pool)
+    max_path = guest_max_path(workdir / "model")
+    gen = Gen(rnd, model, max_path=max_path)
+    seq += gen.sequence(steps, pool)
+    seq += gen.deep(pool)                                               # paths up to max_path: the random walk seldom passes 800 bytes
     assert len(model.alts) == len(seq)
     carrier = workdir / "carrier"
     carrier.mkdir()
@@ -867,7 +901,8 @@ def guest_prepare(workdir, imgdir, steps, seed=61, block=4096, size_mb=256, mkfs
         raise RuntimeError(f"mke2fs -d failed: {r.stdout}{r.stderr}")
     with open(workdir / "model.pickle", "wb") as f:
         pickle.dump(model, f)
-    log(f"{len(seq)} operations for the guest ({sum(1 for x in seq if x[2] < 0)} of them fail on Linux)")
+    longest = max(len(a.encode()) for _, args, _ in seq for a in args if a.startswith("/"))
+    log(f"{len(seq)} operations for the guest ({sum(1 for x in seq if x[2] < 0)} of them fail on Linux); the longest path {longest} bytes of {max_path} allowed")
     return len(seq)
 
 

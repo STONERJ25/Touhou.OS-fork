@@ -268,6 +268,8 @@ const char *http_strerror(int err) {
     case HTTP_E_UNSUPPORTED: return "the response uses a transfer coding other than chunked";
     case HTTP_E_NOMEM: return "out of memory";
     case HTTP_E_REQUEST: return "the request was refused: its header fields are too long or malformed";
+    case HTTP_E_WS_HANDSHAKE: return "the server did not accept the WebSocket handshake";
+    case HTTP_E_WS_PROTOCOL: return "the server broke the WebSocket protocol";
     default: return "unknown error";
     }
 }

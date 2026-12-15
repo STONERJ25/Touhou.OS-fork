@@ -64,10 +64,11 @@ static long sys_tgkill(TrapFrame *tf) {
     if (A0(tf) > 0x7fffffffUL || A1(tf) > 0x7fffffffUL || A2(tf) >= NSIG) return -EINVAL;
     int pid = (int)A0(tf), tid = (int)A1(tf), sig = (int)A2(tf);
     Process *self = current->proc;
+    u64 f = irq_save();                             /* a thread cannot leave while we look at the list, nor the process be reaped between the lookup and the
+                                                     * send (before 2026-12-15 the lookup was outside: review-linux-abi, finding 15) */
     Process *p = process_by_pid(pid);
-    if (!p || p->state == PROC_ZOMBIE) return -ESRCH;
-    if (!signal_permitted(self, p)) return -EPERM;
-    u64 f = irq_save();                             /* a thread cannot leave while we look at the list */
+    if (!p || p->state == PROC_ZOMBIE) { irq_restore(f); return -ESRCH; }
+    if (!signal_permitted(self, p)) { irq_restore(f); return -EPERM; }
     Task *found = NULL;
     for (Task *t = p->threads; t; t = t->thread_next)
         if (t->utid == tid) { found = t; break; }

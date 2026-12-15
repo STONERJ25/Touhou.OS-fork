@@ -1,7 +1,7 @@
 /*
  * The credential calls of the Linux personality (docs/COMPAT.md), written from the manual pages setuid(2), setgid(2), setreuid(2), setresuid(2), setfsuid(2),
  * capget(2), credentials(7) and capabilities(7): setuid, setgid, setreuid, setregid, setresuid, getresuid, setresgid, getresgid, setfsuid, setfsgid, capget and
- * capset. getuid, geteuid, getgid, getegid, getgroups and setgroups are the native calls.
+ * capset, setgroups and getgroups (setgroups(2), since 2026-12-15). getuid, geteuid, getgid and getegid are the native calls.
  *
  * A process has a real, an effective and a saved set-user-ID (Process.ruid, Cred.uid, Cred.suid), and the same three group ids. execve sets the saved ids to the
  * effective ones after the set-id step (kernel/sys/exec.c), so a set-user-ID-root program run by a resident starts with real 1000, effective 0, saved 0, and may
@@ -140,6 +140,34 @@ long lnx_getresgid(TrapFrame *tf) { return get_ids(tf, me()->rgid, me()->cred.gi
 /* setfsuid(u) and setfsgid(g): the previous file system id (the effective one), and no change unless U is that id already (see the top of the file). */
 long lnx_setfsuid(TrapFrame *tf) { (void)tf; return me()->cred.uid; }
 long lnx_setfsgid(TrapFrame *tf) { (void)tf; return me()->cred.gid; }
+
+/* ---- setgroups and getgroups (setgroups(2), getgroups(2)) ----
+ * Up to NGROUPS_MAX (65536, Linux's) supplementary groups, set by a privileged process (CAP_SETGID: an effective uid of 0) and handed back in ascending order with
+ * duplicates kept, as Linux sorts the list it is given. Until 2026-12-15 these were the native calls, which take 16 at most (EINVAL beyond): a process in more
+ * groups than that (a user of many projects, or what initgroups(3) finds in a large /etc/group) could not be made. The list itself is kernel/sys/creds.c's: 16
+ * in the process, a longer one shared on the heap (vfs.h, "Supplementary groups"). tests/linux/src/groups_probe.c against a real Linux. */
+long lnx_setgroups(TrapFrame *tf) {
+    long size = (long)(int)A0(tf);
+    if (!privileged(me())) return -EPERM;
+    if (size < 0 || size > NGROUPS_MAX) return -EINVAL;
+    u32 *g = size ? kmalloc((size_t)size * sizeof(u32)) : NULL;
+    if (size && !g) return -ENOMEM;
+    if (size && copy_from_user(g, (const void *)A1(tf), (size_t)size * sizeof(u32))) { kfree(g); return -EFAULT; }
+    int rc = cred_set_groups(&me()->cred, g, (u32)size, true);
+    kfree(g);
+    return rc;
+}
+
+long lnx_getgroups(TrapFrame *tf) {
+    long size = (long)(int)A0(tf);
+    if (size < 0) return -EINVAL;
+    u32 *g;
+    long n = cred_groups_copy(&me()->cred, &g), rc = n;
+    if (n > 0 && size && size < n) rc = -EINVAL;
+    else if (n > 0 && size && copy_to_user((void *)A1(tf), g, (size_t)n * sizeof(u32))) rc = -EFAULT;
+    kfree(g);
+    return rc;
+}
 
 /* ---- capget and capset (capget(2), capabilities(7)) ----
  * What is honest for a kernel without capability sets: a process has every capability while its effective user id is 0, and none otherwise, so that is what

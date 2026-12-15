@@ -364,9 +364,7 @@ static long unix_dgram_from(File *f, u64 ubuf, u64 len, int mflags, u64 ufrom, u
     return rc;
 }
 
-static long sys_sendto(TrapFrame *tf) {
-    File *f = fd_get(current->proc, (int)A0(tf));
-    if (!f) return -EBADF;
+static long sendto_with(TrapFrame *tf, File *f) {
     if (!is_sock(f)) return -ENOTSOCK;
     u64 ubuf = A1(tf), len = A2(tf);
     int mflags = (int)A3(tf);
@@ -397,9 +395,7 @@ static long sys_sendto(TrapFrame *tf) {
     return rc;
 }
 
-static long sys_recvfrom(TrapFrame *tf) {
-    File *f = fd_get(current->proc, (int)A0(tf));
-    if (!f) return -EBADF;
+static long recvfrom_with(TrapFrame *tf, File *f) {
     if (!is_sock(f)) return -ENOTSOCK;
     u64 ubuf = A1(tf), len = A2(tf);
     int mflags = (int)A3(tf);
@@ -437,9 +433,7 @@ static long sys_recvfrom(TrapFrame *tf) {
 
 /* ------------------------------------------------------------------ names and options */
 
-static long sys_getsockname(TrapFrame *tf) {
-    File *f = fd_get(current->proc, (int)A0(tf));
-    if (!f) return -EBADF;
+static long getsockname_with(TrapFrame *tf, File *f) {
     if (!is_sock(f)) return -ENOTSOCK;
     if (!is_inet(f)) return unix_getname(f, false, A1(tf), A2(tf));
     Sock *s = f->priv;
@@ -450,9 +444,7 @@ static long sys_getsockname(TrapFrame *tf) {
     return sk_put_addr(s->family, A1(tf), A2(tf), &a);
 }
 
-static long sys_getpeername(TrapFrame *tf) {
-    File *f = fd_get(current->proc, (int)A0(tf));
-    if (!f) return -EBADF;
+static long getpeername_with(TrapFrame *tf, File *f) {
     if (!is_sock(f)) return -ENOTSOCK;
     if (!is_inet(f)) return unix_getname(f, true, A1(tf), A2(tf));
     Sock *s = f->priv;
@@ -464,9 +456,7 @@ static long sys_getpeername(TrapFrame *tf) {
     return sk_put_addr(s->family, A1(tf), A2(tf), &a);
 }
 
-static long sys_setsockopt(TrapFrame *tf) {
-    File *f = fd_get(current->proc, (int)A0(tf));
-    if (!f) return -EBADF;
+static long setsockopt_with(TrapFrame *tf, File *f) {
     if (!is_sock(f)) return -ENOTSOCK;
     int level = (int)A1(tf), name = (int)A2(tf);
     u64 len = A4(tf);
@@ -548,9 +538,7 @@ static long sys_setsockopt(TrapFrame *tf) {
     return rc;
 }
 
-static long sys_getsockopt(TrapFrame *tf) {
-    File *f = fd_get(current->proc, (int)A0(tf));
-    if (!f) return -EBADF;
+static long getsockopt_with(TrapFrame *tf, File *f) {
     if (!is_sock(f)) return -ENOTSOCK;
     int level = (int)A1(tf), name = (int)A2(tf);
     u32 ulen;
@@ -632,6 +620,24 @@ static long sys_getsockopt(TrapFrame *tf) {
 }
 
 /* ------------------------------------------------------------------ netctl */
+
+/* The calls above hold a reference on their File from the lookup to the end: a sibling thread's close no longer frees the File and its socket under
+ * them. Before 2026-12-15 they borrowed it (fd_get, docs/HARDENING.md's open item), and the Linux fuzzer's seed 4 panicked in unix_send_msg on the heap's
+ * poison of a freed socket, from sendto (review-linux-abi, finding 26). */
+#define WITH_FILE(name, impl)                                                   \
+    static long name(TrapFrame *tf) {                                          \
+        File *f = fd_get_ref(current->proc, (int)A0(tf));                      \
+        if (!f) return -EBADF;                                                 \
+        long rc = impl(tf, f);                                                 \
+        file_put(f);                                                           \
+        return rc;                                                             \
+    }
+WITH_FILE(sys_sendto, sendto_with)
+WITH_FILE(sys_recvfrom, recvfrom_with)
+WITH_FILE(sys_getsockname, getsockname_with)
+WITH_FILE(sys_getpeername, getpeername_with)
+WITH_FILE(sys_setsockopt, setsockopt_with)
+WITH_FILE(sys_getsockopt, getsockopt_with)
 
 static long sys_netctl(TrapFrame *tf) {
     unsigned long cmd = A0(tf);

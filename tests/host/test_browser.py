@@ -53,7 +53,7 @@ def find_cc():
 # every source of the libraries the glue stands on: compiled once per change into objects (other agents' code: no -Werror)
 LIBS = ("web", "ttf", "img", "z", "http", "tls", "sshcrypto", "js")
 GLUE = ["fonts.c", "paint.c", "urls.c", "loader.c", "errpage.c", "core.c", "input.c", "forms.c", "script.c", "domapi.c", "net.c", "storage.c",
-        "modules.c"]
+        "modules.c", "wsconn.c", "websocket.c"]
 
 
 def _compile(cc, flags, src, obj):

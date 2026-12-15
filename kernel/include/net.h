@@ -164,6 +164,8 @@ void dhcp_tick(u64 now);
 void dhcp_stop(NetDev *d);                                            /* an address was set by hand, or the user said so: no lease may replace it */
 void dhcp_input(NetDev *d, const u8 *p, size_t len);                  /* a datagram for port 68 */
 size_t dhcp_dns(u32 *servers, size_t max);                            /* name servers learned from DHCP */
+int  net_resolv_read(char **text, size_t *len);                       /* dhcp.c: /etc/resolv.conf if it is a regular file (never through a link): 0 and a kmalloc'd text, -ENOENT, -EINVAL (not a file), -EFBIG */
+int  net_resolv_write(const char *text, size_t len);                  /* dhcp.c: a new file renamed over /etc/resolv.conf (a link there is replaced, never followed) */
 extern int g_net_lo_drop, g_net_lo_dup, g_net_lo_reorder, g_net_lo_corrupt;   /* fault injection on lo, percent */
 extern int g_net_rto_min_ms, g_net_syn_retries, g_net_data_retries, g_net_timewait_ms;
 extern u64 g_net_stat_ip_bad, g_net_stat_tcp_bad;

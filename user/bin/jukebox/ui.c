@@ -234,6 +234,23 @@ static void draw_stage(KUI *ui, KRect r) {
     kc_gradient_v(cv, kr(r.x, floor_y, r.w, floor_h), 0x7A5232, 0x4A2F1C);
     for (int x = r.x; x < r.x + r.w; x += 28) kc_vline(cv, x, floor_y, floor_h, 0x3A2416);
     kc_hline(cv, r.x, floor_y, r.w, 0xB07A48);
+    /* the cover of the album hangs on the back wall, in a gold frame, when the wall has room for it above the performers */
+    if (J.cover.px) {
+        int room = floor_y - 44 - (wall_y + 8);
+        int size = room < COVER_MAX ? room : COVER_MAX;
+        if (size >= 28) {
+            int cw = J.cover.w, ch = J.cover.h;
+            if (cw > size || ch > size) {                                          /* the wall is lower than the picture: show its middle */
+                cw = cw < size ? cw : size;
+                ch = ch < size ? ch : size;
+            }
+            int x = r.x + (r.w - cw) / 2, y = wall_y + 8 + (size - ch) / 2;
+            kc_fill(cv, kr(x - 4, y - 4, cw + 8, ch + 8), KC_GOLD);
+            kc_outline(cv, kr(x - 4, y - 4, cw + 8, ch + 8), 0x6A4A10);
+            kc_outline(cv, kr(x - 1, y - 1, cw + 2, ch + 2), 0x6A4A10);
+            kc_blit_part(cv, x, y, J.cover.px, J.cover.w, kr((J.cover.w - cw) / 2, (J.cover.h - ch) / 2, cw, ch));
+        }
+    }
     /* performers */
     for (int i = 0; i < 3; i++) performer(cv, r.x + r.w * (2 * i + 1) / 6, floor_y + 20, i, J.level[i], now);
     /* the pit: a level display */
@@ -379,12 +396,21 @@ void ui_draw(KApp *app, KUI *ui, void *user) {
     if (k_button_icon(ui, L.open_btn, KI_FOLDER_OPEN, "Open music...")) ui_open_file();
 
     /* the stage */
+    player_cover();
     draw_stage(ui, L.stage);
 
     /* now playing */
     const Track *cur = J.cur >= 0 ? &J.tr[J.cur] : NULL;
     const Track *shown = cur ? cur : (J.list.selected >= 0 && J.list.selected < J.ntr ? &J.tr[J.list.selected] : NULL);
     KRect t1 = kr(L.now.x, L.now.y, L.now.w, 18), t2 = kr(L.now.x, L.now.y + 18, L.now.w, 18);
+    if (cur && J.cover_small.px) {                                                  /* the cover, small, in front of the title */
+        int cx = L.now.x + 1, cy = L.now.y + 1 + (COVER_SMALL - J.cover_small.h) / 2;
+        kc_outline(cv, kr(cx - 1, cy - 1, J.cover_small.w + 2, J.cover_small.h + 2), ui->theme->text_dim);
+        kc_blit(cv, cx, cy, J.cover_small.px, J.cover_small.w, J.cover_small.h, J.cover_small.w);
+        int indent = COVER_SMALL + 8;
+        t1 = kr(L.now.x + indent, L.now.y, L.now.w - indent, 18);
+        t2 = kr(L.now.x + indent, L.now.y + 18, L.now.w - indent, 18);
+    }
     if (shown) {
         char head[120];
         snprintf(head, sizeof head, "%s%s", cur ? (J.playing ? "Now playing: " : "Loaded: ") : "Selected: ", shown->title);
@@ -392,7 +418,7 @@ void ui_draw(KApp *app, KUI *ui, void *user) {
         kc_text_in(cv, t2, shown->sub, ui->theme->text_dim, KA_LEFT);
     } else {
         kc_text_in(cv, t1, "Nothing to play yet.", ui->theme->text_dim, KA_LEFT);
-        kc_text_in(cv, t2, "Put FLAC, WAV, AIFF, AU, .tms or .mod files in your Music folder.", ui->theme->text_dim, KA_LEFT);
+        kc_text_in(cv, t2, "Put FLAC, WAV, AIFF, AU, MP3, .tms or .mod files in your Music folder.", ui->theme->text_dim, KA_LEFT);
     }
 
     /* seek bar and times */

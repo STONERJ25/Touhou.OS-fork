@@ -20,7 +20,8 @@
  *       command, joined by " | "), run MS (pumps and paints for MS milliseconds of real time: timers fire), pause MS (MS
  *       milliseconds pass with nothing pumped: the loader's threads run ahead of the window), pick PATH (the file the next
  *       click on an <input type=file> chooses), keyup NAME,
- *       noscript (pages opened afterwards run no scripts), elapsed CODE (runs CODE and prints how long it took in ms)
+ *       noscript (pages opened afterwards run no scripts), elapsed CODE (runs CODE and prints how long it took in ms),
+ *       wsopen URL [PROTOCOLS] (the C checks of a page's WebSocket alone: "started" or "refused: why")
  */
 #include <web.h>
 #include <img.h>
@@ -476,6 +477,13 @@ static int cmd_session(int argc, char **argv) {
             for (int k = 1; k < 4; k++) { char *bar = f[k - 1] ? strchr(f[k - 1], '|') : NULL; if (bar) { *bar = 0; f[k] = bar + 1; } }
             char *r = c->page && c->page->script ? brs_net_test(c->page->script, f[0], f[1] ? f[1] : "", f[2] && *f[2] ? f[2] : NULL, f[3] && *f[3] ? f[3] : NULL, mode, cred) : NULL;
             printf("netstart %s\n", r ? r : "(no page)");
+            free(r);
+        }
+        else if (!strcmp(cmd, "wsopen")) {                                                 /* wsopen URL [PROTOCOLS]: N.wsOpen's C checks alone */
+            char url[2048] = "", prot[512] = "";
+            sscanf(arg, "%2047s %511[^\n]", url, prot);
+            char *r = c->page && c->page->script ? brs_ws_test(c->page->script, url, prot) : NULL;
+            printf("wsopen %s\n", r ? r : "(no page)");
             free(r);
         }
         else if (!strcmp(cmd, "pick")) {                                                   /* pick PATH: the file the next click on a file input chooses */

@@ -54,7 +54,7 @@ typedef struct BrRequest {
 /* why a fetch failed (BrResult.error); 0 is success */
 enum {
     BR_E_NONE = 0, BR_E_URL, BR_E_DNS, BR_E_CONNECT, BR_E_TLS, BR_E_NOTRUST, BR_E_IO, BR_E_TIMEOUT, BR_E_PARSE, BR_E_TRUNCATED, BR_E_REDIRECTS,
-    BR_E_TOO_BIG, BR_E_CANCELLED, BR_E_NOT_FOUND, BR_E_ACCESS, BR_E_NOMEM, BR_E_SCHEME,
+    BR_E_TOO_BIG, BR_E_CANCELLED, BR_E_NOT_FOUND, BR_E_ACCESS, BR_E_NOMEM, BR_E_SCHEME, BR_E_PORT /* a port Fetch blocks (urls.h) */,
 };
 
 typedef struct BrResult {
@@ -109,5 +109,17 @@ int brl_active(BrLoader *l);                        /* fetches not yet released,
 
 /* What the loader makes of a file's name and first bytes, for tests and the page logic. */
 const char *brl_guess_type(const char *path, const uint8_t *head, size_t n);
+
+/* What the WebSocket connections (wsconn.c, on threads of their own) share with the fetches: the wake-up of the window, the lock
+ * that serialises name lookups (libc's resolver cache has none), the root store, and the jar. url is an http(s) URL (a ws: URL as
+ * http:, wss: as https:), site the URL of the page that asks (SameSite: RFC 6265bis 5.2). The cookies are the HTTP API's (HttpOnly
+ * ones included); a request is never a top-level navigation. */
+void brl_wake(BrLoader *l);
+void brl_dns_lock(void);
+void brl_dns_unlock(void);
+struct TlsTrust;
+const struct TlsTrust *brl_trust(char *err, size_t cap);           /* NULL (and err) when there is no root store */
+int  brl_cookie_request(BrLoader *l, const char *url, const char *site, char *buf, size_t cap);   /* the Cookie value ("" none) */
+void brl_cookie_response(BrLoader *l, const char *url, const char *site, const char *set_cookie);
 
 #endif

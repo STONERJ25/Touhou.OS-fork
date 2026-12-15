@@ -496,7 +496,7 @@ static int exec_file(Process *p, const char *path, char *const argv[], char *con
     task_set_fs_base(current, 0);                                     /* the new program sets up its own TLS */
     task_set_gs_base(current, 0);                                     /* and no GS base (SYS_gsbase) */
     strlcpy(p->name, base_name(abi == ABI_LINUX ? w->comm_path : argv && argv[0] ? argv[0] : path), sizeof p->name);      /* a Linux program's comm is the last component of the path it was started by, as ps(1) shows it */
-    char *full = kmalloc(PATH_MAX);                                   /* /proc/<pid>/exe: worked out at full length, then kept in Process.exe (as much as it holds) */
+    char *full = kmalloc(PATH_MAX);                                   /* /proc/<pid>/exe: worked out at full length and kept whole in Process.exe */
     bool whole = full && path_normalize(p->cwd_path, path, full, PATH_MAX) == 0;
     linux_root_adopt(p, w->root);                                     /* "/" is the Linux tree's top for a Linux program started from a native one, the real root for a native program */
     if (whole && abi == ABI_LINUX) {                                  /* a Linux program's /proc/<pid>/exe is the canonical path, as on Linux (the dynamic linker takes $ORIGIN from it) */
@@ -507,7 +507,7 @@ static int exec_file(Process *p, const char *path, char *const argv[], char *con
             kfree(canon);
         }
     }
-    strlcpy(p->exe, whole ? full : path, sizeof p->exe);
+    process_set_exe(p, whole ? full : path);                          /* (whole: up to PATH_MAX, process.c) */
     kfree(full);
     p->arg_start = a_start;
     p->arg_end = a_end;

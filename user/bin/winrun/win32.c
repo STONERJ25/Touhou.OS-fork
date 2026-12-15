@@ -90,6 +90,7 @@ typedef struct TebExtra {
     struct Obj *self; uint8_t *next; int detached; void *seh_top;      /* W4: detached (modules.c), seh_top (seh.c) */
     uint64_t alt[2];                            /* windows-console: the alternate signal stack (seh.c) */
     int crt_errno; uint32_t crt_doserrno;       /* windows-proc: msvcrt's errno and _doserrno of this thread (msvcrt.c) */
+    uint64_t cxx[8];                            /* windows-cxx: the C++ runtime's per-thread state (cxx.c: the catch blocks that run, the terminate handler) */
 } TebExtra;
 #define EXTRA(teb) ((TebExtra *)((teb) + TEB_SIZE))
 static uint8_t g_teb[TEB_SIZE + 4096] __attribute__((aligned(4096)));
@@ -148,6 +149,7 @@ uint64_t *win32_alt_stack(void) { return EXTRA(cur_teb())->alt; }
 uint32_t *win32_last_error(void) { return (uint32_t *)(cur_teb() + TEB_LAST_ERROR); }
 int *win32_crt_errno(void) { return &EXTRA(cur_teb())->crt_errno; }
 uint32_t *win32_crt_doserrno(void) { return &EXTRA(cur_teb())->crt_doserrno; }
+void *win32_cxx_thread(void) { return EXTRA(cur_teb())->cxx; }
 static void wake_all(void) { if (g_waiters) pthread_cond_broadcast(&g_cond); }
 /* waits on g_cond (g_lock held) until woken or until the absolute CLOCK_REALTIME deadline (NULL: no deadline); 1 when the deadline passed */
 static int wait_until(const struct timespec *deadline) {
@@ -2612,13 +2614,18 @@ const Win32Dll win32_dlls[] = {
     { "user32.dll", user32_exports, NULL, NULL, NULL, NULL },         /* windows-proc: what console programs import of it (console.c) */
     { "ws2_32.dll", ws2_32_exports, NULL, NULL, NULL, NULL },         /* windows-proc: the start of Windows Sockets (console.c) */
     { "crypt32.dll", crypt32_exports, NULL, NULL, NULL, NULL },       /* windows-proc: no certificate store (console.c) */
-    { NULL, NULL, NULL, NULL, NULL, NULL },
+    /* windows-cxx: the C++ runtime (cxx.c, rtti.c); a program that brings Microsoft's copies next to it uses those */
+    { "vcruntime140.dll", cxx_vcruntime_exports, rtti_vcruntime_exports, NULL, NULL, NULL, 1 },
+    { "vcruntime140_1.dll", cxx_vcruntime1_exports, NULL, NULL, NULL, NULL, 1 },
+    { "ucrtbase.dll", cxx_ucrtbase_exports, NULL, NULL, NULL, NULL, 1 },
+    { NULL, NULL, NULL, NULL, NULL, NULL, 0 },
 };
 
 /* windows-console: the API sets. A name like api-ms-win-core-synch-l1-2-0.dll is a contract that Windows resolves to the DLL implementing it, kernel32's
  * functions here (api-ms-win-security-*: advapi32's). The C runtime's own sets (api-ms-win-crt-*) are not built in. */
 const Win32Dll *win32_dll_named(const char *name) {
-    for (const Win32Dll *d = win32_dlls; d->dll; d++) if (!strcasecmp(d->dll, name)) return d;
+    for (const Win32Dll *d = win32_dlls; d->dll; d++)
+        if (!strcasecmp(d->dll, name)) return d->local_first && winrun_dll_is_local(d->dll) ? NULL : d;
     if (!strncasecmp(name, "api-ms-win-core-", 16)) return &win32_dlls[0];
     if (!strncasecmp(name, "api-ms-win-security-", 20)) {
         for (const Win32Dll *d = win32_dlls; d->dll; d++) if (!strcasecmp(d->dll, "advapi32.dll")) return d;
@@ -2627,7 +2634,10 @@ const Win32Dll *win32_dll_named(const char *name) {
 }
 
 void *win32_builtin(const Win32Dll *dll, const char *name) {
-    if (dll->exports == msvcrt_exports) { void *p = winrun_msvcrt_special(name); if (p) return p; }     /* windows-proc: seh.c's handler */
+    if (dll->exports == msvcrt_exports || dll->exports == cxx_vcruntime_exports) {     /* windows-proc: seh.c's handler (vcruntime140 has it too) */
+        void *p = winrun_msvcrt_special(name);
+        if (p) return p;
+    }
     const Win32Export *lists[5] = { dll->exports, dll->more, dll->more2, dll->more3, dll->more4 };
     for (int i = 0; i < 5; i++)
         for (const Win32Export *e = lists[i]; e && e->name; e++) if (!strcmp(e->name, name)) return e->fn;

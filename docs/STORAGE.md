@@ -49,12 +49,20 @@ partition name has room for the full text. The mount policy accepts both spellin
    mounts by hand: `mount -t fat32 -o userdirs /dev/sdb2 /HumanVillage`.
 6. Writes to a device happen only through (a) a FAT volume that was selected by the policy or by `mount`, and (b) root
    writing `/dev/<disk>` by hand. Nothing else in the kernel writes to a block device.
-7. **Which volume wins when several are labelled HUMANVILLAGE: the first one found.** Internal disks are looked at at boot, before the
-   USB bus has even been enumerated, so an internal HUMANVILLAGE volume (a virtio disk in QEMU, a SATA or NVMe partition) is mounted
-   and a stick's is left alone with a log line (`sdb2 holds a HUMANVILLAGE volume too (partition label), but /HumanVillage already lives on
-   /dev/vda2: the first one found wins, this one is left alone`). Without an internal one the first stick to become ready wins, and the
-   second stick's volume is ignored the same way. Within one pass, a GPT partition *name* beats a FAT volume *label*, and device order
-   decides between equals.
+7. **Which volume wins when several are labelled HUMANVILLAGE** (`find_humanvillage`; since 2026-12-15 no longer "the first one found" among the internal disks,
+   the rule F7 of the review of 2026-12-08 gave OUTSIDEWORLD: SATA is probed before NVMe, so a second disk's lookalike won on a machine like the Dell).
+   An internal partition (virtio, SATA, NVMe) that `blk.rw=` on the command line names by its own GPT GUID is used, and every other one is left alone with a line
+   (`ignoring the HUMANVILLAGE volume on vda1 (partition GUID ...): blk.rw= on the command line names another one`); the Dell's command line names its
+   HUMANVILLAGE partition so (the installer writes it). Without such a name one internal volume is used as before, and of two or more internal ones **none is**:
+   one line names each with its GUID (`2 HUMANVILLAGE volumes: vda1 (...), vdb1 (...). None is used, since another disk could carry a lookalike of the machine's
+   own; blk.rw=GUID on the kernel command line names the one to use. Homes stay in RAM (tmpfs)`), and the homes stay in RAM. Two that `blk.rw=` both names (a
+   copy of a whole disk carries its GUIDs) are both left alone. A partition counts once whether it was found by its GPT name or its FAT label (both are looked at
+   now: the FAT label is read from the boot sector of every FAT-typed partition, as rule 2 allows). **Sticks** keep their rule: a stick's volume is used only when
+   no internal disk holds one, the internal disks are looked at at boot before the USB bus is even enumerated, so an internal one is mounted and a stick's is left
+   alone with a line (`sdb2 holds a HUMANVILLAGE volume too (partition label), but /HumanVillage already lives on /dev/vda2: the first one found wins, this one is
+   left alone`), and without an internal one the first stick to become ready wins and a second stick's is ignored the same way. `blk.rw=` names internal
+   partitions only (`blk.ro` does not cover sticks). Tests: `followups_humanvillage_of_two_neither`, `followups_humanvillage_named_by_blk_rw_on_a_dell`
+   (`tests/case_followups.py`; the stick rule: `usbstor_internal_disk_wins`, `usbstor_two_sticks`).
 8. **A HUMANVILLAGE volume that was not shut down cleanly is gone through before it is mounted** (read-only, no VFS lock held; the section
    "Dirty volumes" below): nothing out of place -> mounted read-write (`fsck=ok` / `fsck=left`), otherwise read-only with the precise reason
    in the log and in `/proc/fatcheck`. `hvforce` on the kernel command line mounts read-write whatever the check says (dangerous);
@@ -682,6 +690,11 @@ by the kernel were also mounted read-only with Linux's vfat driver and compared 
 
 `python tests/run_all.py usbstor` runs the tests of HUMANVILLAGE on a USB stick (`tests/case_usbstorage.py`, listed in USB.md): automount
 before the first session, persistence over two boots, hot-plug, the first-found rule, time stamps, the kernel log on the stick.
+
+`python tests/run_all.py followups_humanvillage` (`tests/case_followups.py`): of two internal HUMANVILLAGE volumes neither is used and neither disk is written,
+and the one `blk.rw=` names is (two virtio disks; and the Dell's command line, `blk.ro blk.rw=GUID`, with the named partition on an NVMe drive and a lookalike on
+a disk probed before it). `followups_mkoutside_names_a_second_candidate`: mkoutside's note about a second OUTSIDEWORLD candidate, and the kernel's line at the
+next start that names the same two.
 
 `python tests/run_all.py storage` (about five minutes) - see `tests/case_storage.py`. `/ScarletDevilMansion/bin/fstest` (user/bin/fstest.c) is a
 system-call level checker that the tests run inside the guest (errno values, open-then-unlink, renames over files and

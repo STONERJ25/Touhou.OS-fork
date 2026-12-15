@@ -63,6 +63,11 @@ struct BrResult;
 bool brs_module_refused(BrScript *s, const char *url, const struct BrResult *r, const char *headers, char *why, size_t cap);
 /* A page's fetch() or XMLHttpRequest that the loader finished (BR_F_FETCH): its preflight's next step, or the answer for the page. */
 void brs_net_done(BrScript *s, uint32_t id);
+/* The page's WebSocket events that came (websocket.c): open, message, closing, close, in order, at most BRW_EVENTS_PER_TURN a turn */
+void brs_ws_pump(BrScript *s);
+/* For the tests (browsertool's `wsopen`): what N.wsOpen's C checks make of what a page that rewrote the prelude could hand them:
+ * "started" or "refused: why" (malloc'd); a started connection runs as the page's. */
+char *brs_ws_test(BrScript *s, const char *url, const char *protocols);
 
 /* Timers and animation frames: runs the ones that are due; returns the milliseconds until the next one (-1: none). */
 int brs_run_timers(BrScript *s, uint64_t now_ms);

@@ -63,6 +63,7 @@ struct BrScript {
     struct BrsMutation *muts;        /* the engine's mutation records, kept until its call has returned (review F2) */
     int nmuts, cap_muts;
     bool muts_dropped;
+    bool ws_used;                    /* the page opened a WebSocket (websocket.c): its connections close when it goes */
 };
 
 typedef struct BrsMutation { int kind; WebNode *target, *added, *removed, *prev, *next; char *attr, *old; } BrsMutation;
@@ -90,6 +91,14 @@ uint32_t brs_net_start(BrScript *s, const char *method, const char *url, const c
                        int credentials, char *err, size_t errcap);
 void brs_net_cancel(BrScript *s, uint32_t key);
 void brs_net_free_all(BrScript *s);
+
+/* websocket.c: the page's WebSockets (the checks that protect other sites and the browser, then wsconn.c). err says why a call was
+ * refused, starting with the DOMException's name when it is one ("SyntaxError: ...", "SecurityError: ...", "InvalidAccessError: ..."). */
+uint32_t brs_ws_open(BrScript *s, const char *url, const char *protocols, char *err, size_t cap);
+int  brs_ws_send(BrScript *s, uint32_t id, bool text, const void *data, size_t n);   /* 0 queued, 1 not (closing), -1 the page's buffer is full */
+bool brs_ws_close(BrScript *s, uint32_t id, int code, const char *reason, char *err, size_t cap);   /* code 0: none; < 0: fail (CONNECTING) */
+double brs_ws_buffered(BrScript *s, uint32_t id);
+void brs_ws_free_all(BrScript *s);
 
 /* modules.c: <script type=module> */
 void brs_module_script(BrScript *s, WebNode *el, const char *source, size_t len, bool inline_text);  /* parser-inserted */

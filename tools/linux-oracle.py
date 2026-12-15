@@ -107,7 +107,8 @@ HOSTED_PROGRAMS.update({                            # the Linux view of /proc as
 HOSTED_PROGRAMS.update({"vfs_edges": ([], {}), "vfs_rootdir": ([], {}), "pio_threads": ([], {}), "path_long": ([], {})})     # O_CREAT|O_EXCL over a link, link(2)'s errors, getdents of /,
                                                     # pread/pwrite from threads and O_APPEND from two descriptors (tests/case_vfs_conformance.py)
 HOSTED_PROGRAMS.update({"cred_probe": ([], {})})    # the credential calls, a set-user-ID program (tests/case_linux_privileges.py)
-ROOT_ONLY = {"cred_probe"}                          # run only when the oracle runs as root (python tools/wslcap.py --user root -- ...): a user's run keeps the stored file
+HOSTED_PROGRAMS.update({"kill_perm": ([], {}), "groups_probe": ([], {})})      # kill's permission, setgroups beyond 16 (tests/case_followups_linux.py)
+ROOT_ONLY = {"cred_probe", "kill_perm", "groups_probe"}   # run only when the oracle runs as root (python tools/wslcap.py --user root -- ...): a user's run keeps the stored file
 
 # How a hosted program is built when it is not simply `gcc -static NAME.c`: name -> (source file, flags). gcc's default is a dynamic position-independent executable.
 RECIPES = {

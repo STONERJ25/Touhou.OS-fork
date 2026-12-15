@@ -187,28 +187,36 @@ static long target_of(const Process *caller, int pid, Process **out) {
     return 0;
 }
 
+/* (Both run the lookup and the use of the target in one stretch under Giant: a Process has no reference count, and another process may be reaped between a
+ * lookup and a later use; prlimit64 then wrote its 16 bytes into freed memory. review-linux-abi, 2026-12-15, finding 15.) */
 long rlimit_get(const Process *caller, int pid, int res, struct grlimit *out) {
     if (res < 0 || res >= RLIM_NLIMITS) return -EINVAL;
     Process *t;
+    u64 f = irq_save();
     long rc = target_of(caller, pid, &t);
-    if (rc) return rc;
-    out->cur = t->rlim.cur[res];
-    out->max = t->rlim.max[res];
-    return 0;
+    if (!rc) {
+        out->cur = t->rlim.cur[res];
+        out->max = t->rlim.max[res];
+    }
+    irq_restore(f);
+    return rc;
 }
 
 long rlimit_set(Process *caller, int pid, int res, const struct grlimit *nw) {
     if (res < 0 || res >= RLIM_NLIMITS) return -EINVAL;
     if (nw->cur > nw->max) return -EINVAL;                      /* the soft limit above the hard one */
     Process *t;
+    u64 f = irq_save();
     long rc = target_of(caller, pid, &t);
-    if (rc) return rc;
     bool root = caller->cred.uid == 0;
-    if (nw->max > t->rlim.max[res] && !root) return -EPERM;     /* only root raises a hard limit */
-    if (res == RLIMIT_NOFILE && nw->max > FD_HARD_MAX) return -EPERM;   /* no descriptor table is longer than FD_HARD_MAX slots: not even root can have more */
-    t->rlim.cur[res] = nw->cur;
-    t->rlim.max[res] = nw->max;
-    return 0;
+    if (!rc && nw->max > t->rlim.max[res] && !root) rc = -EPERM;     /* only root raises a hard limit */
+    if (!rc && res == RLIMIT_NOFILE && nw->max > FD_HARD_MAX) rc = -EPERM;   /* no descriptor table is longer than FD_HARD_MAX slots: not even root can have more */
+    if (!rc) {
+        t->rlim.cur[res] = nw->cur;
+        t->rlim.max[res] = nw->max;
+    }
+    irq_restore(f);
+    return rc;
 }
 
 static long sys_getrlimit(TrapFrame *tf) {

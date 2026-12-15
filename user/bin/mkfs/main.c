@@ -254,6 +254,82 @@ static void guid_text(const uint8_t g[16], char *out) {
              g[10], g[11], g[12], g[13], g[14], g[15]);
 }
 
+/* The entry of PART in the GPT of its disk (read, never written): 0 with E filled in, -1 when the disk has no GPT, -2 when no entry starts where PART does. */
+static int gpt_entry(const Row *part, uint8_t e[128]) {
+    char path[48];
+    snprintf(path, sizeof path, "/dev/%s", part->parent);
+    Row *disk = row(part->parent);
+    unsigned ss = disk ? disk->ss : 512;
+    int fd = open(path, O_RDONLY), rc = -1;
+    uint8_t hdr[512];
+    if (fd >= 0 && ss >= 512 && ss <= 4096 && !read_at(fd, ss, hdr, sizeof hdr) && !memcmp(hdr, "EFI PART", 8)) {
+        rc = -2;
+        uint64_t lba = 0;
+        for (int i = 0; i < 8; i++) lba |= (uint64_t)hdr[72 + i] << (8 * i);
+        uint32_t n = hdr[80] | hdr[81] << 8 | hdr[82] << 16 | (uint32_t)hdr[83] << 24, esz = hdr[84] | hdr[85] << 8 | hdr[86] << 16 | (uint32_t)hdr[87] << 24;
+        for (uint32_t i = 0; i < n && i < 1024 && esz >= 128 && esz <= 4096 && rc; i++) {
+            if (read_at(fd, lba * ss + (uint64_t)i * esz, e, 128)) break;
+            uint64_t first = 0;
+            for (int k = 0; k < 8; k++) first |= (uint64_t)e[32 + k] << (8 * k);
+            if (first == part->start) rc = 0;
+        }
+    }
+    if (fd >= 0) close(fd);
+    return rc;
+}
+
+static void guid_lower(char *g) {
+    for (char *c = g; *c; c++) if (*c >= 'A' && *c <= 'F') *c = (char)(*c - 'A' + 'a');      /* (as the kernel's log writes it) */
+}
+
+/* Does the superblock SB (the 1024 bytes at byte 1024) make an ext4 volume labelled OUTSIDEWORLD, by the kernel's own reading (ext4_probe_super and flavour_of in
+ * kernel/fs/ext4_core.c: ext4 once a feature beyond ext3's is on; the label compared exactly)? */
+static bool sb_is_outside(const uint8_t *sb) {
+    uint32_t rev = sb[0x4C] | sb[0x4D] << 8 | sb[0x4E] << 16 | (uint32_t)sb[0x4F] << 24;
+    uint32_t incompat = sb[0x60] | sb[0x61] << 8 | sb[0x62] << 16 | (uint32_t)sb[0x63] << 24, ro = sb[0x64] | sb[0x65] << 8 | sb[0x66] << 16 | (uint32_t)sb[0x67] << 24;
+    if (sb[0x38] != 0x53 || sb[0x39] != 0xEF || rev != 1 || (incompat & 0x8)) return false;           /* (0x8: an external journal is no filesystem) */
+    if (!(incompat & ~(0x2u | 0x4u | 0x10u)) && !(ro & ~0x7u)) return false;                         /* ext2 or ext3 */
+    char label[17] = "";
+    memcpy(label, sb + 0x78, 16);
+    return !strcmp(label, OW_NAME);
+}
+
+/* Would the kernel count R as an OUTSIDEWORLD candidate at the next start (kernel/fs/mountpolicy.c, outside_world_candidate and ow_choose)? A partition of an
+ * internal disk, of the type "Linux filesystem data" and named OUTSIDEWORLD in the GPT, holding an ext4 volume labelled OUTSIDEWORLD, that the kernel may write
+ * (one it keeps read-only, blk.ro without blk.rw=, is not counted). The superblock is read from the device now, so a volume made since the start counts too
+ * (/proc/blkfs knows only what the start found). GUID gets the partition's GUID. */
+static bool outside_candidate(const Row *r, char *guid) {
+    if (!strcmp(r->parent, "-") || strcasecmp(r->label, OW_NAME) || r->ro) return false;
+    Row *disk = row(r->parent);
+    uint8_t e[128], sb[1024];
+    if ((disk && !strcmp(disk->driver, "usb-storage")) || gpt_entry(r, e) || memcmp(e, GPT_LINUX_FS, 16)) return false;
+    char path[48];
+    snprintf(path, sizeof path, "/dev/%s", r->name);
+    int fd = open(path, O_RDONLY);
+    bool yes = fd >= 0 && !read_at(fd, 1024, sb, sizeof sb) && sb_is_outside(sb);
+    if (fd >= 0) close(fd);
+    if (yes) {
+        guid_text(e + 16, guid);
+        guid_lower(guid);
+    }
+    return yes;
+}
+
+/* outsideworld= on the running kernel's command line (/proc/cmdline), into OUT; false without one. */
+static bool cmdline_outsideworld(char *out, size_t cap) {
+    char line[1024];
+    FILE *f = fopen("/proc/cmdline", "r");
+    if (!f) return false;
+    bool found = false;
+    if (fgets(line, sizeof line, f))
+        for (char *w = strtok(line, " \t\n"); w && !found; w = strtok(NULL, " \t\n"))
+            if (!strncmp(w, "outsideworld=", 13)) { snprintf(out, cap, "%s", w + 13); found = true; }
+    fclose(f);
+    return found;
+}
+
+static bool g_not_next;                 /* mkoutside: another candidate, and the command line does not name this partition: the next start does not take it */
+
 /* mkoutside: would the kernel take this partition as OUTSIDEWORLD (kernel/fs/mountpolicy.c, outside_world_candidate)? A GPT partition of an internal disk,
  * type "Linux filesystem data", named OUTSIDEWORLD. The partition table is read, never written. 0, or 1 with every reason printed. */
 static int outside_checks(const Row *part) {
@@ -266,37 +342,21 @@ static int outside_checks(const Row *part) {
         refuse("%s is on a USB stick (%s): the kernel takes OUTSIDEWORLD only from an internal disk (virtio, SATA, NVMe)", part->name, disk->name);
         bad = 1;
     }
-    char path[48];
-    snprintf(path, sizeof path, "/dev/%s", part->parent);
-    int fd = open(path, O_RDONLY);
-    uint8_t hdr[512], e[128];
-    unsigned ss = disk ? disk->ss : 512;
-    bool gpt = false, found = false;
-    if (fd >= 0 && ss >= 512 && ss <= 4096 && !read_at(fd, ss, hdr, sizeof hdr) && !memcmp(hdr, "EFI PART", 8)) {
-        gpt = true;
-        uint64_t lba = 0;
-        for (int i = 0; i < 8; i++) lba |= (uint64_t)hdr[72 + i] << (8 * i);
-        uint32_t n = hdr[80] | hdr[81] << 8 | hdr[82] << 16 | (uint32_t)hdr[83] << 24, esz = hdr[84] | hdr[85] << 8 | hdr[86] << 16 | (uint32_t)hdr[87] << 24;
-        for (uint32_t i = 0; i < n && i < 1024 && esz >= 128 && esz <= 4096 && !found; i++) {
-            if (read_at(fd, lba * ss + (uint64_t)i * esz, e, sizeof e)) break;
-            uint64_t first = 0;
-            for (int k = 0; k < 8; k++) first |= (uint64_t)e[32 + k] << (8 * k);
-            if (first != part->start) continue;
-            found = true;
-            guid_text(e + 16, g_part_guid);
-            for (char *c = g_part_guid; *c; c++) if (*c >= 'A' && *c <= 'F') *c = (char)(*c - 'A' + 'a');      /* (as the kernel's log writes it) */
-            if (memcmp(e, GPT_LINUX_FS, 16)) {
-                char t[40];
-                guid_text(e, t);
-                refuse("%s has the partition type %s: the kernel takes OUTSIDEWORLD only from a partition of the type \"Linux filesystem data\" "
-                       "(0FC63DAF-8483-4772-8E79-3D69D8477DE4)", part->name, t);
-                bad = 1;
-            }
+    uint8_t e[128];
+    int ge = gpt_entry(part, e);
+    if (!ge) {
+        guid_text(e + 16, g_part_guid);
+        guid_lower(g_part_guid);
+        if (memcmp(e, GPT_LINUX_FS, 16)) {
+            char t[40];
+            guid_text(e, t);
+            refuse("%s has the partition type %s: the kernel takes OUTSIDEWORLD only from a partition of the type \"Linux filesystem data\" "
+                   "(0FC63DAF-8483-4772-8E79-3D69D8477DE4)", part->name, t);
+            bad = 1;
         }
     }
-    if (fd >= 0) close(fd);
-    if (!gpt) { refuse("%s is not on a disk with a GPT partition table (%s): the kernel takes OUTSIDEWORLD only from a GPT partition", part->name, part->parent); bad = 1; }
-    else if (!found) { refuse("%s: its entry was not found in %s's GPT", part->name, part->parent); bad = 1; }
+    if (ge == -1) { refuse("%s is not on a disk with a GPT partition table (%s): the kernel takes OUTSIDEWORLD only from a GPT partition", part->name, part->parent); bad = 1; }
+    else if (ge == -2) { refuse("%s: its entry was not found in %s's GPT", part->name, part->parent); bad = 1; }
     if (strcasecmp(part->label, OW_NAME)) {
         refuse("%s is named '%s' in the GPT: the kernel takes OUTSIDEWORLD only from a partition named OUTSIDEWORLD", part->name, strcmp(part->label, "-") ? part->label : "");
         bad = 1;
@@ -306,13 +366,26 @@ static int outside_checks(const Row *part) {
                "(docs/UNIFIED_ROOT.md)");
         return 1;
     }
-    FILE *f = fopen("/proc/blkfs", "r");                        /* another OUTSIDEWORLD volume: the kernel would keep using the first one it finds */
-    if (f) {
-        char line[160], name[48], fs[16], label[64];
-        while (fgets(line, sizeof line, f))
-            if (sscanf(line, "%47s %15s %63s", name, fs, label) == 3 && strcmp(name, part->name) && !strcasecmp(label, OW_NAME))
-                say("note: %s holds an ext4 volume labelled OUTSIDEWORLD already; the kernel uses the first one it finds and names the second in its log", name);
-        fclose(f);
+    /* Another candidate: of two the kernel takes neither (docs/UNIFIED_ROOT.md, "State: after the review of phase 4", F7), unless outsideworld= on its command
+     * line names the one to use. This is said before anything is written, so that whoever runs it knows what the next start will do and what to type. */
+    char named[64] = "", og[40];
+    bool has_named = cmdline_outsideworld(named, sizeof named), names_this = has_named && !strcasecmp(named, g_part_guid);
+    for (int i = 0; i < g_nrows; i++) {
+        const Row *r = &g_rows[i];
+        if (!strcmp(r->name, part->name) || !outside_candidate(r, og)) continue;
+        if (names_this)
+            say("note: /dev/%s (partition GUID %s) holds an OUTSIDEWORLD volume too; outsideworld=%s on the kernel command line names this partition, so the "
+                "kernel takes this one and leaves that one alone", r->name, og, g_part_guid);
+        else if (has_named && !strcasecmp(named, og)) {
+            say("note: outsideworld=%s on the kernel command line names /dev/%s, which holds an OUTSIDEWORLD volume already: the kernel keeps taking that one, not "
+                "this; outsideworld=%s (cmdline.txt on the EFI partition) takes this one instead", og, r->name, g_part_guid);
+            g_not_next = true;
+        } else {
+            say("note: /dev/%s (partition GUID %s) holds an OUTSIDEWORLD volume already: with a second one on %s the kernel would take neither at the next start (of "
+                "two candidates it uses none, docs/UNIFIED_ROOT.md); put outsideworld=%s on the kernel command line (cmdline.txt on the EFI partition) to use this "
+                "one, or outsideworld=%s to keep that one", r->name, og, part->name, g_part_guid, og);
+            g_not_next = true;
+        }
     }
     return 0;
 }
@@ -614,6 +687,11 @@ int main(int argc, char **argv) {
     say("done in %.1f s: %llu KiB written; %llu blocks and %llu inodes free%s", dt, (unsigned long long)(p.kbytes_written / 1024),
         (unsigned long long)p.free_blocks, (unsigned long long)p.free_inodes,
         d.block ? " (mount -t ext4 -o rw to use it; lsblk names it after the next start)" : "");
+#if !HOST
+    if (outside && g_not_next) say("the kernel does not take the volume on %s at the next start unless outsideworld= on its command line names it (the note "
+                                   "above)", d.path);
+    else
+#endif
     if (outside) say("the kernel takes the OUTSIDEWORLD volume on %s at the next start (docs/UNIFIED_ROOT.md, phase 4)", d.path);
     close(d.fd);
     mk4_free(&p);

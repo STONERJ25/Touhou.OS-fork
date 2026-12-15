@@ -204,6 +204,13 @@ page can use. How the engine is embedded there (`user/bin/browser/script.c`, `do
   work on Hatate's tree. Inline handlers (`onclick="..."`) are compiled with `new Function` and `with` scopes, as the HTML standard's handler
   scope (element, form, document) asks.
 * `Date` gets the wall clock and the local zone through `JSHostHooks.now_ms` and `tz_offset_min` (`localtime_r`'s `tm_gmtoff`).
+* **WebSocket** (2026-12-15, branch `agent/browser-ws`; docs/BROWSER.md "WebSocket"): the prelude's `WebSocket`, `MessageEvent` and
+  `CloseEvent` keep a socket's state in a `WeakMap` (a page cannot reach it through the object), call four natives (`N.wsOpen`,
+  `N.wsSend`, `N.wsClose`, `N.wsBuffered`) and get the events from C through `api.wsEvent` (open, message, closing, close), each in an
+  entry of its own under the page's budget. A text message is made with `js_string` from UTF-8 that libhttp checked; a binary one with
+  `js_new_array_buffer` (wrapped in a `Blob` when `binaryType` says so); `send` hands C a string (`js_to_utf8`: a lone surrogate becomes
+  U+FFFD, the USVString conversion WebIDL asks for) or an `ArrayBuffer` with an offset and a length (a view's bytes are not copied in
+  JavaScript first). A message the page's 64 MiB heap cannot take is dropped with a line in the log. Kosuzu needed no change.
 
 ## Embedding
 

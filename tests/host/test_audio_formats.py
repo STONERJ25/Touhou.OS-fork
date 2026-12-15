@@ -37,7 +37,7 @@ import flacenc as fe  # noqa: E402
 TOOL = ROOT / "build" / "host-audio" / "audiotool"
 WORK = ROOT / "build" / "audio-tests"
 SRC = ROOT / "user/lib/audio/src"
-SOURCES = [ROOT / "tests/host/audiotool.c", SRC / "afile.c", SRC / "wavext.c", SRC / "aiff.c", SRC / "au.c", SRC / "flac.c"]
+SOURCES = [ROOT / "tests/host/audiotool.c", SRC / "afile.c", SRC / "wavext.c", SRC / "aiff.c", SRC / "au.c", SRC / "flac.c", SRC / "mp3.c"]
 HEADERS = [ROOT / "user/lib/audio/include/afile.h", ROOT / "user/lib/audio/include/flac.h", SRC / "afile_priv.h", ROOT / "shared/audio_abi.h"]
 HAVE_GCC = shutil.which("gcc") is not None
 ENV = dict(os.environ, ASAN_OPTIONS="detect_leaks=1:abort_on_error=0:exitcode=77", UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1")
@@ -766,7 +766,7 @@ class JukeboxScan(unittest.TestCase):
             (Path(t) / "empty").mkdir()
             got, n = self.scan(t)
             names = ["Album One/01.flac", "Album One/02.flac", "Album Two/Disc 1/a.wav", "Album Two/Disc 2/deep.wav", "B-top.wav", "D.FLAC", "Zed/L1/L2/ok3.flac", "Zed/L1/z.snd",
-                     "a-top.flac", "e.mod", "f.tms", "g.AIFF", "h.au", "i.aifc", "j.fla", "k.wave", "l.aif"]         # byte order, a folder where its name falls; the music files only
+                     "a-top.flac", "e.mod", "f.tms", "g.AIFF", "h.au", "i.aifc", "j.fla", "k.wave", "l.aif", "m.mp3"]   # byte order, a folder where its name falls; the music files only
             self.assertEqual(got, [f"{t}/{x}" for x in names])
             self.assertEqual(n, len(names))
 

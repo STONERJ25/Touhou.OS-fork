@@ -2,7 +2,8 @@
 
 The first TouhouOS web browser: a Kappa window around the Hatate engine (`user/lib/web`), libhttp and libtls for the network, libttf for
 text (Gensokyo Sans) and libimg for pictures. Phase 1 (pages without JavaScript) was written on the branch `agent/browser`; **phase 2 runs
-the pages' scripts with Kosuzu** (`user/lib/js`), branch `agent/browser-js` (2026-12-01): see "Scripts" below.
+the pages' scripts with Kosuzu** (`user/lib/js`), branch `agent/browser-js` (2026-12-01): see "Scripts" below. **WebSocket** (RFC 6455
+in libhttp, the WHATWG API in the browser) came on branch `agent/browser-ws` (2026-12-15): see "WebSocket".
 
 **Why Kyouko.** Kyouko Kasodani is the yamabiko, the mountain echo: she shouts into the valley and an answer comes back, which is what a
 browser does with a URL. The pieces around her keep their names: Hatate (the engine) looks at the page through her camera, Kosuzu (the
@@ -26,7 +27,7 @@ file, `/ScarletDevilMansion/share/fonts/GensokyoSans-Regular.ttf`.
 | Area | Done |
 |------|------|
 | Addresses | `http://`, `https://`, `file://` and plain paths (`/x`, `./x`, `~/x`; a folder is shown as an index), `data:`, `about:home`, `about:browser`, `about:blank`; text typed without a scheme becomes `https://` (names with a dot) or `http://` (localhost, addresses, plain names) |
-| Network | libhttp on worker threads (4 at once, main page first): redirects (10), chunked and gzip/deflate bodies, the response's charset; the page is parsed while it arrives; `https` through libtls with the certificate checked against `$SSL_CERT_FILE` or `/Hakurei/etc/ssl/cacert.pem`: a refusal is an error page with the library's sentence and **no "continue anyway"** |
+| Network | libhttp on worker threads (4 at once, main page first): redirects (10), chunked and gzip/deflate bodies, the response's charset; the page is parsed while it arrives; `https` through libtls with the certificate checked against `$SSL_CERT_FILE` or `/Hakurei/etc/ssl/cacert.pem`: a refusal is an error page with the library's sentence and **no "continue anyway"**; a page's WebSockets (`ws:`, `wss:`) on threads of their own |
 | Painting | the whole display list: rectangles and rounded corners, borders (solid, dotted, dashed, double, groove, ridge, inset, outset, joined along the diagonal, rounded), text in Gensokyo Sans with kerning and sub-pixel positions, pictures (copied, enlarged bilinearly, shrunk with an area average), clips, opacity, scroll boxes with scroll bars, shadows, ellipses, and the form controls drawn from their item data; at hi-dpi the page is drawn at the screen's resolution (no enlarging) |
 | Interaction | hover and cursor shapes, links, text selection by drag, double click (word) and triple click (paragraph), copy to the Fairies clipboard (1000 bytes: the protocol's limit), find in page, scrolling by wheel, arrows, PageUp/Down, Home/End, Space, scroll bar; scroll boxes scroll under the wheel |
 | Forms | text fields and text areas (typing, caret, selection with the keyboard, Ctrl+A/C/X/V, maxlength, password bullets), check boxes, radio buttons, selects (a list drawn over the page), buttons, Tab and Shift+Tab, Enter submits; `method=get` forms navigate to the query URL |
@@ -49,6 +50,7 @@ file, `/ScarletDevilMansion/share/fonts/GensokyoSans-Regular.ttf`.
  script.c, domapi.c, dom_prelude.h  a page's Kosuzu runtime and the DOM binding
  net.c     fetch and XMLHttpRequest over the loader, the CORS rules      storage.c  localStorage and sessionStorage
  modules.c <script type=module>: the graph fetched, then linked through Kosuzu's load_module hook; import maps
+ websocket.c  a page's WebSockets: the checks, the events      wsconn.c  the connections, a thread each, over libhttp's httpws.h
 ```
 
 Nothing in the core includes the toolkit: `tests/host/browsertool.c` runs whole sessions (open, click, type, find, copy, screenshot) on the
@@ -71,6 +73,9 @@ host, and the QEMU tests only have to prove the window code and the real machine
 | `user/bin/browser/net.c` | the requests of a page's scripts: the request modes, the same-origin rule, CORS (preflights, the check of the answer, the exposed headers), handing answers back |
 | `user/bin/browser/storage.c` | the localStorage and sessionStorage areas: items, the quota, the files in `~/.config/kyouko/storage` |
 | `user/bin/browser/modules.c` | script modules: the module sources, the scan for imports, the import map, the jobs in order, the hooks Kosuzu calls |
+| `user/bin/browser/websocket.c` | a page's WebSockets: the checks made in C (URL, mixed content, subprotocols, close code and reason), the events handed to the prelude |
+| `user/bin/browser/wsconn.{h,c}` | `BrWsHub`: the WebSocket connections, a thread each, their command queues, the events in order, the page's budget, bufferedAmount |
+| `user/lib/http/include/httpws.h`, `user/lib/http/src/ws.c` | libhttp's WebSocket client (RFC 6455): see "WebSocket" |
 | `initrd/.../patchouli/1/browser.pw` | the manual page |
 | `tests/host/browsertool.c`, `tests/host/test_browser.py`, `tests/host/test_browser_js.py`, `tests/host/test_browser_net.py`, `tests/host/test_browser_nav.py`, `tests/host/test_browser_modules.py`, `tests/browser/` | host tests and their fixtures (`js-*.html`: the script test pages) |
 | `tests/case_browser.py` | QEMU tests |
@@ -110,8 +115,8 @@ its own** whose global object is the page's `window`; it lives exactly as long a
 | Events | `addEventListener`/`removeEventListener` (capture, `once`, `passive`), `dispatchEvent`, capture, target and bubble phases through the document to the window, `stopPropagation`, `stopImmediatePropagation`, `preventDefault`, `on...` properties and `on...="..."` attributes (compiled with the element, its form and the document in scope; `return false` cancels), `Event`, `CustomEvent`, `MouseEvent`, `KeyboardEvent`, `InputEvent`, `FocusEvent`, `SubmitEvent` |
 | Events the browser fires | `mousedown`, `mouseup`, `click` (a link, a submission or a check box only acts when no handler prevented it; a check box changes before its click event and back when it is cancelled), `dblclick`, `keydown` (the default action, typing or scrolling, only when not prevented), `keyup`, `input` (typing, check boxes, selects), `change` (a field that changed when it loses the focus, check boxes, selects), `focus`, `blur`, `submit` (cancelled: no navigation), `DOMContentLoaded` (document), `load` (window; `<body onload>`), `readystatechange` |
 | Window | `setTimeout`/`setInterval` (with arguments, strings as code), `clearTimeout`/`clearInterval`, `requestAnimationFrame` (callbacks every 16 ms with a timestamp), `cancelAnimationFrame`, `requestIdleCallback`, `queueMicrotask`, `alert` and `confirm` (dialogs titled by the page's origin, their text cut at 20 lines; their last button stops the page's dialogs), `console` (log, info, warn, error, assert, count, time, group: `%s %d %o` formats), `location` and `history` (see "Navigation from scripts"), `navigator`, `performance.now()`, `innerWidth`/`innerHeight`, `scrollX`/`scrollY`, `scrollTo`/`scrollBy`, `matchMedia` (widths and heights), `getComputedStyle`, `atob`/`btoa`, `URL` and `URLSearchParams`, `MutationObserver` (child lists, attributes with their old values and filters, character data, subtrees; the records are kept in C and handed over after the change, at the end of the script that made it; changes made while the page is still being parsed are not reported, because the engine reports mutations only once the parse is over) |
-| Network and storage | `fetch`, `XMLHttpRequest`, `Headers`, `Request`, `Response`, `AbortController`, `FormData`, `Blob`, `File`, `FileList`, `input.files`, `TextEncoder`/`TextDecoder`, cookies, `localStorage`, `sessionStorage`: see "Network and storage" below |
-| Not in this round | `WebSocket`, `EventSource`, `URL.createObjectURL` (blob: URLs), IndexedDB, workers, canvas, `prompt` (it logs and answers null), shadow DOM and custom elements, live collections (`children`, `getElementsBy...` return snapshots) |
+| Network and storage | `fetch`, `XMLHttpRequest`, `Headers`, `Request`, `Response`, `AbortController`, `FormData`, `Blob`, `File`, `FileList`, `input.files`, `TextEncoder`/`TextDecoder`, cookies, `localStorage`, `sessionStorage`: see "Network and storage" below; `WebSocket`, `MessageEvent`, `CloseEvent`: see "WebSocket" |
+| Not in this round | `EventSource`, `URL.createObjectURL` (blob: URLs), IndexedDB, workers, canvas, `prompt` (it logs and answers null), shadow DOM and custom elements, live collections (`children`, `getElementsBy...` return snapshots) |
 
 ## Navigation from scripts
 
@@ -253,7 +258,7 @@ multipart bytes, names and file names with `"`, CR and LF as `%22`, `%0D`, `%0A`
 a script asks, and a form reads it when it is sent; a file is at most 32 MiB. A script's `input.click()` opens the dialog only within 5 s
 of a click or key of the person (HTML's "transient activation"): a page cannot pop it up by itself.
 
-Not done: `WebSocket`, `EventSource`, `URL.createObjectURL`, streaming bodies (`response.body`, `Blob.stream`), the CORS preflight cache,
+Not done: `EventSource`, `URL.createObjectURL`, streaming bodies (`response.body`, `Blob.stream`), the CORS preflight cache,
 the CORS check at every hop of a request that starts cross-origin (the final answer is checked) and the `Origin: null` of a redirect chain
 that leaves and comes back, a refused redirect is still requested once (libhttp follows it before the check), `storage` events (there is one
 window), IndexedDB, the file input's look (it is drawn as the engine draws it, without the chosen name), several files at once (`multiple`),
@@ -266,7 +271,93 @@ SameSite (a link from another site takes Strict cookies along); a form that post
 on the host, 21 to 36 ms in QEMU; 1000 more appended in 10 ms and the 2000 laid out and painted in 104 ms (host). Starting a page's
 runtime (realm and prelude) is part of every HTML page's load. The stripped `browser` is 2.22 MB (1.17 MB before: Kosuzu is linked in), the
 gzip'd `initrd.img` about 0.3 MiB larger; with the network round (fetch, XHR, cookies, storage) 2,270,168 bytes; with the 2026-12-08 round
-(navigation, modules, the cookie file, uploads) 2,315,224 bytes; with the security round (agent/browser-fixes) 2,331,608 bytes.
+(navigation, modules, the cookie file, uploads) 2,315,224 bytes; with the security round (agent/browser-fixes) 2,331,608 bytes; with
+WebSocket (agent/browser-ws) 2,372,568 bytes (+40 KB: libhttp's client 23 KB of it, the browser's two files 10 KB, the prelude's class 7 KB).
+
+## WebSocket
+
+Branch `agent/browser-ws` (2026-12-15). Written from RFC 6455 (the protocol), the WHATWG WebSockets standard (the API) and RFC 6265bis
+(the handshake's cookies); no other engine's or library's code. Two halves: **libhttp's client** (`user/lib/http/include/httpws.h`,
+`src/ws.c`), which any program can use, and **the browser's API** (the prelude's `WebSocket`, `websocket.c`, `wsconn.c`).
+
+**The protocol** (libhttp). The opening handshake over `ws:` and `wss:` (libtls, the certificate checked as `http_get` checks it, ALPN
+`http/1.1`): `GET` with `Host`, `Upgrade: websocket`, `Connection: Upgrade`, `Sec-WebSocket-Key` (16 random bytes of the kernel's
+generator in base64), `Sec-WebSocket-Version: 13`, `Origin`, `Sec-WebSocket-Protocol` and the caller's lines (checked as `http_get` checks
+its own). The answer is read by libhttp's response parser (a 101 is a final answer without a body; what follows it is already frames) and
+checked as RFC 6455 4.1 says: status 101 (anything else, a redirect too, fails: the WHATWG standard fetches with redirect mode "error"),
+`Upgrade: websocket`, `Connection` naming `Upgrade`, `Sec-WebSocket-Accept` once and equal to base64(SHA-1(key + the GUID)) (SHA-1 is
+written in `ws.c` from FIPS 180-4: it serves this check only), no `Sec-WebSocket-Extensions` (none is offered), and a subprotocol only one
+that was offered (the browser also asks, as the WHATWG standard does, that one be chosen when some were offered). **Frames**: every frame
+of the client is masked with a fresh key (four bytes of a 64-byte pool drawn from the kernel), lengths in their shortest form; a message
+longer than 64 KiB goes in fragments of 64 KiB, so that a pong or a Close can go between them; control frames wait for the frame being
+written, never more. **What a client must refuse** fails the connection with the code RFC 6455 7.4.1 names, after one try at a Close frame
+with it: **1002** for an RSV bit, an unknown opcode, a masked frame from the server, a fragmented control frame or one past 125 bytes, a
+continuation without a message or a new message inside one, a length not in its shortest form or with the top bit set, a Close frame of
+one byte or with a code that may not be sent (below 1000, 1004 to 1006, 1015 to 2999, 5000 and above); **1007** for a text message or
+a close reason that is not UTF-8 (checked as it arrives, across fragments: RFC 3629, no overlong forms, no surrogates, nothing past
+U+10FFFF); **1009** for a message past the limit (seen in the frame's header, before its payload is read). **Ping** is answered with a pong
+of the same data (a pong that has not gone yet is replaced by the newer one, 5.5.3). **Closing**: the side that starts sends a Close (a
+code and a reason, or nothing), the other answers (the client echoes the server's code), the server closes TCP first and the client waits
+for that at most 5 s; the connection is clean when both Close frames went before the end; the close code is the server's (1005: its frame
+had none; 1006: none came). **Timeouts**: the name and the connection (20 s), the handshake from the connection to the end of the answer's
+header in total, TLS included (30 s: a server that trickles its answer a byte at a time is cut there), the closing handshake (5 s); no idle
+timeout (a WebSocket may be silent for hours). **Limits**: a message 16 MiB unless the caller says otherwise, the answer's header 64 KiB.
+
+Three layers, as in `http.h`: the pure pieces (`http_ws_new_key`, `http_ws_accept_of`, `http_ws_request_build`, the answer's checks,
+`http_ws_frame_header`, `http_ws_mask`, `http_ws_close_code_ok`, the incremental `http_ws_utf8`, and `HttpWsParser`, a push parser for
+frames); a connection (`http_ws_open` resolves and connects, blocking with its timeouts; `http_ws_service` does everything after that
+without ever waiting, so a thread polls the socket with descriptors of its own: `http_ws_poll_events`, `http_ws_timeout`, `http_ws_ready`
+for bytes TLS has decrypted already; callbacks `on_open`, `on_message`, `on_closing`, `on_close`, in the order things happen); and blocking
+use (`http_ws_connect`, then `http_ws_wait`). The browser's resolver lock is taken until the event "connecting to", which comes after the
+name lookup.
+
+**The API** (the prelude's `WebSocket`, `MessageEvent`, `CloseEvent`). The constructor resolves the URL against the document's base;
+`http:` and `https:` become `ws:` and `wss:`; another scheme, a fragment, or subprotocols that are not tokens or come twice are a
+`SyntaxError`; an https page cannot open `ws:` (**mixed content**: a `SecurityError` at once, which is what browsers do; the standard's
+Fetch fails such a connection as blockable mixed content instead). `readyState` and the four constants, `url`, `protocol` (the server's
+choice), `extensions` (always ""), `binaryType` ("blob" or "arraybuffer"; other values are ignored), `bufferedAmount` (it grows at once
+with `send` and goes down only when the event loop turns, as the standard says; what is sent after the close stays in it for ever),
+`send` of strings (UTF-8; a lone surrogate as U+FFFD), `Blob`, `ArrayBuffer`, typed arrays and `DataView` (the view's bytes), an
+`InvalidStateError` while connecting; `close(code, reason)`: the code [Clamp]ed and 1000 or 3000 to 4999 (else `InvalidAccessError`), the
+reason at most 123 bytes of UTF-8 (else `SyntaxError`), no body without a code; while connecting it fails the connection. **Events**:
+`open`, `message` (`data`, `origin` the socket URL's origin, `lastEventId` "", `source` null, `ports` []; dropped once `readyState` is not
+OPEN), `error` (only when the connection was failed: a refused handshake, a broken frame, the connection lost while open, the page's buffer
+full, a `close()` while connecting, one of the browser's limits), then `close` (`code`, `reason`, `wasClean`);
+`onopen`/`onmessage`/`onerror`/`onclose` and `addEventListener`, every event trusted. A failed connection writes why to the browser's log
+("WebSocket connection to 'ws://...' failed: ..."), as other browsers' consoles do.
+
+**The handshake's request** carries the page's origin as `Origin` ("null" for `file:` and `data:` pages) and the jar's cookies for the
+`http(s)` form of the URL by the rules of a page's subresource: HttpOnly ones go (it is an HTTP request), SameSite Lax and Strict ones only
+when the page is same-site with the server, Secure ones only over `wss:`; a `Set-Cookie` of the 101 goes into the jar with the same rules.
+
+**What a page can make the browser hold** (`wsconn.h`): 16 connections that have not ended (the 17th fails at once: `error`, `close` 1006
+and a line in the log), and 64 connection threads in the whole browser (a page that went leaves its own to end a connection attempt or a
+closing handshake: a page that navigates again and again cannot pile them up); a message 8 MiB (1009); 32 MiB of messages that arrived
+and that the page has not taken, whole or being put together: while the page is past it its threads stop reading, so TCP slows the
+servers down, and when only unfinished messages fill it, the connection that needs more is failed with 1009; 16 MiB of messages waiting to go out for all its connections together (a `send` past it
+closes that WebSocket, flagged full: `error`, `close` 1006, as the standard says); 256 events and 100 ms per turn of the window's loop
+(the rest come in the next turns, so a flood keeps neither the window nor the page's 5 s budget busy), every one an entry into
+JavaScript under the page's time budget. When a page goes (a navigation, the browser closing) or its scripts are stopped, its
+connections close with 1001 (Going Away) on their threads and report nothing more.
+
+**How it fits.** A connection is a thread of its own (1 MiB of stack, for TLS handshakes; the loader's four download threads are not
+used): it polls its socket and a pipe through which the window's thread hands it messages, closes and "the page is gone", and libhttp does
+the protocol. The records, the command queues and the events (one queue, in the order things happened) are guarded by the hub's lock,
+which is taken before the loader's (the jar, the wake-up pipe), never after. Events wake the window through the loader's pipe; `brc_pump`
+hands them to the page (`brs_ws_pump`) after the loader's events. A record lives until its thread has ended and the page has taken its
+`close` event. `bufferedAmount` is bytes accepted by `send` less those libhttp handed to the network as of the last turn of the loop
+(`http_ws_written`).
+
+**The ports of other protocols** (the Fetch standard's "bad port" list, 2.9: SMTP, IRC, X11, file sharing and the rest) are never asked:
+`new WebSocket` throws a `SecurityError` (as browsers do), and the loader refuses every request there before it connects (a `fetch`, a
+subresource, a navigation, each hop of a redirect: an error page "That gate belongs to another shrine"), since a no-cors POST of text/plain
+or a handshake could be read there as that protocol's commands (`br_port_blocked` in `urls.c`).
+
+**Not done**: permessage-deflate (RFC 7692) and every other extension (every frame with an RSV bit fails the connection), WebSocket over
+HTTP/2 (RFC 8441), proxies, a budget across pages (one page at a time is on screen; a page still loading in the background has its own),
+`WebSocketStream`, `EventSource`. The `close` event's code after this side failed the connection is 1006 (RFC 6455 7.1.5: no Close frame came), while the Close frame it sent says 1002, 1007 or 1009. A
+`send` larger than the 16 MiB budget is refused only by closing the socket (there is no backpressure in the standard's API). Nothing of
+it has run on the Dell.
 
 ## What pages cannot do (the security review of 2026-12-08)
 
@@ -306,7 +397,8 @@ keeps the browser slow, not stopped), styling and layout under a budget of their
 ## Tests
 
 Host (no QEMU; WSL on this PC): `python tools/hosttest.py discover -s tests/host -p "test_browser*.py" -v` (about thirteen minutes with the
-sanitized builds; the first run compiles the libraries; 131 tests with the script, network, navigation, module and review files below). `test_browser.py` has 63, in classes:
+sanitized builds; the first run compiles the libraries; 142 tests with the script, network, navigation, module, review and WebSocket files below,
+all passing on 2026-12-15 (the scratch one skips without its file); 14 minutes on a loaded PC). `test_browser.py` has 63, in classes:
 
 | Class | What |
 |-------|------|
@@ -372,6 +464,44 @@ The security review (host): `python tools/hosttest.py discover -s tests/host -p 
 test can show (see "What pages cannot do"), plus `NativeChecks` (the C side of `N.netStart` given what a rewritten prelude could hand it,
 and a preflight that asks for every name) and `StorageAcrossOrigins`; all ordinary passing tests.
 
+WebSocket, the protocol (host): `python tools/hosttest.py discover -s tests/host -p "test_websocket.py" -v` (19 tests, about 3 minutes;
+`tests/host/wstool.c` is libhttp's client under AddressSanitizer and UBSan, `tests/host/wsserver.py` the tests' own server, Python's standard
+library only, which records every frame). `Rfc6455`: the accept value of section 1.3 (and SHA-1 and base64 against Python's for keys of every
+length), keys of 16 fresh bytes, the frames of section 5.7 byte for byte (and the length forms at their edges), the parser on those frames
+whole and byte by byte with a ping between fragments, 19 frames a client must refuse each with its code and words, the UTF-8 check in two
+pieces against Python's decoder (80 samples), 12 000 random and broken streams of frames in random pieces under the sanitizers (`wstool
+fuzz`: what the parser hands on keeps its promises), the request of section 4.1, 16 answers checked (4 accepted, 12 refused with their reasons),
+the subprotocol lists. `Connections`: echo of text, binary, an empty message and 200 000 bytes (sent as four masked fragments, back whole);
+the server's fragments with a ping between them (the pong goes between them too); ping and pong both ways; close codes both ways (4000
+with a reason, the server's 4001, an empty Close answered with an empty one, 1001 after a message); 14 broken frames from the server, each
+failing the connection with 1002 or 1007 (what the server got back), and a message past the limit with 1009; refused handshakes (403, a
+wrong accept, no Upgrade, no Connection, an extension, a subprotocol nobody offered, two accepts, a required subprotocol not chosen, nobody
+listening, a name that does not resolve, another scheme, a fragment, a subprotocol twice); a server that never answers and one that
+trickles its answer (the 1.5 and 2 s deadlines), one that answers late but fine, one that never answers the Close (1006, not clean, not
+failed, after 1 s), one that drops the connection (failed); the Origin and the caller's header lines, a malformed line refused; `wss:` with
+a test CA (echo of 100 000 bytes) and refused with another CA.
+
+WebSocket, the API (host): `python tools/hosttest.py discover -s tests/host -p "test_browser_ws.py" -v` (11 tests, about 10 minutes the first time: browsertool is built). `Api`: messages both
+ways in order (`open`, text with a CJK character, a Blob while `binaryType` is "blob", then ArrayBuffers of an ArrayBuffer, a typed array's
+slice and a Blob, an empty text; `close` with the code and the clean flag; the server checked: masked frames, the page's `Origin`, the Close
+code and reason); the exceptions the standard names (`SyntaxError` for a scheme, a fragment, subprotocols twice or not tokens;
+`InvalidStateError` for a send while connecting; `InvalidAccessError` and `SyntaxError` for close codes and reasons; `http:` taken as
+`ws:`); the server's close code, a broken frame, a refused handshake, a dropped connection, nobody listening and a close while connecting
+(each an `error` before a `close` 1006); `bufferedAmount` (at once, later, after the close); a navigation closes with 1001. `Cookies`: the
+handshake carries the page's cookies (HttpOnly and Strict ones too) and its origin, another site's handshake none of them, and the 101's
+`Set-Cookie` lands in the jar. `Security`: an https page refuses `ws:` (`SecurityError`) and opens `wss:`; `wsopen` (browsertool) shows that
+the C side refuses mixed content, a fragment, another scheme and subprotocols twice without the prelude; a certificate the roots do not know
+fails the connection. `Ports`: a WebSocket to port 25 is a `SecurityError`, a no-cors POST there a `TypeError` without a connection, a
+navigation there an error page of its own, and the C side refuses port 6667 without the prelude. `Budget`: 16 connections open and 4 fail
+at once, then closed they make room; a message of 9 MB fails with 1009; 3000 messages of a flood arrive in order; 200 messages for a handler
+that takes 30 ms each (6 s of work, more than the 5 s budget of one turn) all run, handed over 100 ms at a time.
+
+QEMU: `python tools/qemu-slot.py --slots 3 -- python tests/run_all.py browser_websocket` (2 tests, about 15 s each in a guest):
+`browser_websocket_echo_fragments_close_and_errors` (a page served by the host opens six WebSockets to the tests' own server on the host:
+echo of text and binary, fragments with a ping, 300 000 bytes both ways, the server's close code, a broken frame failed with 1007, a slow
+server; its box turns green and the server's records are checked: masked frames, the page's Origin, the Close codes, the pong) and
+`browser_websocket_wss_with_the_guests_roots` (`wss:` with a CA fetched into the guest, and refused without roots).
+
 QEMU: `python tools/qemu-slot.py -- python tests/run_all.py browser_` (about six minutes): `browser_modules_navigation_and_kept_cookies` (a
 module with an import map turns a box green; signing in with `fetch` sets a lasting cookie and `location.href` goes home, where `pushState`
 changes the address; after Ctrl+Q and a new start the cookie comes back from `~/.config/kyouko/cookies.txt`),
@@ -419,6 +549,12 @@ edges at every screen pixel), `browser_https_and_the_certificate_check` (a CA fe
 
 ## Changes outside the browser's own files
 
+WebSocket round (2026-12-15, `agent/browser-ws`): libhttp gained `httpws.h` and `src/ws.c` (the client, "WebSocket" above), two error
+codes (`HTTP_E_WS_HANDSHAKE`, `HTTP_E_WS_PROTOCOL`, with their `http_strerror` sentences) and a private header (`src/httpint.h`) through
+which `ws.c` checks its caller's header lines with `client.c`'s `http_fields_ok` (it was static); `http_get` is unchanged.
+`tests/host/test_browser.py` builds `wsconn.c` and `websocket.c` (its GLUE list), `tests/host/browsertool.c` has `wsopen`. docs/TLS.md
+(libhttp's own page) was not changed this round: a pointer from its "Using libhttp" to "WebSocket" here would help.
+
 Round of 2026-12-08 (`agent/browser-next`): libweb gained `web_doc_set_url` (web.h, parser.c: the document's URL and its base change
 without a new document, for fragment navigations and `pushState`); libhttp gained the public `HttpCookie`, `http_jar_get`, `http_jar_put`
 and `http_jar_changes`, and caps an expiry at 400 days (cookie.c, http.h; docs/TLS.md says so). Kosuzu needed no change: its
@@ -456,6 +592,17 @@ Phase 1:
 - `docs/STATUS.md`: a Browser row, and the Web engine row no longer says there is no browser.
 
 ## State when paused / how to resume
+
+**WebSocket round of 2026-12-15, branch `agent/browser-ws`:** "WebSocket" above is what exists: libhttp's RFC 6455 client (`httpws.h`)
+and the WHATWG API in the browser, with the host tests (`test_websocket.py`, `test_browser_ws.py`) and the QEMU tests
+(`case_browser_ws.py`); nothing of it has run on the Dell. What would come next for it, most first: (1) permessage-deflate (RFC 7692),
+which most servers offer: a client may send every message uncompressed (RSV1 clear) and only has to inflate the server's compressed ones
+(raw DEFLATE with the 00 00 FF FF tail put back), which libz does already, so the work is the offer and its parameters in the handshake and
+RSV1 in the parser; (2) a budget across pages; (3) `EventSource` (server-sent events) on the same
+thread-per-connection pattern, which many sites use where they need no WebSocket. Seen on the way, not this round's: the budget of a
+turn of the loop counts the C work of that turn too (the parse and layout `brc_pump` does before the page's lifecycle events), so on a
+heavily loaded PC with a 1 s test budget (`$BROWSER_SCRIPT_MS`) a page's first turn spent it before any script ran and scripts were off
+for that page; with the default 5 s it did not happen in any run.
 
 **Security round of 2026-12-08, branch `agent/browser-fixes`:** the review's 21 findings are fixed ("What pages cannot do"), module scripts
 are fetched in mode cors with the MIME type check, and `test_browser_review.py` is a suite of ordinary passing tests; the host tests

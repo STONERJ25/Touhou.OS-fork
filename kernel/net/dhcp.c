@@ -1,7 +1,7 @@
 /*
  * DHCP client (RFC 2131), run from the Yukari thread for every NIC that has a carrier: DISCOVER, OFFER, REQUEST, ACK, then
- * renewal at T1 and a fresh start when the lease runs out. It sets the address, the default route and /etc/resolv.conf.
- * Nothing else in the stack ever speaks first on the network.
+ * renewal at T1 and a fresh start when the lease runs out. It sets the address, the default route and /etc/resolv.conf (never through a link: see
+ * "/etc/resolv.conf, never through a link" below, which ndp.c and dhcp6.c use too). Nothing else in the stack ever speaks first on the network.
  */
 #include "net.h"
 #include "net6k.h"
@@ -329,6 +329,97 @@ void dhcp_input(NetDev *d, const u8 *p, size_t len) {
     }
 }
 
+/* ------------------------------------------------------------------ /etc/resolv.conf, never through a link
+ *
+ * Three writers share the file: this client (its lines replace the whole file), the router advertisements' RDNSS (ndp.c) and DHCPv6 (dhcp6.c), which put their
+ * own lines in and keep the rest. Root can put a symbolic link at the name at any time (a distribution's resolver does: resolv.conf -> /run/...), and the boot
+ * removes only the one a volume brought (kernel/fs/mountpolicy.c, the review's F1). An open with O_TRUNC follows such a link and truncates whatever it names, as
+ * root, and the merges read through it: a link to /etc/shadow would have had its lines copied into a file everyone may read. So the file is read only when it is
+ * a regular file (a link, a pipe, a socket or a device node reads as no file, and a pipe never makes the network thread wait for a writer), and written the way
+ * etc_write_atomic writes one (user/libc/src/etcstore.c): resolv.conf.new made anew (whatever is there goes first; O_CREAT | O_EXCL | O_NOFOLLOW), written whole
+ * and renamed over the name, which replaces a link instead of following it and never truncates the old file. When the name was not a file, this client writes
+ * its lines again at its next tick, so the file the merges start over with gets them back. */
+
+#define RESOLV     "/etc/resolv.conf"
+#define RESOLV_NEW "/etc/resolv.conf.new"
+#define RESOLV_MAX (64u << 10)                                      /* a name server list, not a disk image: a larger file is left alone */
+
+/* What is at /etc/resolv.conf, its last name not followed: 1 a regular file, 0 nothing, -1 anything else (WHAT says which, for the log). */
+static int resolv_kind(char *what, size_t cap) {
+    struct gstat st;
+    int rc = vfs_stat(RESOLV, NULL, NULL, LOOKUP_NOFOLLOW, &st);
+    if (rc == -ENOENT) return 0;
+    if (rc) { snprintf(what, cap, "a name that cannot be looked up (%d)", rc); return -1; }
+    if (S_ISREG(st.st_mode)) return 1;
+    if (S_ISLNK(st.st_mode)) {
+        char t[64];
+        ssize_t n = vfs_readlink(RESOLV, t, sizeof t - 1, NULL, NULL);
+        t[n > 0 ? n : 0] = 0;
+        snprintf(what, cap, "a symbolic link to %s", t);
+    } else snprintf(what, cap, "%s", S_ISDIR(st.st_mode) ? "a directory" : "a pipe, socket or device node");
+    return -1;
+}
+
+/* Every client with a lease writes its lines again (the name was not a file: what the merges start over with has none of them). */
+static void resolv_lost(void) {
+    NetDev *d;
+    for (int idx = 0; (d = netdev_by_index(idx)) != NULL; idx++) {
+        Dhcp *c = d->dhcp;
+        if (c && (c->state == D_BOUND || c->state == D_RENEWING)) c->resolv_dirty = true;
+    }
+}
+
+int net_resolv_read(char **text, size_t *len) {
+    *text = NULL;
+    *len = 0;
+    char what[96];
+    int k = resolv_kind(what, sizeof what);
+    if (k < 0) resolv_lost();
+    if (k <= 0) return k < 0 ? -EINVAL : -ENOENT;
+    File *f;
+    int rc = vfs_open(RESOLV, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, 0, NULL, NULL, &f);      /* (O_NONBLOCK: a pipe put there since the look returns at once) */
+    if (rc) return rc;
+    if (!S_ISREG(f->vn->mode)) { file_put(f); resolv_lost(); return -EINVAL; }
+    if (f->vn->size > RESOLV_MAX) { file_put(f); return -EFBIG; }
+    size_t cap = (size_t)f->vn->size + 1, n = 0;
+    char *buf = kmalloc(cap + 1);
+    while (buf && n < cap) {
+        ssize_t r = vfs_read(f, buf + n, cap - n);
+        if (r < 0) { rc = (int)r; break; }
+        if (r == 0) break;
+        n += (size_t)r;
+    }
+    file_put(f);
+    if (!buf) return -ENOMEM;
+    if (rc || n >= cap) { kfree(buf); return rc ? rc : -EFBIG; }       /* (it grew while it was read: the next look takes it whole) */
+    buf[n] = 0;
+    *text = buf;
+    *len = n;
+    return 0;
+}
+
+int net_resolv_write(const char *text, size_t len) {
+    char what[96];
+    int k = resolv_kind(what, sizeof what);
+    struct gstat st;
+    int rc = vfs_stat(RESOLV_NEW, NULL, NULL, LOOKUP_NOFOLLOW, &st);
+    if (rc == 0 && S_ISDIR(st.st_mode)) return -EISDIR;
+    if (rc == 0 && (rc = vfs_unlink(RESOLV_NEW, NULL, NULL))) return rc;
+    File *f;
+    if ((rc = vfs_open(RESOLV_NEW, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644, NULL, NULL, &f))) return rc;
+    for (size_t done = 0; done < len;) {
+        ssize_t w = vfs_write(f, text + done, len - done);
+        if (w <= 0) { rc = w < 0 ? (int)w : -EIO; break; }
+        done += (size_t)w;
+    }
+    file_put(f);
+    if (!rc) rc = vfs_rename(RESOLV_NEW, RESOLV, NULL, NULL);
+    if (rc) vfs_unlink(RESOLV_NEW, NULL, NULL);
+    else if (k < 0) klog("Yukari", "/etc/resolv.conf was %s: the name servers went into a file of its own, which replaced it (the kernel never writes through a "
+                         "link)", what);
+    return rc;
+}
+
 static void write_resolv(Dhcp *c, NetDev *d) {
     char buf[256];
     size_t n = (size_t)snprintf(buf, sizeof buf, "# written by Yukari's DHCP client (%s)\n", d->name);
@@ -337,7 +428,7 @@ static void write_resolv(Dhcp *c, NetDev *d) {
         net_ip_str(c->dns[i], a, sizeof a);
         n += (size_t)snprintf(buf + n, sizeof buf - n, "nameserver %s\n", a);
     }
-    if (vfs_write_file("/etc/resolv.conf", buf, n, 0644) == 0) {
+    if (net_resolv_write(buf, n) == 0) {
         c->resolv_dirty = false;
         net6_resolv_changed();                                      /* the name servers that routers announced (RDNSS, ndp.c) go back into the file */
     }

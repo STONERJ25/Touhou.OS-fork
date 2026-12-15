@@ -1,7 +1,9 @@
 /* The player: the loaded track, the stream to /dev/audio, and the analysis that drives the stage. */
 #include "jukebox.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
+#include <unistd.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +34,7 @@ static uint64_t g_last_master_ms;
 
 void player_init(void) {
     J.cur = -1;
+    J.cover_track = -1;
     J.volume = 60;
     J.repeat = true;
     J.carry = malloc(CARRY_MAX);
@@ -61,8 +64,63 @@ static void close_source(void) {
     J.track_base = 0;
 }
 
+static void drop_cover(void) {
+    img_free(&J.cover);
+    img_free(&J.cover_small);
+    J.cover_track = -1;
+}
+
+/* An image scaled to fit max x max, keeping its shape (never enlarged), as the canvas wants it: 0x00RRGGBB, transparent parts on the dark of the stage. */
+static int fit(const Image *src, int max, Image *out) {
+    int w = src->w, h = src->h;
+    if (w > max || h > max) {
+        if (w >= h) { h = (int)((int64_t)h * max / w); w = max; }
+        else { w = (int)((int64_t)w * max / h); h = max; }
+    }
+    int rc = img_scale(src, w < 1 ? 1 : w, h < 1 ? 1 : h, IMG_AREA, out);
+    if (rc != IMG_OK) return rc;
+    for (size_t i = 0; i < (size_t)out->w * (size_t)out->h; i++) {
+        uint32_t p = out->px[i], a = p >> 24, bg = 0x120C1C, o = 0;
+        for (int sh = 0; sh <= 16; sh += 8) o |= ((((p >> sh) & 0xFF) * a + ((bg >> sh) & 0xFF) * (255 - a)) / 255) << sh;
+        out->px[i] = o;
+    }
+    return IMG_OK;
+}
+
+#define COVER_BYTES (8u << 20)          /* a bigger picture is not read */
+
+void player_cover(void) {
+    int want = J.cur >= 0 && J.af && J.ainfo.picture_size ? J.cur : -1;
+    if (want == J.cover_track) return;
+    drop_cover();
+    J.cover_track = want;
+    if (want < 0) return;
+    const Track *t = &J.tr[want];
+    if (J.ainfo.picture_size > COVER_BYTES) { trace("cover of %s not shown: %u bytes", t->title, J.ainfo.picture_size); return; }
+    uint8_t *data = malloc(J.ainfo.picture_size);
+    int fd = data ? open(t->path, O_RDONLY) : -1;
+    size_t got = 0;
+    if (fd >= 0 && lseek(fd, (off_t)J.ainfo.picture_offset, SEEK_SET) >= 0)
+        while (got < J.ainfo.picture_size) {
+            ssize_t r = read(fd, data + got, J.ainfo.picture_size - got);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+    if (fd >= 0) close(fd);
+    Image full;
+    int rc = data && got == J.ainfo.picture_size ? img_decode(data, got, &full) : IMG_E_IO;
+    free(data);
+    if (rc != IMG_OK) { trace("cover of %s cannot be shown: %s", t->title, img_strerror(rc)); return; }
+    if (fit(&full, COVER_MAX, &J.cover) != IMG_OK || fit(&full, COVER_SMALL, &J.cover_small) != IMG_OK) {
+        img_free(&J.cover);
+        img_free(&J.cover_small);
+    } else trace("cover %dx%d (%s, %u bytes) for %s", full.w, full.h, J.ainfo.picture_mime, J.ainfo.picture_size, t->title);
+    img_free(&full);
+}
+
 void player_shutdown(void) {
     if (J.au) { audio_flush(J.au); audio_close(J.au); J.au = NULL; }
+    drop_cover();
     close_source();
     free(J.carry);
     J.carry = NULL;
@@ -119,7 +177,9 @@ static bool open_source(Track *t, char *err, size_t errsz) {
         J.fmt_text[0] = 0;
         return true;
     }
-    if (afile_open(t->path, AFILE_DOWNMIX, &J.af, &J.ainfo, err, errsz) != 0) { J.af = NULL; return false; }
+    /* quick: an MP3 without a header that gives its length is not read through to count its frames when it is loaded (a gapless switch happens
+     * 300 ms before the end of the track before it); its length is an estimate, which is shown but never taken as the end */
+    if (afile_open(t->path, AFILE_DOWNMIX | AFILE_QUICK, &J.af, &J.ainfo, err, errsz) != 0) { J.af = NULL; return false; }
     if (J.ainfo.rate < AUDIO_MIN_RATE || J.ainfo.rate > AUDIO_MAX_RATE) {
         snprintf(err, errsz, "%u Hz is outside the %d to %d Hz the sound device plays", J.ainfo.rate, AUDIO_MIN_RATE, AUDIO_MAX_RATE);
         afile_close(J.af);
@@ -144,9 +204,10 @@ static void position_source(double t) {
         J.limit_frames = left > 0 ? (uint64_t)(left * J.rate) : 0;
     } else if (J.af) {
         uint64_t frame = (uint64_t)(t * J.rate);
-        if (J.ainfo.length_known && frame > J.ainfo.frames) frame = J.ainfo.frames;
+        const bool exact = J.ainfo.length_known && !J.ainfo.length_estimated;
+        if (exact && frame > J.ainfo.frames) frame = J.ainfo.frames;
         afile_seek(J.af, frame);
-        J.limit_frames = J.ainfo.length_known ? J.ainfo.frames - frame : ~0ull;
+        J.limit_frames = exact ? J.ainfo.frames - frame : ~0ull;
     }
 }
 

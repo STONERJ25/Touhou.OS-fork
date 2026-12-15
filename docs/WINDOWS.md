@@ -188,8 +188,8 @@ finds its `RUNTIME_FUNCTION` in the image's `.pdata` (binary search; no entry is
 caller's context, the establisher frame and, when RIP is past the prologue and the unwind info has `UNW_FLAG_EHANDLER`, the language-specific handler, which is called with
 the record, the establisher frame, the original context and a `DISPATCHER_CONTEXT`. "Continue execution" writes the (perhaps changed) context back: into the TrapFrame
 and the FXSAVE image for a hardware exception (sigreturn loads it), with `winrun_restore_context` for a raised one. Nobody: the `SetUnhandledExceptionFilter` filter, which
-may continue execution (-1); otherwise winrun prints `winrun: unhandled exception 0xC0000005 (access violation) at ...` on standard error and the process ends with the
-exception code as its status (without `DLL_PROCESS_DETACH`, as on Windows). **A native parent sees only its low 8 bits** (0xC0000005 is `$?` 5, 0xE0000042 is 66). The walk
+may continue execution (-1); otherwise (windows-cxx: after an exit unwind of every frame, which runs the `__finally` blocks and C++ destructors, as Windows 11
+does) winrun prints `winrun: unhandled exception 0xC0000005 (access violation) at ...` on standard error and the process ends with the exception code as its status (without `DLL_PROCESS_DETACH`, as on Windows). **A native parent sees only its low 8 bits** (0xC0000005 is `$?` 5, 0xE0000042 is 66). The walk
 ends where RIP leaves the program's images (winrun's own frames have no unwind data), where RSP or the establisher frame leaves the thread's stack (the TEB's bounds), or
 at damaged unwind data. A continued noncontinuable exception raises `STATUS_NONCONTINUABLE_EXCEPTION`.
 
@@ -369,6 +369,100 @@ run --auto` as a child, `gc` starts the same eight children with the same comman
 `pack-objects` talk to it through pipes, `prune`, `worktree prune`, `rerere gc`), `bundle create` a `pack-objects` that sends the pack back through a pipe, and
 **Scalar** (`scalar list`, another program of Git for Windows) starts `git config` to read its list.
 
+## C++ exceptions and RTTI (windows-cxx, 2026-12-15)
+
+The MSVC C++ ABI's exceptions and run-time type information, as the built-in **`vcruntime140.dll`** (`cxx.c`, `rtti.c`), **`vcruntime140_1.dll`**
+(`__CxxFrameHandler4`) and a small **`ucrtbase.dll`** (`terminate`, `set_terminate`, `_get_terminate`, `abort`): written from the public descriptions of the x64
+exception and RTTI data (the throw information with its catchable type array and catchable types, the function information of version 3 with its unwind map, try
+block map, handler types and IP-to-state map, the compressed version 4 that MSVC emits since 2019, the complete object locator, class hierarchy descriptor and
+base class array), the C++ standard's rules (`[except.handle]`, `[expr.dynamic.cast]`) and Microsoft Learn's pages on `set_terminate`, `terminate` and `abort`.
+**A program that brings Microsoft's own copies next to it** (or in the current directory) **uses those**, as Windows' search order has it: the three are the first
+built-in DLLs marked `local_first` (`win32.c`'s table; `winrun_dll_is_local` in `modules.c` decides once per name; `winrun -v` says which).
+
+**A throw** (`_CxxThrowException(object, throw info)`, entered through `seh_capture_call` so that the exception's context is the thrower's) raises 0xE06D7363 with
+the magic number, the object, the throw information and the image base its RVAs count from, and seh.c dispatches it. **`__CxxFrameHandler3`/`4`** read the
+function's tables into one form (version 4: a header byte, compressed numbers, the unwind map's entries chained by how many bytes back the next one starts, a
+place before the first entry being state -1), take the frame's state from the IP-to-state map, and look for a try block around it whose handler takes one of the
+exception's catchable types (the same type descriptor or decorated name; only by reference where the type says so; the thrower's `const`/`volatile` kept; `catch
+(...)` takes everything, and under `/EHa` tables, without the `/EHs` flag, a structured exception too). **The catch object is built first** (a reference to the
+exception object, a copy of a scalar or of a pointer adjusted to the base it is caught as, through the virtual base table where the displacement says so, or a
+class by its copy constructor): Windows 11 does it before the frames in between are unwound (`eh.cpp` case 2 sees the copy constructor before their destructors).
+Then `RtlUnwindEx` runs to the frame with a `STATUS_UNWIND_CONSOLIDATE` record of our own: every frame on the way runs its unwind map from its state down
+(destructor funclets; in version 4 also destructors called directly, with the object or a pointer to it), the target frame down to the try block's low state, and
+seh.c calls `catch_block` with the record below everything: it calls the catch funclet with the frame of its function (`rdx`), takes the continuation address it
+returns (version 4: or one of the handler's continuation addresses, chosen by the funclet's small return value), destroys the exception object, and the frame goes
+on there. **An exception that leaves a catch block** destroys that block's exception object as the unwind passes it (a hook on the consolidation operation,
+`seh_consolidation_hook`), between the frames below and the frame of its function, as on Windows (`eh.cpp` case 11), unless it is the same exception thrown again
+(`throw;`, which takes the exception of the innermost catch block that still runs) or another catch block still handles it (case 13).
+
+**Funclets.** Each catch block and cleanup is a function of its own that gets its parent's frame in `rdx`. A catch funclet's frame is offered the exceptions
+raised inside it: in version 3 (one state space for a function and its funclets) only the try blocks inside its catch blocks may take them, and its parent's frame
+comes from a slot at the handler's `dispFrame`; in version 4 the funclet has tables of its own (its catch blocks' states from 0) and a `dispFrame` in them. Then
+seh.c walks from the consolidation callback to the frame of the function, whose state while one of its catch blocks runs is the state outside that try block:
+winrun keeps it in a record of the catch block (`CatchRec`, per thread, in `catch_block`'s frame, dropped when an unwind or a longjmp moves the stack above it:
+`cxx_cut`), not in the frame, so it works for both versions; the try block whose catch block runs is not offered the exception again, and the objects of its try
+body are not destroyed twice.
+
+**std::terminate**: an exception that leaves a destructor while an unwind runs it, a catch object's copy constructor or a destructor of an exception object (a
+guarded call, `seh_guarded`: the dispatch shows the exception to the guard on its way out), or a `noexcept` function (clang: a cleanup that calls
+`__std_terminate`; version 4's NoExcept flag), calls the thread's terminate handler (`set_terminate` is per thread, as documented; the default one, which
+`_get_terminate` shows, aborts), and if it returns, `abort`: a fast fail, status 0xC0000409, what Windows 11's ucrtbase gives. **An exception nobody catches** now
+unwinds every frame before the process ends with its code (`seh.c`'s `unhandled`): Windows 11 runs the destructors (and `__finally` blocks) of such a thread
+before it ends (`eh.cpp` "unhandled" prints them), and so does winrun now, for any exception.
+
+**RTTI** (`rtti.c`): `__RTtypeid` (the complete object locator before the vftable; a null pointer throws `std::bad_typeid`, a vftable without one
+`std::__non_rtti_object`), `__RTDynamicCast` (the complete object through the locator's offset and constructor displacement, the source subobject found in the
+base class array by type and offset, then a downcast to the target that contains it on a public path, or a cross-cast to an unambiguous public base of the
+complete object; a failed reference cast throws `std::bad_cast`), `__RTCastToVoid`, `__std_type_info_name` (Microsoft's undecorated form of the decorated name:
+built-in types, `class`/`struct`/`union`/`enum` with namespaces and template arguments, `__ptr64` pointers with their target's qualifiers, arrays,
+`std::nullptr_t`; made once per type descriptor), `__std_type_info_compare` (the decorated names after their dot), `__std_type_info_hash` (FNV-1a over that name
+with the high half folded into the low one: what Windows 11 gives), `__std_exception_copy`/`_destroy`. The runtime's own exceptions (`std::exception`, `bad_cast`,
+`bad_typeid`, `__non_rtti_object`) have vftables, RTTI and throw information made at the first throw, with RVAs from a base below winrun's own code. Also
+exported: `__uncaught_exceptions`, `__current_exception(_context)`, `__processing_throw`, `__AdjustPointer`, `_purecall` (aborts), the memory and string functions
+vcruntime140.dll has, and `__C_specific_handler`. `winrun -v` names every C++ throw (its type) and rethrow.
+
+**Tests** (`python tools/qemu-slot.py --slots 3 -- python tests/run_all.py windows_cxx`): `tests/win/cxxsrc` has two C++ programs of our own without a standard
+library (`cxx.h` declares `type_info`, `std::exception` and the runtime's calls; `cxxsup.cpp` gives `operator new`/`delete`), built by `tools/make-wincxx.py` with
+clang for `x86_64-pc-windows-msvc` on the mini C runtime (`build/wincxx`, never committed); `--record` runs them on this PC's Windows 11 (its own
+`vcruntime140.dll`, `vcruntime140_1.dll` and `ucrtbase.dll`) and keeps standard output and status in `tests/win/cxxsrc/expected.json`. `eh.cpp`: 22 cases (catch
+by value, by reference, as a base by reference and by value, pointers adjusted to a second base, as `void*`, a string literal as `const char*` and not `char*`, a
+virtual base by reference, `catch (...)`, the first matching handler, nested try blocks, rethrow, a new exception from a catch block, a try block and a rethrow
+inside a catch block, 1000 frames, by-value arguments (the callee destroys them in the MSVC ABI) and temporaries, `std::exception`'s `what`, a member constructor,
+`new` and an array element that throw, a thread, 10000 throws, a destructor that catches its own exception during unwinding) and six that end the process
+(terminate from a destructor during unwinding, from a `noexcept` function, called directly, a handler that returns, an exception nobody catches and a rethrow with
+nothing to rethrow: 0xE06D7363); `rtti.cpp`: 55 type names (templates of several arguments, back-references, negative and large integer arguments, nested
+templates, pointers to pointers, two-dimensional arrays), raw names, comparison, `before`, the hash, `typeid` through a second and a virtual base and of a null
+pointer, 24 `dynamic_cast`s (down, across, to `void*`, through a diamond, to an ambiguous and from a private base, null, a failed reference cast caught as
+`std::bad_cast` and as `std::exception`). **`windows_cxx_exceptions`** runs every case in the guest three times: as clang built it (version 3), with the same
+tables in version 4 form, and in MSVC's version 4 shape (below), and compares with Windows' text. **`wincxx_tables`** (no guest: `python tests/run_all.py
+wincxx_`) builds `tests/win/cxxcheck.c` with gcc in WSL around winrun's own `cxx.c` and checks that its version 4 reader gives, at every address of every function
+of the converted copies, the state its version 3 reader gives for the originals. **Version 4 without MSVC**: clang emits only version 3, so `tools/fh4conv.py`
+rewrites a linked program's tables into the compressed version 4 layout (using lld-link's map for the `__CxxFrameHandler4` thunk and room in a section `.fh4` that
+`cxxsup.cpp` reserves); Windows 11's own `vcruntime140_1.dll` running the result (`make-wincxx.py --check`) is the check of the conversion and of our reading of
+the layout, and it prints exactly what the version 3 program prints, every case. A third copy (`NAME4c.exe`, `fh4conv.py --continuations`) has the tables in the
+shape MSVC's have (Graphviz's `mingle.exe` on this PC, read for its layout: catch funclets that end in `mov rax, 0`): each catch funclet returns the index of its
+continuation (its `lea rax, [X]` patched to `mov eax, i`) and its handler entry holds the address as an offset from the start of the function whose tables hold
+it; Windows 11 prints the same for it too, and so does winrun. Two things only Windows could tell: state -1 in the unwind map is a place before the first entry
+(the tool writes the byte before the map's count; with 0 it destroyed the same object for ever), and a catch funclet's tables are its own (with the function's, it
+destroyed the function's objects twice and lost exception objects).
+
+**A real C++ program** (`windows_cxx_real_program`): the MATLAB Runtime's `usResourceCompiler3` (CppMicroServices, MSVC 2017: version 3 tables, Microsoft's
+`msvcp140.dll` and the DLL C runtime beside it) reports its errors through exceptions caught in `main` (a JSON error is its own type, status 2; a missing file or
+a bad zip `std::exception`, 1): seven command lines print the same standard output, standard error and status as on Windows 11, once with winrun's built-in
+vcruntime140.dll (`winrun -v` shows it handling the throws) and once with Microsoft's next to the program. The survey of this PC's 64-bit console programs that
+import `vcruntime140_1.dll` or `msvcp140.dll` (never C:\Windows; a walk of the two Program Files directories cut off after 150 s) found 82; Graphviz's `gvpack`
+and `mingle` (version 4) ship their own vcruntime140 DLLs and do not throw in normal use, MATLAB's own tools need many MathWorks DLLs, SOLIDWORKS', National
+Instruments' and VirtualBox's ones COM, services or drivers. **Speed** (measured once, 2026-12-15): a throw of an int caught in the same function, with an object
+to destroy in the try block, costs about 15 µs under winrun in the QEMU guest (100000 in 1.6 s after start-up), about what Windows 11 needs natively on the same
+PC (11.6 µs).
+
+**Not done**: `std::current_exception`/`rethrow_exception` beyond the per-thread pointers and `__AdjustPointer` (msvcp140.dll's `exception_ptr` code is not tested
+directly; the real program, which calls `__AdjustPointer`, passes), `_set_se_translator` (structured exceptions as C++ ones), exception specifications
+(`throw(...)` lists; MSVC ignores them too), WinRT and managed (`/clr`) exceptions, the `__CxxFrameHandler` and `2` of older compilers, vcruntime140.dll's
+`longjmp`/`setjmp` and `__unDName` exports, separated code in version 4 (read but untested), and version 4 continuation addresses as RVAs (offsets, as MSVC writes
+them, are tested). Mixing Microsoft's vcruntime140.dll with winrun's vcruntime140_1.dll (a program that brings only the first) shares exception records, which is
+the ABI, but not the runtimes' private per-thread state.
+
 ## W4: the program's DLLs (`modules.c`)
 
 Every image is a module (`WinModule`: name, path, base and size, the entry, the `.pdata` and export directories, TLS): the program first, then its DLLs. **A DLL that is
@@ -526,9 +620,8 @@ Graphics (`user32`, `gdi32`), COM, the registry, 32-bit images (compatibility mo
 
 What W4 left out and windows-console did (above): the stack overflow, collided unwinds, an exception that leaves a filter, `STATUS_UNWIND_CONSOLIDATE` and
 `STATUS_LONGJUMP`, `GetModuleHandleEx`, the quiet fault log. Still out: exceptions in winrun's own code (a bad pointer handed to a Win32 call faults in native code
-without unwind data, and the process ends as unhandled), C++ exceptions of a real C++ runtime have not met a test yet (`__CxxFrameHandler4` comes with the program and
-uses consolidation, which is tested by hand; no MSVC on this PC to build one), `RtlAddFunctionTable` (code made at run time), a DLL unloading the DLLs it pulled in,
-delay-loaded imports, `_resetstkoflw` (a guard made again after an overflow).
+without unwind data, and the process ends as unhandled), `RtlAddFunctionTable` (code made at run time), a DLL unloading the DLLs it pulled in,
+delay-loaded imports, `_resetstkoflw` (a guard made again after an overflow). (C++ exceptions of a real C++ runtime: the section above, windows-cxx.)
 
 **What blocks the next programs on this PC** (the survey of its 64-bit console programs, never C:\Windows; windows-proc did process creation and
 msvcrt.dll): **named pipes** (`CreateNamedPipe`, `ConnectNamedPipe`: Git's fsmonitor and credential helpers), **overlapped I/O and completion ports** (also
@@ -545,8 +638,9 @@ Visual Studio setup query), `InitOnce*` and `GetLogicalProcessorInformationEx`; 
   threads concerned.
 * Named pipes, Windows Sockets over the native sockets, msvcrt's own handle inheritance (`_spawn*` passes the C runtime's descriptor table in
   `STARTUPINFO.lpReserved2`); then clang's driver (which also needs version.dll and the Visual Studio query), CPython's `subprocess` (FreeCAD's 3.11) and
-  Git's network commands. A C++ program with exceptions built
-  elsewhere as a test of `__CxxFrameHandler4` over the consolidation path.
+  Git's network commands.
+* C++ (windows-cxx): a program built by MSVC 2019 or later that throws in normal use, as a test of `__CxxFrameHandler4` with MSVC's own tables (continuation
+  addresses, separated code); `std::exception_ptr` through msvcp140.dll; then the graphical programs' first needs (user32's windows and messages, gdi32).
 
 ## Starting a Windows program by its name (W3's first step, done)
 

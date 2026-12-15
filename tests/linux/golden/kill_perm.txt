@@ -1,0 +1,23 @@
+-- kill(2): the sender's real or effective uid against the target's real or saved uid
+same user: target uid 1000 1000 1000, sender uid 1000 1000 1000: kill 0, tgkill 0, kill(-pgid) 0
+another user: target uid 1000 1000 1000, sender uid 1001 1001 1001: kill EPERM, tgkill EPERM, kill(-pgid) EPERM
+the target's effective id only: target uid 1000 1001 1000, sender uid 1001 1001 1001: kill EPERM, tgkill EPERM, kill(-pgid) EPERM
+the target's saved id: target uid 1000 1001 1002, sender uid 1002 1002 1002: kill 0, tgkill 0, kill(-pgid) 0
+the target's saved id, set-user-ID style: target uid 1000 1001 1001, sender uid 1001 1001 1001: kill 0, tgkill 0, kill(-pgid) 0
+the target's effective id, another real and saved: target uid 1001 1000 1001, sender uid 1000 1000 1000: kill EPERM, tgkill EPERM, kill(-pgid) EPERM
+the sender's effective id against the target's real: target uid 1000 1000 1000, sender uid 1001 1000 1001: kill 0, tgkill 0, kill(-pgid) 0
+the sender's real id against the target's real: target uid 1000 1000 1000, sender uid 1000 1001 1001: kill 0, tgkill 0, kill(-pgid) 0
+the sender's real id against the target's saved: target uid 1001 1001 1000, sender uid 1000 1002 1002: kill 0, tgkill 0, kill(-pgid) 0
+the sender's saved id only: target uid 1000 1000 1000, sender uid 1001 1001 1000: kill EPERM, tgkill EPERM, kill(-pgid) EPERM
+the sender's effective id against the target's effective: target uid 1001 1002 1001, sender uid 1000 1002 1000: kill EPERM, tgkill EPERM, kill(-pgid) EPERM
+the sender's real id against the target's effective: target uid 1001 1002 1001, sender uid 1002 1000 1000: kill EPERM, tgkill EPERM, kill(-pgid) EPERM
+-- privileged senders
+root: target uid 1000 1001 1002, sender uid 0 0 0: kill 0, tgkill 0, kill(-pgid) 0
+an effective root: target uid 1000 1001 1002, sender uid 1001 0 1001: kill 0, tgkill 0, kill(-pgid) 0
+a real root that is not effective: target uid 1000 1001 1002, sender uid 0 1000 0: kill 0, tgkill 0, kill(-pgid) 0
+a saved root only: target uid 1001 1001 1001, sender uid 1000 1000 0: kill EPERM, tgkill EPERM, kill(-pgid) EPERM
+-- targets that are root
+a user against root: target uid 0 0 0, sender uid 1000 1000 1000: kill EPERM, tgkill EPERM, kill(-pgid) EPERM
+a user against a set-user-ID-root program it runs: target uid 1000 0 0, sender uid 1000 1000 1000: kill 0, tgkill 0, kill(-pgid) 0
+a user against a program that dropped root for it: target uid 0 1000 0, sender uid 1000 1000 1000: kill EPERM, tgkill EPERM, kill(-pgid) EPERM
+exit status: 0

@@ -24,12 +24,19 @@ typedef struct Mount Mount;
 typedef struct File File;
 typedef struct FsType FsType;
 
-#define NGROUPS_MAX 16
+/* Supplementary groups (kernel/sys/creds.c). Up to NGROUPS_INLINE live in the Cred itself, as all of them did until 2026-12-15; a longer list (the Linux
+ * personality's setgroups takes Linux's NGROUPS_MAX, 65536) is a GroupList of its own on the heap, sorted, shared by reference with the processes forked since,
+ * never changed once made and freed with its last holder, so a process grows by one pointer and not by 256 KiB. Readers that may meet a list go through
+ * cred_groups_copy() or cred_in_group(), which take the list under irq_save: a setgroups on another thread swaps it under the same lock. */
+#define NGROUPS_INLINE 16
+#define NGROUPS_MAX    65536
+typedef struct GroupList { u32 refs; u32 n; u32 gid[]; } GroupList;
 
 typedef struct Cred {
     u32 uid, gid;                   /* effective user and group: what permission checks use (the real ones are Process.ruid and rgid) */
-    u32 ngroups;                    /* supplementary groups */
-    u32 groups[NGROUPS_MAX];
+    u32 ngroups;                    /* supplementary groups: all of them in groups[] up to NGROUPS_INLINE, else all of them in `more` */
+    u32 groups[NGROUPS_INLINE];
+    GroupList *more;                /* a longer list (sorted; a reference of its own); NULL up to NGROUPS_INLINE */
     /* The rest of a process's credentials (credentials(7)); fork copies them with the ids, kernel/linux/ids.c and the set-id step of execve
      * (kernel/sys/exec.c) keep them. The file system ids of Linux are the effective ones here. */
     u32 suid, sgid;                 /* saved set-user-ID and set-group-ID: every execve sets them to the effective ids; an unprivileged process may go back to them */
@@ -37,11 +44,18 @@ typedef struct Cred {
     bool undumpable;                /* PR_SET_DUMPABLE 0, or after a set-id execve or a change of the effective ids: /proc/<pid> is root's (prctl(2), proc(5)) */
 } Cred;
 
+bool   cred_in_group_list(const Cred *c, u32 gid);                    /* kernel/sys/creds.c: the long list, under irq_save, by binary search */
 static inline bool cred_in_group(const Cred *c, u32 gid) {
     if (c->gid == gid) return true;
-    for (u32 i = 0; i < c->ngroups; i++) if (c->groups[i] == gid) return true;
+    if (c->more) return cred_in_group_list(c, gid);
+    for (u32 i = 0; i < c->ngroups && i < NGROUPS_INLINE; i++) if (c->groups[i] == gid) return true;
     return false;
 }
+/* kernel/sys/creds.c: the supplementary groups (the rest of kernel/sys/process.c's and the calls' business) */
+long   cred_groups_copy(const Cred *c, u32 **out);                     /* a kmalloc'd copy (*out, NULL when there are none): how many, or -ENOMEM */
+int    cred_set_groups(Cred *c, const u32 *gids, u32 n, bool sort);    /* replaces the list (a copy of GIDS; more than NGROUPS_INLINE are sorted): 0 or -ENOMEM */
+void   cred_fork_groups(Cred *child, const Cred *parent);              /* fork: CHILD's Cred is a copy of PARENT's, the long list shared (under irq_save) */
+void   cred_drop_groups(Cred *c);                                      /* process_free: the reference to a long list goes */
 
 typedef struct DirEntry {
     u64 ino;

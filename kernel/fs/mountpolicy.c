@@ -18,10 +18,11 @@
  * mount option the FAT driver gives each of them to its user with mode 0700, files 0600.
  *
  * Disks that appear after boot (USB sticks: the bus is enumerated by a thread of its own, seconds after the boot-time call) reach
- * the policy through storage_disk_added(). Which volume wins when several carry the label: the first one found. The boot-time call
- * sees the internal disks (virtio, SATA, NVMe), so a HUMANVILLAGE volume on one of them is mounted before any stick is looked at,
- * and a stick's volume is then left alone with a line in the log; with no internal one, the first stick's volume wins and later
- * sticks are ignored the same way.
+ * the policy through storage_disk_added(). Which volume wins when several carry the label (find_humanvillage; since 2026-12-15 no longer
+ * "the first one found" among the internal disks): an internal partition that blk.rw= names, else the only internal one, and of two
+ * internal ones that the command line does not tell apart neither. The boot-time call sees the internal disks (virtio, SATA, NVMe), so a
+ * HUMANVILLAGE volume on one of them is mounted before any stick is looked at, and a stick's volume is then left alone with a line in
+ * the log; with no internal one, the first stick's volume wins and later sticks are ignored the same way.
  *
  * FAT stores local time. The boot-time mount passes the offset of the standard time of the `tz=` command line word as
  * `tzoffset=MINUTES` (the kernel has no time zone of its own); without tz= the volume is mounted with UTC, as before.
@@ -124,28 +125,116 @@ static const BlockDev *whole_disk(const BlockDev *d) {
     return d;
 }
 
-/* Finds the volume that is meant to be the Human Village; NULL if there is none. With `only`, just that disk (and its partitions) is
- * searched: used to say that a stick also holds one when /HumanVillage is taken already. */
-static BlockDev *find_humanvillage(const BlockDev *only, const char **how) {
-    BlockDev *found = NULL;
-    for (BlockDev *d = blk_first(); d; d = blk_next(d)) {          /* 1. GPT partition name: no I/O needed */
-        if (only && whole_disk(d) != only) continue;
-        if (!d->label[0] || !label_is_humanvillage(d->label)) continue;
-        if (!found) { found = d; *how = "partition label"; }
-        else klog("Keine", "ignoring a second HUMANVILLAGE volume on %s", d->name);
+static bool part_guid(const BlockDev *d, u8 out[16]);
+static bool guid_parse(const char *s, u8 out[16]);
+static void guid_format(const u8 g[16], char *out, size_t cap);
+
+static bool on_stick(const BlockDev *d) {
+    const BlockDev *disk = whole_disk(d);
+    return disk->driver && !strcmp(disk->driver, "usb-storage");
+}
+
+/* Does blk.rw= on the command line name D's partition (its own GPT GUID)? GT gets the GUID as text for the log ("unknown" without one: a disk without a GPT). */
+static bool rw_named(const BlockDev *d, char *gt, size_t cap) {
+    u8 g[16];
+    bool has = part_guid(d, g);
+    if (has) guid_format(g, gt, cap);
+    else strlcpy(gt, "unknown", cap);
+    char list[160];
+    if (!has || !cmdline_value("blk.rw", list, sizeof list)) return false;
+    for (char *p = list; *p;) {
+        char *end = p;
+        while (*end && *end != ',') end++;
+        char save = *end;
+        *end = 0;
+        u8 want[16];
+        bool hit = guid_parse(p, want) && !memcmp(want, g, 16);
+        *end = save;
+        if (hit) return true;
+        p = save ? end + 1 : end;
     }
-    if (found) return found;
-    for (BlockDev *d = blk_first(); d; d = blk_next(d)) {          /* 2. FAT volume label: reads one boot sector per candidate */
-        if (only && whole_disk(d) != only) continue;
-        bool candidate = d->parent ? fat_typed(d) : !has_children(d);
-        if (!candidate) continue;
-        char label[16];
-        if (!probe_fat_label(d, label) || !label_is_humanvillage(label)) continue;
-        if (!d->label[0]) strlcpy(d->label, label, sizeof d->label);       /* lsblk and blk_find_label() know it from now on */
-        if (!found) { found = d; *how = "FAT volume label"; }
-        else klog("Keine", "ignoring a second HUMANVILLAGE volume on %s", d->name);
+    return false;
+}
+
+/*
+ * Finds the volume that is meant to be the Human Village; NULL if there is none or if it is not clear which (*refused is then set: the line was said). A volume
+ * is one by its GPT partition name (no I/O needed) or by its FAT label (one boot sector read per FAT-typed partition). With `only`, just that disk (and its
+ * partitions) is searched and its first volume returned: used to say that a stick also holds one when /HumanVillage is taken already.
+ *
+ * Which of several, since 2026-12-15 (the rule F7 of docs/reviews/2026-12-08-phase4.md gave OUTSIDEWORLD; it was "the first one found", and SATA is probed
+ * before NVMe, so a second disk's lookalike won on a machine like the Dell):
+ *   - an internal partition that blk.rw= names (its own GPT GUID: the Dell's command line names its HUMANVILLAGE partition so) is used, every other one is left
+ *     alone with a line; two that it names (a copy of a whole disk carries the same GUIDs) are both left alone;
+ *   - otherwise one internal volume is used, and of two or more internal ones none is: one line names each with its GUID, and the homes stay in RAM;
+ *   - a stick's volume is used only when no internal disk holds one, and of several sticks the first one found wins, as before (machines that keep the Human
+ *     Village on a stick: they have no internal one, and the sticks come one at a time through storage_disk_added).
+ */
+#define HV_MAX 8
+
+static BlockDev *find_humanvillage(const BlockDev *only, const char **how, bool *refused) {
+    BlockDev *cand[HV_MAX];
+    const char *hows[HV_MAX];
+    int n = 0;
+    *refused = false;
+    for (int pass = 0; pass < 2; pass++) {                           /* 1. GPT partition names, 2. FAT volume labels: a partition with both counts once */
+        for (BlockDev *d = blk_first(); d; d = blk_next(d)) {
+            if (only && whole_disk(d) != only) continue;
+            bool seen = false;
+            for (int i = 0; i < n; i++) if (cand[i] == d) seen = true;
+            if (seen) continue;
+            const char *m = NULL;
+            if (pass == 0) {
+                if (d->label[0] && label_is_humanvillage(d->label)) m = "partition label";
+            } else if (d->parent ? fat_typed(d) : !has_children(d)) {
+                char label[16];
+                if (probe_fat_label(d, label) && label_is_humanvillage(label)) {
+                    if (!d->label[0]) strlcpy(d->label, label, sizeof d->label);       /* lsblk and blk_find_label() know it from now on */
+                    m = "FAT volume label";
+                }
+            }
+            if (!m) continue;
+            if (n == HV_MAX) { klog("Keine", "ignoring a HUMANVILLAGE volume on %s: more than %d of them", d->name, HV_MAX); continue; }
+            cand[n] = d;
+            hows[n++] = m;
+        }
     }
-    return found;
+    if (!n) return NULL;
+    if (only) { *how = hows[0]; return cand[0]; }
+
+    char gt[HV_MAX][40], list[200] = "";
+    int internal = 0, named = 0, win = -1, first_internal = -1, first_stick = -1;
+    for (int i = 0; i < n; i++) {
+        bool stick = on_stick(cand[i]);
+        bool rw = rw_named(cand[i], gt[i], sizeof gt[i]) && !stick;
+        if (stick) { if (first_stick < 0) first_stick = i; continue; }
+        if (first_internal < 0) first_internal = i;
+        internal++;
+        if (rw) { named++; win = i; }
+        size_t used = strlen(list);
+        snprintf(list + used, sizeof list - used, "%s%s (%s)", used ? ", " : "", cand[i]->name, gt[i]);
+    }
+    if (named > 1) {
+        klog("Keine", "blk.rw= on the command line names %d HUMANVILLAGE volumes (%s; a copy of a whole disk carries its GUIDs): none is used, homes stay in RAM "
+             "(tmpfs)", named, list);
+        *refused = true;
+        return NULL;
+    }
+    if (!named && internal > 1) {
+        klog("Keine", "%d HUMANVILLAGE volumes: %s. None is used, since another disk could carry a lookalike of the machine's own; blk.rw=GUID on the kernel command "
+             "line names the one to use. Homes stay in RAM (tmpfs)", internal, list);
+        for (int i = 0; i < n; i++)
+            if (on_stick(cand[i])) klog("Keine", "%s holds a HUMANVILLAGE volume too (%s), but a stick's is used only when no internal disk holds one", cand[i]->name, hows[i]);
+        *refused = true;
+        return NULL;
+    }
+    if (!named) win = internal ? first_internal : first_stick;
+    for (int i = 0; i < n; i++) {
+        if (i == win) continue;
+        if (named) klog("Keine", "ignoring the HUMANVILLAGE volume on %s (partition GUID %s): blk.rw= on the command line names another one", cand[i]->name, gt[i]);
+        else klog("Keine", "ignoring a second HUMANVILLAGE volume on %s", cand[i]->name);
+    }
+    *how = hows[win];
+    return cand[win];
 }
 
 static void ensure_homes(void) {
@@ -359,9 +448,10 @@ static bool humanvillage_mounted(char *source, size_t cap) {
 /* One pass of the policy. `added` is the disk that triggered it (a stick that appeared after boot), NULL for the boot-time call. */
 static void run_policy(BlockDev *added) {
     char holder[64];
+    bool refused = false;
     if (humanvillage_mounted(holder, sizeof holder)) {
         const char *how = "";
-        BlockDev *other = added ? find_humanvillage(added, &how) : NULL;
+        BlockDev *other = added ? find_humanvillage(added, &how, &refused) : NULL;
         if (other && g_hv_dev && g_hv_dev->removed)
             klog("Keine", "%s holds a HUMANVILLAGE volume (%s), but /HumanVillage is still mounted on %s, whose stick was pulled out: umount it (or reboot) and the "
                  "Human Village can move to the stick that is here now", other->name, how, holder);
@@ -375,8 +465,9 @@ static void run_policy(BlockDev *added) {
         return;
     }
     const char *how = "";
-    BlockDev *hv = find_humanvillage(NULL, &how);
+    BlockDev *hv = find_humanvillage(NULL, &how, &refused);
     if (!hv) {
+        if (refused) return;                                       /* (said: several, and none of them named) */
         if (!added) klog("Keine", "no HUMANVILLAGE volume found: homes stay in RAM (tmpfs)");
         else klog("Keine", "%s has no HUMANVILLAGE volume: nothing to mount from it (the policy never mounts anything else)", added->name);
         return;

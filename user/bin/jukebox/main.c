@@ -2,8 +2,8 @@
  * jukebox: Reimu's Jukebox, the music player, in the Prismriver Concert Hall.
  *
  *   jukebox [-p] [FILE|DIRECTORY ...]                the window; with files, they come first in the playlist; -p starts playing
- *                                                    (FLAC, WAV, AIFF, AU, FILE.tms songs and FILE.mod modules)
- *   jukebox --list                                   print the playlist (title, length, path) and exit
+ *                                                    (FLAC, WAV, AIFF, AU, MP3, FILE.tms songs and FILE.mod modules)
+ *   jukebox --list                                   print the playlist (title, length, path, the album and format, a cover picture) and exit
  *   jukebox --trace ...                              also print one line on stdout for each thing that happens
  *
  * The songs that ship with the system live in /ScarletDevilMansion/share/music; ~/Music is searched too. See tms(5).
@@ -23,7 +23,7 @@ static void add_argument(const char *arg) {
         playlist_add_directory(arg, false);
         return;
     }
-    if (playlist_add(arg, false, true) < 0) fprintf(stderr, "jukebox: %s: not music the Jukebox plays (FLAC, WAV, AIFF, AU, .tms, .mod)\n", arg);
+    if (playlist_add(arg, false, true) < 0) fprintf(stderr, "jukebox: %s: not music the Jukebox plays (FLAC, WAV, AIFF, AU, MP3, .tms, .mod)\n", arg);
 }
 
 int main(int argc, char **argv) {
@@ -44,6 +44,8 @@ int main(int argc, char **argv) {
             char clock[16];
             fmt_clock(J.tr[i].length, clock, sizeof clock);
             printf("%2d. %s (%s) %s%s%s\n", i + 1, J.tr[i].title, clock, J.tr[i].path, J.tr[i].err[0] ? " -- " : "", J.tr[i].err);
+            if (J.tr[i].picture_size)                                   /* a second line only for a file with a cover: the album and format, the picture */
+                printf("    %s; cover picture %s, %u bytes\n", J.tr[i].sub, J.tr[i].picture_mime[0] ? J.tr[i].picture_mime : "of unknown kind", J.tr[i].picture_size);
         }
         return 0;
     }

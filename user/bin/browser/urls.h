@@ -52,4 +52,7 @@ void br_origin_http(const struct HttpUrl *u, char *out, size_t cap);
 bool br_same_site(const char *a, const char *b);
 bool br_same_site_http(const char *a, const struct HttpUrl *b);
 
+/* A port the Fetch standard blocks (2.9: the ports of other protocols; a page's requests, its WebSockets and navigations never go there) */
+bool br_port_blocked(int port);
+
 #endif

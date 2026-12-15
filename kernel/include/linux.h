@@ -71,6 +71,8 @@ int  linux_build_stack(AddrSpace *as, const LinuxImage *img, char *const argv[],
 /* kernel/linux/signal.c: builds the handler's frame (an x86-64 Linux rt_sigframe) for signal_deliver; 0 or a negative errno. oldmask is the mask the handler returns to
  * (a kernel signal set, siginfo.h); info is what the handler's siginfo argument shows. */
 int  linux_signal_frame(TrapFrame *tf, int sig, struct gsigaction *act, u64 oldmask, const SigInfo *info);
+/* kernel/linux/signal.c: may a sender of the Linux personality signal `to`? kill(2)'s rule (signal_permitted asks it for such a sender). */
+bool lnx_signal_permitted(const Process *from, const Process *to);
 
 /* kernel/sys/futex.c: what the Linux futex call needs beyond the native operations */
 long futex_wait_deadline(u64 uaddr, u32 val, u64 deadline);

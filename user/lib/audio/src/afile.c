@@ -2,11 +2,13 @@
  * afile.c: the front of libaudio's file readers (see afile.h): finds the kind of a file by its first bytes, opens it, turns whatever it
  * decodes into the samples the sound device takes, mixes many channels down to two, and renders a file to a WAV.
  *
- * The formats themselves are in flac.c (FLAC, RFC 9639), wavext.c (RIFF/WAVE, RF64, BW64), aiff.c (AIFF, AIFF-C) and au.c (Sun .au); the
- * G.711 expansions (ITU-T G.711, the A-law and mu-law tables as algorithms) are here because three of them need them.
+ * The formats themselves are in flac.c (FLAC, RFC 9639), wavext.c (RIFF/WAVE, RF64, BW64), aiff.c (AIFF, AIFF-C), au.c (Sun .au) and mp3.c
+ * (MPEG audio Layer III, ISO/IEC 11172-3 and 13818-3); the G.711 expansions (ITU-T G.711, the A-law and mu-law tables as algorithms) are here
+ * because three of them need them.
  */
 #include "afile_priv.h"
 #include <flac.h>
+#include <mp3.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -278,6 +280,84 @@ static int flac_source_open(int fd, uint64_t size, AudioFileInfo *info, AfSource
     return 0;
 }
 
+/* -------------------------------------------------------------------------------------------------------------- MP3 */
+
+#define TMP_FRAMES_MP3 2048                     /* frames decoded at a time (the front asks for at most TMP_FRAMES) */
+
+typedef struct {
+    AfSource src;
+    Mp3 *m;
+    int fd;
+    int16_t pcm[TMP_FRAMES_MP3 * 2];
+} Mp3Source;
+
+static ssize_t mp3_src_read(AfSource *as, int32_t *out, size_t frames) {
+    Mp3Source *s = (Mp3Source *)as;
+    const Mp3Info *in = mp3_info(s->m);
+    uint64_t at = mp3_tell(s->m);
+    if (frames > TMP_FRAMES_MP3) frames = TMP_FRAMES_MP3;
+    ssize_t n = mp3_read(s->m, s->pcm, frames);
+    if (n < 0) {
+        unsigned sec = in->rate ? (unsigned)(at / in->rate) : 0;
+        snprintf(as->message, sizeof as->message, "%s (near %u:%02u)", mp3_strerror((int)n), sec / 60, sec % 60);
+        as->damaged++;
+        return -EIO;
+    }
+    for (size_t i = 0; i < (size_t)n * in->channels; i++) out[i] = s->pcm[i];
+    return n;
+}
+
+static int mp3_src_seek(AfSource *as, uint64_t frame) { return mp3_seek(((Mp3Source *)as)->m, frame) ? -EIO : 0; }
+static uint64_t mp3_src_concealed(const AfSource *as) { return mp3_concealed(((const Mp3Source *)as)->m); }
+
+static void mp3_src_close(AfSource *as) {
+    Mp3Source *s = (Mp3Source *)as;
+    mp3_close(s->m);
+    if (s->fd >= 0) close(s->fd);
+    free(s);
+}
+
+static int mp3_source_open(int fd, uint64_t size, unsigned flags, AudioFileInfo *info, AfSource **out, char *err, size_t errsz) {
+    Mp3Source *s = calloc(1, sizeof *s);
+    if (!s) return -ENOMEM;
+    s->fd = fd;
+    Mp3IO io = { &s->fd, flac_io_read, flac_io_seek, size };
+    int rc;
+    s->m = mp3_open(&io, &rc);
+    if (!s->m) {
+        af_say(err, errsz, "%s", mp3_strerror(rc));
+        s->fd = -1;                                                             /* the caller closes fd on failure */
+        free(s);
+        return rc == MP3_E_NOMEM ? -ENOMEM : -EINVAL;
+    }
+    if (!(flags & AFILE_QUICK) && !mp3_info(s->m)->length_exact) mp3_scan(s->m);   /* counts the frames: the length is exact */
+    const Mp3Info *in = mp3_info(s->m);
+    snprintf(info->format, sizeof info->format, "MP3");
+    snprintf(info->codec, sizeof info->codec, "MPEG-%s Layer III", in->version == 10 ? "1" : in->version == 20 ? "2" : "2.5");
+    info->rate = in->rate;
+    info->channels = in->channels;
+    info->bits = 16;
+    info->frames = in->total_samples;
+    info->length_known = in->total_samples != 0;
+    info->length_estimated = !in->length_exact;
+    info->bitrate = in->bitrate;
+    info->vbr = in->vbr;
+    snprintf(info->title, sizeof info->title, "%s", in->tags.title);
+    snprintf(info->artist, sizeof info->artist, "%s", in->tags.artist);
+    snprintf(info->album, sizeof info->album, "%s", in->tags.album);
+    snprintf(info->track, sizeof info->track, "%s", in->tags.track);
+    snprintf(info->date, sizeof info->date, "%s", in->tags.date);
+    info->picture_offset = in->tags.picture_offset;
+    info->picture_size = in->tags.picture_size;
+    snprintf(info->picture_mime, sizeof info->picture_mime, "%s", in->tags.picture_mime);
+    s->src.read = mp3_src_read;
+    s->src.seek = mp3_src_seek;
+    s->src.close = mp3_src_close;
+    s->src.concealed = mp3_src_concealed;
+    *out = &s->src;
+    return 0;
+}
+
 /* ---------------------------------------------------------------------------------------------------------- the front */
 
 #define TMP_FRAMES 2048
@@ -348,7 +428,19 @@ static void build_downmix(AudioFile *f) {
     }
 }
 
-/* The kind of a file from its first bytes (an ID3v2 tag in front of a FLAC stream is looked through). */
+/* MPEG audio Layer III frames at `off` (after up to 2 KiB of zero bytes, the padding some taggers leave): a frame header whose frame is followed
+ * by another one of the same stream, or that ends where the file ends. */
+static bool mp3_frames_at(int fd, uint64_t off, uint64_t size) {
+    uint8_t b[4096];
+    if (off >= size) return false;
+    int got = af_pread(fd, off, b, sizeof b);
+    if (got < 4) return false;
+    size_t z = 0;
+    while (z < (size_t)got && z < 2048 && b[z] == 0) z++;
+    return z + 4 <= (size_t)got && mp3_sniff(b + z, (size_t)got - z);
+}
+
+/* The kind of a file from its first bytes. An ID3v2 tag in front is looked through: FLAC may have one, and MP3 files usually do. */
 static const char *detect(int fd, uint64_t size) {
     uint8_t h[16];
     int n = af_pread(fd, 0, h, sizeof h);
@@ -358,11 +450,17 @@ static const char *detect(int fd, uint64_t size) {
         uint64_t skip = 10 + ((uint64_t)(h[6] & 0x7F) << 21 | (uint64_t)(h[7] & 0x7F) << 14 | (uint64_t)(h[8] & 0x7F) << 7 | (h[9] & 0x7F)) + ((h[5] & 0x10) ? 10 : 0);
         uint8_t m[4];
         if (skip + 4 <= size && af_pread(fd, skip, m, 4) == 4 && !memcmp(m, "fLaC", 4)) return "FLAC";
-        return NULL;
+        for (int k = 0; k < 3 && skip + 10 <= size && af_pread(fd, skip, m, 3) == 3 && !memcmp(m, "ID3", 3); k++) {   /* a second tag after the first */
+            uint8_t t[10];
+            if (af_pread(fd, skip, t, 10) != 10) break;
+            skip += 10 + ((uint64_t)(t[6] & 0x7F) << 21 | (uint64_t)(t[7] & 0x7F) << 14 | (uint64_t)(t[8] & 0x7F) << 7 | (t[9] & 0x7F)) + ((t[5] & 0x10) ? 10 : 0);
+        }
+        return mp3_frames_at(fd, skip, size) ? "MP3" : NULL;
     }
     if (n >= 12 && (!memcmp(h, "RIFF", 4) || !memcmp(h, "RF64", 4) || !memcmp(h, "BW64", 4)) && !memcmp(h + 8, "WAVE", 4)) return "WAV";
     if (n >= 12 && !memcmp(h, "FORM", 4) && (!memcmp(h + 8, "AIFF", 4) || !memcmp(h + 8, "AIFC", 4))) return "AIFF";
     if (!memcmp(h, ".snd", 4)) return "AU";
+    if (h[0] == 0xFF && (h[1] & 0xE0) == 0xE0 && mp3_frames_at(fd, 0, size)) return "MP3";
     return NULL;
 }
 
@@ -386,7 +484,7 @@ int afile_open(const char *path, unsigned flags, AudioFile **out, AudioFileInfo 
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); af_say(err, errsz, "not a regular file"); return -EINVAL; }
     uint64_t size = (uint64_t)st.st_size;
     const char *kind = detect(fd, size);
-    if (!kind) { close(fd); af_say(err, errsz, "not a FLAC, WAV, AIFF or AU file"); return -EINVAL; }
+    if (!kind) { close(fd); af_say(err, errsz, "not a FLAC, WAV, AIFF, AU or MP3 file"); return -EINVAL; }
 
     AudioFile *f = calloc(1, sizeof *f);
     if (!f) { close(fd); return -ENOMEM; }
@@ -395,6 +493,7 @@ int afile_open(const char *path, unsigned flags, AudioFile **out, AudioFileInfo 
     if (!strcmp(kind, "FLAC")) rc = flac_source_open(fd, size, &f->info, &src, err, errsz);
     else if (!strcmp(kind, "WAV")) rc = wav_source_open(fd, size, &f->info, &src, err, errsz);
     else if (!strcmp(kind, "AIFF")) rc = aiff_source_open(fd, size, &f->info, &src, err, errsz);
+    else if (!strcmp(kind, "MP3")) rc = mp3_source_open(fd, size, flags, &f->info, &src, err, errsz);
     else rc = au_source_open(fd, size, &f->info, &src, err, errsz);
     if (rc) { close(fd); free(f); return rc; }                                  /* an opener that fails leaves fd to us */
     AudioFileInfo *in = &f->info;
@@ -468,7 +567,7 @@ ssize_t afile_read(AudioFile *f, void *buf, size_t frames) {
 
 int afile_seek(AudioFile *f, uint64_t frame) {
     f->pending = 0;
-    if (f->info.length_known && frame > f->info.frames) frame = f->info.frames;            /* past the end is the end */
+    if (f->info.length_known && !f->info.length_estimated && frame > f->info.frames) frame = f->info.frames;      /* past the end is the end */
     int rc = f->src->seek(f->src, frame);
     if (rc == 0) f->pos = frame;
     return rc;
@@ -491,7 +590,7 @@ void afile_close(AudioFile *f) {
 
 int afile_verify(const char *path, char *summary, size_t summary_size) {
     char kind[12];
-    if (!afile_probe(path, kind)) { af_say(summary, summary_size, "not a FLAC, WAV, AIFF or AU file"); return -EINVAL; }
+    if (!afile_probe(path, kind)) { af_say(summary, summary_size, "not a FLAC, WAV, AIFF, AU or MP3 file"); return -EINVAL; }
     if (!strcmp(kind, "FLAC")) {
         int fd = open(path, O_RDONLY);
         if (fd < 0) { int e = errno; af_say(summary, summary_size, "%s", strerror(e)); return -e; }
@@ -525,7 +624,8 @@ int afile_verify(const char *path, char *summary, size_t summary_size) {
     afile_close(f);
     if (damage) { af_say(summary, summary_size, "%u damaged spot%s, %llu frames read", damage, damage == 1 ? "" : "s", (unsigned long long)frames); return -EIO; }
     if (info.length_known && frames != info.frames) { af_say(summary, summary_size, "%llu frames read, the header says %llu", (unsigned long long)frames, (unsigned long long)info.frames); return -EIO; }
-    af_say(summary, summary_size, "%s has no checksum; every frame reads, %llu frames", info.format, (unsigned long long)frames);
+    if (!strcmp(info.format, "MP3")) af_say(summary, summary_size, "MP3 has no checksum of the audio; every frame decodes, %llu frames", (unsigned long long)frames);
+    else af_say(summary, summary_size, "%s has no checksum; every frame reads, %llu frames", info.format, (unsigned long long)frames);
     return 0;
 }
 

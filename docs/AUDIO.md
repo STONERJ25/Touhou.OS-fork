@@ -24,13 +24,14 @@ staged in the Prismriver Concert Hall.
 | Song engine: pulse / triangle / saw / noise / 2-operator FM voices, the `.tms` pattern format, parser, sequencer | done, tested (pitch, tempo, bar alignment) |
 | Five original songs (`/ScarletDevilMansion/share/music/*.tms`) | done; **nobody has listened to them**: the checks are measurements, not ears |
 | ProTracker `.mod` player (4 to 32 channels, the usual effects, Amiga panning) | done, tested with generated modules (pitch, panning, seeking and twenty effects, each against a model); **never run on a real tracker tune**. `.s3m`, `.xm`, `.it` and 15-sample modules: **not done** |
-| Sound file formats (`afile`): FLAC (RFC 9639), WAV (PCM, float, A-law, mu-law, IMA and Microsoft ADPCM, extensible, RF64/BW64), AIFF and AIFF-C, Sun `.au` | done; FLAC checked against Microsoft's decoder and the reference libFLAC, see "Sound file formats" below; MP3, Ogg Vorbis, Opus, AAC: **not done** |
+| Sound file formats (`afile`): FLAC (RFC 9639), WAV (PCM, float, A-law, mu-law, IMA and Microsoft ADPCM, extensible, RF64/BW64), AIFF and AIFF-C, Sun `.au` | done; FLAC checked against Microsoft's decoder and the reference libFLAC, see "Sound file formats" below; Ogg Vorbis, Opus, AAC: **not done** |
+| MP3 (MPEG-1, 2 and 2.5 Audio Layer III) with ID3v1/ID3v2 tags and cover pictures, in `afile`, `play` and the Jukebox | done (2026-12-15); checked against Windows' own MP3 decoder on 49 streams (30 from Windows' encoder, 19 written to use every Huffman code word and every rare path): RMS difference at most 0.57 of a 16-bit step; 12 to 19 times real time in the QEMU guest. See "MP3" below. Layers I and II, free format: **not done** |
 | `beep`, `play` (sound files, raw, songs, modules; `-i`, `-w`, `-V`), `volume` | done |
 | Reimu's Jukebox (playlist, play/pause/stop/seek, volume, level display, `~/Music`, tags of sound files, gapless albums) | done, GUI-tested |
 | System sounds (login, dialog, error, shutdown) in the shell, greeter, lock screen, Kappa dialogs, switch `nosounds` / `HAKUREI_SOUNDS` / `/Hakurei/etc/hakurei/sounds` | done, tested |
 | Volume control in the panel | done, tested |
 | Recording (capture) | not done (the task called it optional) |
-| Tests | `tests/case_audio.py` (19 tests), `tests/case_audio_formats.py` (`audio_fmt_*`, 7 tests), `tests/audiotools.py`, `tests/modtools.py`, `tests/host/hdatest.c`, `tests/guitext.py`; host tests `tests/host/test_flac.py` (52) and `tests/host/test_audio_formats.py` (48) (see Tests) |
+| Tests | `tests/case_audio.py` (19 tests), `tests/case_audio_formats.py` (`audio_fmt_*`, 7 tests), `tests/case_mp3.py` (`mp3_*`, 6 tests), `tests/audiotools.py`, `tests/modtools.py`, `tests/host/hdatest.c`, `tests/guitext.py`; host tests `tests/host/test_flac.py` (52), `tests/host/test_audio_formats.py` (48) and `tests/host/test_mp3.py` (28); `tests/host/mp3_reference_check.py` (Windows' decoder) (see Tests) |
 
 ## The device
 
@@ -161,7 +162,7 @@ into every program. `audio_open(flags)` returns NULL when the machine
 has no sound (errno says why, `audio_strerror()` says it in words), `audio_set_format`, `audio_write` (blocking, or
 `AUDIO_NONBLOCK` and it returns what fits), `audio_drain`, `audio_flush`, `audio_status`, `audio_get_master` /
 `audio_set_master`; plain PCM WAV files (`audio_wav_open` / `_read` / `_seek`, `audio_wav_save`: the older reader, kept); every kind of
-sampled-sound file through `<afile.h>` (`afile_open` / `_read` / `_seek`, see Sound file formats); tone and noise generators; the
+sampled-sound file through `<afile.h>` (`afile_open` / `_read` / `_seek`, see Sound file formats), MP3 among them (the decoder alone is `<mp3.h>`); tone and noise generators; the
 system sounds (`audio_event`, `audio_event_wait`, `audio_events_enabled`).
 
 ## System sounds
@@ -258,7 +259,7 @@ starts with silence, patterns of 64 rows by 4 channels) so that every number a t
 
 ## Sound file formats
 
-`<afile.h>` (`user/lib/audio/src/afile.c` is the front; `flac.c`, `wavext.c`, `aiff.c`, `au.c` are the formats) reads the sampled-sound
+`<afile.h>` (`user/lib/audio/src/afile.c` is the front; `flac.c`, `wavext.c`, `aiff.c`, `au.c`, `mp3.c` are the formats) reads the sampled-sound
 files that a Touhou music collection or a recording tool leaves on a stick. The kind of a file is found by its first bytes, never by its
 name (`afile_probe`); `afile_open` fills an `AudioFileInfo` (format, codec, rate, channels, significant bits, channel mask, length, tags,
 and the sample format `afile_read` delivers); `afile_read` gives whole frames in the sound device's own sample format; `afile_seek`;
@@ -291,7 +292,8 @@ warning, `play` says so); `play -w` renders it anyway.
 | WAV: other codecs (MP3, WMA, AAC, GSM, ...) | **not done**; named in the error message |
 | AIFF, AIFF-C | PCM 1 to 32 bits big endian (left-justified in whole bytes), `NONE` `twos` `in24` `in32` `sowt` `raw ` `fl32` `FL32` `fl64` `FL64` `ulaw` `ULAW` `alaw` `ALAW`; the 80-bit sample rate; `NAME` and `AUTH` as title and artist; **works**. `ima4` and the other compressions: **not done** |
 | Sun .au | encodings 1 (mu-law), 2 to 5 (PCM of 8, 16, 24 and 32 bits), 6 and 7 (float), 27 (A-law); unknown data size; **works**. The G.721 and G.723 ADPCM encodings: **not done** |
-| MP3, Ogg Vorbis, Opus, AAC, WMA | **not done**, on purpose (see below) |
+| MP3: MPEG-1, MPEG-2 and MPEG-2.5 Audio Layer III | every bit rate, CBR and VBR, mono, stereo, dual channel, joint stereo (mid/side, intensity stereo of both kinds), every block type, mixed blocks, the bit reservoir, CRC; Xing/Info, VBRI and LAME headers (length, encoder delay and padding); ID3v1, ID3v1.1, ID3v2.2, 2.3, 2.4 (title, artist, album, track, date, genre, the cover picture), an APE tag at the end; **works**, see "MP3" below. Layers I and II and free format: **not done** (refused with a sentence) |
+| Ogg Vorbis, Opus, AAC, WMA | **not done** (see "MP3" below for why Vorbis is harder to check) |
 
 **A bad file.** Every number a file gives is checked before it is used (sizes against the file, counts against the data, channel counts,
 rates, partition orders against block sizes, predictor orders, shifts, escape widths, every reconstructed FLAC sample against its bit
@@ -365,14 +367,109 @@ ADPCM file with a table of its own is checked against the generator only; the do
 of the same formulas); the AIFF 80-bit rate is checked only against the generator (and against `aifc`'s own parsing of the same files).
 AIFF, AU, float WAV, RF64 and the tags have no Windows check (Python's `aifc`, `sunau`, `scipy` and the generator are the references).
 
-**MP3 and Vorbis.** They are not in the Jukebox on purpose: their decoders need long tables (the Huffman tables, the scale factor bands,
-the synthesis window, the IMDCT windows for MP3; the floor and residue codebooks and the window shapes for Vorbis), and a decoder that is
-nearly right is worse than none. On this development PC there is a way to check an MP3 decoder: Windows' Media Foundation has an MP3
-*encoder* (`MediaEncodingProfile.CreateMp3`, tried: it works) and an MP3 *decoder*, so streams of known audio and a reference decode are
-available (MP3 decoding is not bit-exact across implementations; ISO/IEC 11172-4 judges a decoder by its RMS error against the reference
-decoder, which is the bound to test against, and any table typo shows up as a large error). For Vorbis nothing independent is installed
-(no libvorbis, no ffmpeg; the Web Media Extensions are not part of Windows 10/11 by default), so a Vorbis decoder could only be tested
-against an encoder written for the purpose.
+### MP3
+
+`user/lib/audio/src/mp3.c` (`<mp3.h>`; the tables that no formula gives are in `mp3tab.h`) decodes MPEG audio Layer III, written from the published
+descriptions of ISO/IEC 11172-3 (MPEG-1) and 13818-3 (the lower rates of MPEG-2), the MPEG-2.5 extension, the Xing, VBRI and LAME header layouts and the
+ID3 specifications; no other decoder's code was looked at. Like `flac.c` it is plain C without operating-system calls (an `Mp3IO` of a read and a seek
+callback), so the host tests link the very same source. `afile` wraps it: format `MP3`, codec `MPEG-1 Layer III` (or 2, 2.5), 16-bit samples (rounded to
+the nearest, clipped), the bit rate and the cover picture in `AudioFileInfo`.
+
+* **Decoded.** Frame headers of all three versions and all nine sample rates (8 to 48 kHz), every bit rate, CBR and VBR; side information, the bit
+  reservoir (`main_data_begin`, checked against what the stream has: a stream cut out of a longer one reports the frames whose data is missing and plays
+  them as silence); MPEG-1 scale factors with scale factor selection information (`scfsi`), MPEG-2 scale factors with their four partitions and the
+  intensity stereo variant; Huffman decoding with all 29 tables (escape bits up to 13) and both count1 tables; requantization with preemphasis
+  (`pretab`), `scalefac_scale` and subblock gains; mid/side and intensity stereo (MPEG-1 positions 0 to 6, MPEG-2 positions with both scales and the
+  "illegal" positions), also together; reordering of short blocks; alias reduction; the IMDCT with the windows of all four block types and mixed
+  blocks; frequency inversion; the polyphase synthesis filterbank. CRC-16 of protected frames is checked. The length comes from a Xing/Info or VBRI
+  frame count when there is one (that frame is not audio); a LAME header's encoder delay plus the decoder's own 529 samples are cut at the start and
+  its padding at the end, so an album encoded by LAME plays without gaps. Without such a header `afile_open` counts the frames (it reads the file's
+  frame headers once: `play -i`, `-w`, `-V` and playing get the exact length), except with `AFILE_QUICK`, which the Jukebox uses for its list and for
+  playing (a gapless switch must not wait for a whole file to be read): then the length is an estimate from the size and the first frame's bit rate,
+  shown but never taken as the end. Nothing is cut without a LAME header: the output is every sample of every frame, as the standard's decoder gives it.
+* **Tags.** ID3v2.2, 2.3 and 2.4 in front (several tags after each other, an extended header, a footer, unsynchronisation of the whole tag or of one
+  frame, the data length indicator, compressed and encrypted frames skipped), text in Latin-1, UTF-16 with either byte order mark, UTF-16BE and UTF-8:
+  `TIT2` `TPE1` `TALB` `TRCK` `TYER`/`TDRC` `TCON` (`TT2` `TP1` `TAL` `TRK` `TYE` `TCO` in 2.2); the picture (`APIC`, 2.2's `PIC`): the front cover if there
+  is one, else the first, given as an offset and a size in the file (a picture whose bytes are unsynchronised is not given). ID3v1 and v1.1 (the track) at
+  the end; ID3v2 wins where both say something. An APE tag before the ID3v1 tag is left out of the audio (its fields are not read).
+* **Refused.** Layers I and II, free format (bit rate index 0), a stream that changes its sample rate or its number of channels (the frames of the other
+  kind are skipped as junk). **Approximated:** mixed blocks at 8 kHz (MPEG-2.5), whose band tables do not line up with the 36 lines of the long part:
+  decoded with the same rules as the other rates, never seen in a real file and not compared with anything.
+* **Arithmetic.** Single precision floating point. The tables that a formula gives (the IMDCT and synthesis cosines and windows, `x^(4/3)`, the powers of
+  `2^(1/4)`, the alias and intensity factors) are computed at the first open by the decoder's own sine, cosine and cube root (Taylor series and Newton's
+  method in double precision), never by the C library, and no expression depends on contraction or reassociation, so gcc on the host and clang in the
+  guest give the same samples bit for bit (`mp3_render` and `mp3_speed` compare them). The synthesis computes its 32-point DCT by halves (Lee's
+  factorization), the IMDCT uses the symmetries of its output (18 sums of 18 products), and subbands above the last non-zero line are not transformed.
+* **Damage.** A frame whose side information or Huffman data does not hold together, or whose CRC fails, is reported once (`mp3_read` returns a
+  negative code; `play` and the Jukebox say it once and carry on) and decoded as silence of its own length, so the position stays right; bytes that are
+  not a frame are skipped to the next header that is followed by another one (no samples are lost: junk never enters the bit reservoir); a file cut in
+  the middle of a frame says so and gives the whole frames before the cut; bytes after the last frame that are not a frame (an unknown tag) end the
+  stream quietly. Every value from the stream is checked before it is used (big values, region boundaries, table numbers, `part2_3_length` against the
+  data there is, scale factor band indexes, the reservoir, tag sizes).
+* **Memory.** A 64 KiB read buffer, the decoder's state (about 30 KiB: the reservoir, the overlap, the synthesis filter's memory, one frame of output)
+  and, once a file has been seeked in or its frames counted, the file offsets of its frames (4 bytes a frame, about 550 KiB for an hour at 44.1 kHz).
+  Tables: about 60 KiB, shared by every decoder of the program.
+* **Seeking** is exact: the frames before the target are walked header by header (and remembered), the bit reservoir is refilled from as far back as
+  the target's previous frame may refer to, that previous frame is decoded and thrown away (which brings the overlap of the IMDCT and the synthesis
+  filter to the state a decode from the start would have), and the samples of the target's frame before the target are dropped: what is read after a
+  seek is bit for bit what a decode from the start gives there (`seektest`: 300 random seeks in each of six kinds of stream).
+* **Speed.** In the QEMU guest on the development PC (software emulation, a PC busy with other agents' guests): a 30 s, 128 kbit/s, 44.1 kHz stereo file
+  is decoded (`play -V`) at 12 to 16 times real time and rendered to a WAV (`play -w`) at 12 to 19 times (two runs of `mp3_speed`, which asserts 1.5,
+  with the other agents' guests running: 15.5 and 18.6, then 12.4 and 12.0): 5 to 8 percent of one CPU while the Jukebox plays it. Before the synthesis's DCT was done by halves (80 products a time slot instead of 1024) it was 11.8 and 10.9
+  times; the IMDCT (324 products a subband) is now about half of the work and the next thing to make faster.
+
+**How it was checked.** MP3 decoders are not bit-exact with each other: ISO/IEC 11172-4 judges a decoder by the RMS of its difference from the reference
+decoder, less than 2^-15/sqrt(12) of full scale (0.29 of a 16-bit step) for "full accuracy" and 2^-11/sqrt(12) (4.6 steps) for "limited accuracy". There is
+no MP3 tool in WSL and nothing may be downloaded, but Windows has an MP3 encoder and an MP3 decoder (Media Foundation), and that is the oracle:
+
+* `tests/host/mp3_reference_check.py` (Windows; about two minutes) writes synthetic signals as WAV files (tones, a logarithmic sweep, white noise, one
+  noise in both channels, silence, clicks that force short blocks, a square wave, a signal near full scale, chords; mono and stereo; every sample rate),
+  has **Windows' encoder** make 30 MP3 files of them (`tests/host/mp3_mf.ps1 -EncodeList`: `Windows.Media.Transcoding` with
+  `MediaEncodingProfile.CreateMp3`; it writes MPEG-1, MPEG-2 and MPEG-2.5 streams, joint stereo with mid/side and intensity stereo, all four block
+  types), has **Windows' decoder** decode them to 32-bit floating point (`-DecodeList -Float`: a Media Foundation source reader), decodes them with this
+  decoder (`tests/host/mp3tool.c decode --float` in WSL) and compares. Windows' decoder leaves out the first 528 samples (the filterbank's delay) and
+  clips its floating point output to full scale; the comparison finds the lag (it must be 528) and clips this decoder's output the same way.
+* The same script has `tests/host/mp3gen.py`, a Layer III *writer* of this project (not an encoder: it puts chosen quantized values, scale factors and
+  block types into valid frames), make 19 more streams that use what Windows' encoder does not: **every code word of all 29 Huffman tables** (each table
+  number with its own escape bits), mixed blocks (MPEG-1 and MPEG-2, one and two tables), start and stop blocks of MPEG-2 and 2.5 with two tables, scale
+  factor selection information, CRC-protected frames of MPEG-1 and 2, intensity stereo with every position in long and short blocks (MPEG-1, also with
+  mid/side; MPEG-2 with both scales and illegal positions), a variable bit rate stream (32 to 256 kbit/s frame by frame) behind a Xing frame, and a bit
+  reservoir used to its limit with the padding bit on and off. The writer reads its
+  tables from the decoder's `mp3tab.h`, so a wrong table entry would be wrong in both: Windows' decoder reading the writer's streams is what shows that the
+  tables are right.
+* **Result (2026-12-15): all 49 streams agree.** The largest RMS difference is 0.574 of a 16-bit step and the largest single difference 1.02 steps; the
+  difference is white noise of 0.4 to 0.57 steps on every kind of signal, which is Windows' decoder rounding inside (it is not at "full accuracy"
+  itself; this decoder computes in floating point throughout). Per stream: sine 0.407, sweep 0.392, white noise 0.494, correlated noise 0.510, silence
+  0 (both exactly zero), clicks 0.563, square 0.315, near full scale 0.434 (689 samples beyond full scale), chords 0.506 (44.1 kHz stereo at 128 kbit/s);
+  44.1 kHz mono 0.377 and 0.563; 320 and 32 kbit/s 0.486 and 0.504; 48 kHz 0.388 and 0.568; 32 kHz 0.494 and 0.564; MPEG-2 at 16, 22.05 and 24 kHz 0.376
+  to 0.574; MPEG-2.5 at 8, 11.025 and 12 kHz 0.391 to 0.562; the generated streams 0.511 to 0.558 (the full table: `build/mp3-reference/report.txt`).
+* **What the comparison found**, both cases where the text can be read two ways: (1) intensity stereo in the highest band (long band 21, short band 12),
+  which has no scale factor in the stream: Windows takes its position as 0 (the value of a scale factor that is not sent), not the position of the band
+  below; the first version copied the band below and differed wherever the left channel had anything above 16 kHz. (2) Where region 1 of the Huffman
+  data starts in an MPEG-2 mixed block: after eight entries of the block's own band list (the long bands up to line 36, then the short bands one window at
+  a time), line 48 at 16 to 24 kHz; line 36 and long band 8 (54) both decode Windows' streams wrongly, which streams written with each candidate showed.
+* `tests/host/test_mp3.py` (WSL, sanitizers): the Huffman tables are complete prefix codes (Kraft sum exactly 1, no word the beginning of another), the
+  synthesis window's prototype filter is smooth and peaks in the middle, the band tables are sane; every code word decodes; silence is exactly zero; the
+  LAME delay and padding cut exactly what they say; Xing and VBRI frame counts; the estimate and the count of frames; ID3v2.2/2.3/2.4 in every text encoding,
+  unsynchronisation, footers, extended headers, pictures at the right offset, ID3v1/1.1, APE, padding (the audio is the same with and without tags); 300
+  random seeks in each of six kinds of stream equal a full decode; a stream cut at 48 places gives exactly the frames before the cut; junk between frames
+  costs no sample; a damaged frame is silence of its own length and everything two frames on is exact again; a CRC failure; a stream cut out of a longer
+  one; a mutation fuzz of 4000 damaged streams (bit flips, bytes, cuts, deleted and duplicated chunks, extreme values; each opened, read to the end,
+  seeked in, scanned; of the writer's streams with tags, CRC, a LAME header and joint stereo, and of three of Windows' when they are there) with no
+  fault and no hang; and the class `AgainstWindows` compares the files `mp3_reference_check.py` left in `build/mp3-reference`.
+* `tests/case_mp3.py` (QEMU): `mp3_render` (ten files of every version, tags of 2.3 and 2.4: the guest's `play -w` equals the host decoder bit for bit,
+  `play -V`, four seeks with `play -s -t -w`, `play -i`), `mp3_damage` (cut, junk, a damaged frame, a fake: the same samples as the host, the messages,
+  `play -V`, the Jukebox's list), `mp3_jukebox_list`, `mp3_jukebox_cover` (GUI: the trace names the cover, the screen shows it), `mp3_device` (`play`
+  through the HDA card and the capture backend: 1000 Hz at 0.5 on the left, 440 Hz at 0.3 on the right, then an MPEG-2 sweep), `mp3_speed`. All six
+  pass (2026-12-15, on the branch's last build).
+
+What is **not** shown: no MP3 from another encoder (LAME, ffmpeg, iTunes) was available, so the LAME header's delay and padding are checked only against
+the writer's own headers (the layout is the one LAME documents, not compared with a LAME file), and so are VBRI headers; Windows' encoder writes neither
+(it writes an ID3v2 tag with an iTunes gapless comment, which is not read). Free format and Layers I and II are not decoded. Nothing was played on a real
+sound card or heard by a person.
+
+**Vorbis** is harder: nothing independent is installed (no libvorbis, no ffmpeg; the Web Media Extensions are not part of Windows 10/11 by default), so a
+Vorbis decoder could only be tested against an encoder written for the purpose.
 
 ## Reimu's Jukebox
 
@@ -380,7 +477,7 @@ against an encoder written for the purpose.
 the start menu as *Reimu's Jukebox*, window title "Jukebox - <song>". The window is the Prismriver Concert Hall: a stage with
 curtains and spotlights where Lunasa (violin, the low part of the sound), Merlin (trumpet, the middle) and Lyrica (keyboard,
 the high part) bob and glow with the music, and an orchestra pit below that is a 32 band spectrum with peak caps. On the left
-the playlist (the shipped songs, then `~/Music` and the folders inside it, three levels deep, each sorted by name: `*.tms`, `*.mod`, `*.flac`, `*.wav`, `*.aif`/`*.aiff`/`*.aifc`, `*.au`; then anything opened with *Open music...*); under the stage
+the playlist (the shipped songs, then `~/Music` and the folders inside it, three levels deep, each sorted by name: `*.tms`, `*.mod`, `*.flac`, `*.wav`, `*.aif`/`*.aiff`/`*.aifc`, `*.au`, `*.mp3`; then anything opened with *Open music...*); under the stage
 the title and mood, a seek bar with the time, previous / play-pause / stop / next, and the master volume with a mute
 button. Keys and options are in `jukebox(1)`; `--trace` prints one line per event (the tests read those), `--list` prints the
 playlist and exits.
@@ -389,9 +486,11 @@ How it plays: no thread and no helper process. The window's tick (45 ms while pl
 (`AUDIO_GET_STATUS`), renders or reads more until about 450 ms are queued, and writes it with a non-blocking stream. The
 position shown is what has been rendered minus what is still queued and in the hardware ring. Pausing, seeking and stopping
 flush the stream (heard at once) and, on resume, seek the source to the remembered position. The levels come from a 512
-point FFT of the audio around the position being heard. Sound files (FLAC, WAV in all its kinds, AIFF, AU: see Sound file
+point FFT of the audio around the position being heard. Sound files (FLAC, WAV in all its kinds, AIFF, AU, MP3: see Sound file
 formats) stream from disk through `afile`; their tags give the list entry its title ("Artist - Title") and the album and format
-(`FLAC 44.1 kHz 16-bit stereo`) go on the second line; a file that does not parse stays in the list with a warning icon and
+(`FLAC 44.1 kHz 16-bit stereo`, `MP3 128 kbit/s 44.1 kHz stereo`) go on the second line; an MP3's cover picture (ID3v2 `APIC`, decoded by libimg when the
+track is loaded) is shown small in front of the title and, when the stage has room above the sisters, in a gold frame on the back wall (`--list` prints
+a second line for a file with a cover: the album and format and the picture's kind and size); a file that does not parse stays in the list with a warning icon and
 the decoder's message (a song or module likewise); a file the user names, or opens with *Open music...*, is looked into whatever its name is.
 A damaged spot in a FLAC file is skipped and said once in the status line. When the next track has the same rate, channels and sample
 size, it is opened behind the one that ends and the stream is never emptied (gapless, see above).
@@ -480,13 +579,26 @@ no QEMU: `python tools/hosttest.py discover -s tests/host -p "test_flac.py"` and
 which still has `audioop`, `aifc` and `sunau`); `python tests/host/flac_reference_check.py` (Windows) checks the FLAC decoder against Microsoft's
 decoder and the reference libFLAC.
 
+MP3 (see "MP3" under Sound file formats for what each test shows):
+
+* `python tools/qemu-slot.py --slots 3 -- python tests/run_all.py mp3_` runs `tests/case_mp3.py` (about four minutes; the MP3 files are made by Windows'
+  encoder the first time and cached in `build/mp3-cache`, so these tests run on Windows only): `mp3_render`, `mp3_damage`, `mp3_jukebox_list`,
+  `mp3_jukebox_cover`, `mp3_device`, `mp3_speed`.
+* `python tests/host/mp3_reference_check.py` (Windows, about two minutes; `--keep` reuses the files and Windows' decodes of an earlier run): the 49
+  streams against Windows' decoder, a table of the differences, and the coverage of the decoder's paths and code words (`mp3tool stats`).
+* `python tools/hosttest.py discover -s tests/host -p "test_mp3.py"` (WSL, about five minutes, most of it the fuzz; `MP3_FUZZ=N` sets its size): 28
+  tests; the class `AgainstWindows` uses what `mp3_reference_check.py` left in `build/mp3-reference` and is skipped without it.
+* Tools: `tests/host/mp3tool.c` (the decoder on the host: `info`, `decode [--float]`, `seek`, `seektest`, `scan`, `fuzz`, `stats`; `MP3_TRACE=1` prints a
+  line per granule), `tests/host/mp3gen.py` (the Layer III writer), `tests/host/mp3files.py` (signals, Windows' encoder with its cache, ID3 tags, a PNG
+  writer for covers), `tests/host/mp3_mf.ps1` (Windows' encoder and decoder from PowerShell, no SDK).
+
 ## Known limits and what is left
 
 * Nothing has run on real hardware (see "Not verified" under Intel HDA). The first thing to do on the Dell is
   `cat /proc/audio`, `dmesg | grep Nitori` and `beep`.
 * The songs were never listened to; they are written to be bar-aligned, in key, and at sane levels, which is what is
   measured. The mix is quiet at the default master volume of 60 (peaks around 0.2 of full scale): turn it up.
-* MP3, Ogg Vorbis, Opus, AAC and WMA files are not read (see Sound file formats for why and how an MP3 decoder could be checked); Ogg FLAC is not either.
+* Ogg Vorbis, Opus, AAC and WMA files are not read, nor MP3's Layers I and II (see Sound file formats); Ogg FLAC is not either.
 * Only ProTracker `.mod` files are read (see Tracker modules); S3M, XM and IT are not, and the `.mod` player has been
   heard by no one: no real tracker tune has been played through it. One tempo per `.tms` song. Voices are monophonic
   (chords are written as arpeggios or on several channels). No recording, no per-application volume in the panel (the

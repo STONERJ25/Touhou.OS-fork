@@ -78,6 +78,7 @@ void    vmm_free_user_pml4(paddr_t pml4);           /* frees user page tables an
 int     vmm_map(paddr_t pml4, u64 virt, paddr_t phys, u64 flags);       /* 4 KiB page; 0 on success */
 paddr_t vmm_unmap(paddr_t pml4, u64 virt);          /* returns the physical page that was mapped, or 0 */
 paddr_t vmm_translate(paddr_t pml4, u64 virt, u64 *flags);              /* 0 if unmapped */
+u64     vmm_count_present(paddr_t pml4, u64 start, u64 end, u64 need, bool (*skip)(paddr_t frame));   /* mapped user pages of [start, end) with the flags `need` */
 void    vmm_switch(paddr_t pml4);
 void   *ioremap(paddr_t phys, size_t size, u64 flags);                  /* flags: PTE_PCD for UC, PTE_PWT for WC (PAT) */
 void   *kstack_alloc(size_t size);                  /* guard-paged kernel stack, returns the LOW address */

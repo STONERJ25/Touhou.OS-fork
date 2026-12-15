@@ -23,40 +23,13 @@
 #include <sys/mman.h>
 #include "winrun.h"
 #include "unwind.h"
+#include "seh.h"
 
-#define WINAPI_ __attribute__((ms_abi))
-
-typedef struct ExcRecord {                      /* EXCEPTION_RECORD (152 bytes on x64) */
-    uint32_t code, flags;
-    struct ExcRecord *chain;
-    uint64_t address;
-    uint32_t nparams, pad;
-    uint64_t info[15];
-} ExcRecord;
-_Static_assert(sizeof(ExcRecord) == 152, "EXCEPTION_RECORD is 152 bytes");
-typedef struct { ExcRecord *rec; WinContext *ctx; } ExcPointers;
-typedef struct DispatcherContext {              /* DISPATCHER_CONTEXT (x64) */
-    uint64_t control_pc, image_base;
-    const RtFunc *function_entry;
-    uint64_t establisher_frame, target_ip;
-    WinContext *context;
-    void *language_handler;
-    const void *handler_data;
-    void *history_table;
-    uint32_t scope_index, fill;
-} DispatcherContext;
-_Static_assert(sizeof(DispatcherContext) == 80, "DISPATCHER_CONTEXT is 80 bytes");
 typedef int (WINAPI_ *LangHandler)(ExcRecord *, uint64_t frame, WinContext *, DispatcherContext *);
 typedef int32_t (WINAPI_ *Filter)(ExcPointers *, uint64_t frame);
 typedef void (WINAPI_ *Termination)(uint8_t abnormal, uint64_t frame);
 typedef int32_t (WINAPI_ *TopFilter)(ExcPointers *);
 
-enum { ExceptionContinueExecution, ExceptionContinueSearch };
-#define EXCEPTION_NONCONTINUABLE     0x01
-#define EXCEPTION_UNWINDING          0x02
-#define EXCEPTION_EXIT_UNWIND        0x04
-#define EXCEPTION_TARGET_UNWIND      0x20
-#define EXCEPTION_SOFTWARE_ORIGINATE 0x80      /* what Windows 11 sets on a RaiseException (the seh test program prints flags 128) */
 #define EXCEPTION_EXECUTE_HANDLER    1
 #define EXCEPTION_CONTINUE_SEARCH    0
 #define EXCEPTION_CONTINUE_EXECUTION (-1)
@@ -73,27 +46,29 @@ enum { ExceptionContinueExecution, ExceptionContinueSearch };
 #define STATUS_BREAKPOINT              0x80000003u
 #define STATUS_SINGLE_STEP             0x80000004u
 #define STATUS_STACK_OVERFLOW          0xC00000FDu
-#define STATUS_STACK_BUFFER_OVERRUN    0xC0000409u     /* what a fast fail (__fastfail, int 0x29) ends the process with */
 #define STATUS_LONGJUMP                0x80000026u
-#define STATUS_UNWIND_CONSOLIDATE      0x80000029u
 
 /* SA_NATIVE_FAULTS and SA_NATIVE_ONSTACK: shared/syscall.h (through signal.h) */
-
-#define EXCEPTION_NESTED_CALL     0x10
-#define EXCEPTION_COLLIDED_UNWIND 0x40
 
 /* The exception-handling operations in progress on this thread, innermost first (in the TEB's winrun part): a dispatch, an unwind, the call of a
  * consolidation callback. Each record lives in the frame of the native function doing the work, so it lies above every Windows frame that work called.
  * windows-console: a walk (of a dispatch or of an unwind) that comes up from Windows frames into winrun's own code has reached the operation whose handler,
  * filter or callback those frames belong to, and goes on where that operation stands (resume_walk): this is how an exception raised in a filter, in a
- * termination handler during an unwind (a collided unwind) or in a C++ catch block (run by a consolidation callback) finds the frames above. */
-enum { OP_DISPATCH, OP_UNWIND, OP_CONSOLIDATE };
+ * termination handler during an unwind (a collided unwind) or in a C++ catch block (run by a consolidation callback) finds the frames above.
+ * C++ (docs/WINDOWS.md, "C++ exceptions and RTTI"): OP_GUARD is a call of the C++ runtime (cxx.c: a destructor during unwinding, a copy constructor
+ * building a catch object) that an exception must not leave: a dispatch that comes up to it shows the exception to its hook first (std::terminate for a C++
+ * exception) and otherwise walks on; an OP_CONSOLIDATE may carry a hook too, called once when an unwind passes it (the C++ catch block it runs is left
+ * by an exception: its exception object is destroyed then, between the frames below the catch block and the frame of its function, as on Windows). */
+enum { OP_DISPATCH, OP_UNWIND, OP_CONSOLIDATE, OP_GUARD };
 typedef struct Op {
     struct Op *prev;
     int kind, depth;
     const WinContext *ctx;      /* OP_DISPATCH: the exception's context; OP_UNWIND: the context of RtlUnwindEx's caller, NULL when winrun started it */
     WinContext *at;             /* the context of the frame whose handler runs now (NULL: none); OP_CONSOLIDATE: the target frame's context */
     struct DispatcherContext *dc;       /* OP_UNWIND: that handler's dispatcher context (its scope index) */
+    void (*hook)(void *, ExcRecord *);  /* OP_GUARD, OP_CONSOLIDATE: see above */
+    void *hook_arg;
+    int hooked;                 /* OP_CONSOLIDATE: the hook ran */
 } Op;
 #define TOP (*(Op **)win32_seh_top())
 
@@ -197,16 +172,30 @@ static const char *code_name(uint32_t c) {
     case STATUS_BREAKPOINT: return "breakpoint";
     case STATUS_NONCONTINUABLE: return "noncontinuable exception";
     case STATUS_STACK_OVERFLOW: return "stack overflow";
+    case 0xE06D7363u: return "C++ exception";
     }
     return "exception";
 }
 
-/* Nobody handled it: the unhandled exception filter may still continue execution (returns); otherwise the process ends with the code, without
- * DLL_PROCESS_DETACH, as a Windows process does. */
+static int walk_unwind(WinContext *ctx, uint64_t target_frame, uint64_t target_ip, ExcRecord *rec, Op *u);
+
+/* Nobody handled it: the unhandled exception filter may still continue execution (returns); otherwise every frame is unwound (the termination handlers
+ * and the C++ destructors run: Windows 11 does that before the process ends, tests/win/cxxsrc/eh.cpp "unhandled"), and the process ends with the code,
+ * without DLL_PROCESS_DETACH, as a Windows process does. */
 static void unhandled(ExcRecord *rec, WinContext *ctx) {
     if (g_top_filter) {
         ExcPointers ep = { rec, ctx };
         if (g_top_filter(&ep) == EXCEPTION_CONTINUE_EXECUTION) return;
+    }
+    if (!(rec->flags & EXCEPTION_UNWINDING)) {
+        Op u = { TOP, OP_UNWIND, TOP ? TOP->depth + 1 : 0, NULL, NULL, NULL, NULL, NULL, 0 };
+        if (u.depth <= 32) {
+            WinContext c = *ctx;
+            rec->flags |= EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND;
+            TOP = &u;
+            walk_unwind(&c, 0, 0, rec, &u);
+            TOP = u.prev;
+        }
     }
     fflush(NULL);
     fprintf(stderr, "winrun: unhandled exception 0x%08x (%s) at 0x%llx\n", rec->code, code_name(rec->code), (unsigned long long)rec->address);
@@ -233,10 +222,11 @@ static void unhandled(ExcRecord *rec, WinContext *ctx) {
  *   an unwind meets a dispatch: it goes on from that dispatch's exception context: the frames between that fault and the target are unwound as well;
  *   an unwind meets an unwind (a collided unwind): it goes on at the frame the other unwind was in, with its scope index (the termination handlers that
  *     already ran stay done), and the other unwind is abandoned;
- *   either meets a consolidation callback: it goes on at the target frame of that unwind, as if the callback had been called from there.
+ *   either meets a consolidation callback: it goes on at the target frame of that unwind, as if the callback had been called from there;
+ *   a dispatch meets a guarded call of the C++ runtime: its hook sees the exception (and may end the process), then the walk looks further.
  * 0 when there is no such operation (the walk ends there, as before). */
 static int resume_walk(WinContext *cur, const Op *self, int unwinding, ExcRecord *rec, uint32_t *scope) {
-    for (const Op *o = self->prev; o; o = o->prev) {
+    for (Op *o = self->prev; o; o = o->prev) {
         if ((uint64_t)o <= cur->r[REG_RSP]) continue;
         switch (o->kind) {
         case OP_DISPATCH:
@@ -256,8 +246,15 @@ static int resume_walk(WinContext *cur, const Op *self, int unwinding, ExcRecord
             if (o->ctx) { *cur = *o->ctx; return 1; }
             continue;                           /* started by __C_specific_handler: the dispatch around it decides */
         case OP_CONSOLIDATE:
+            if (unwinding && o->hook && !o->hooked) {
+                o->hooked = 1;
+                o->hook(o->hook_arg, rec);
+            }
             *cur = *o->at;
             return 1;
+        case OP_GUARD:
+            if (!unwinding && o->hook) o->hook(o->hook_arg, rec);
+            continue;
         }
     }
     return 0;
@@ -265,7 +262,7 @@ static int resume_walk(WinContext *cur, const Op *self, int unwinding, ExcRecord
 
 /* 1 when a handler answered "continue execution" (ctx holds the context to go on with), 0 when no frame handled it */
 static int dispatch(ExcRecord *rec, WinContext *ctx) {
-    Op d = { TOP, OP_DISPATCH, TOP ? TOP->depth + 1 : 0, ctx, NULL, NULL };
+    Op d = { TOP, OP_DISPATCH, TOP ? TOP->depth + 1 : 0, ctx, NULL, NULL, NULL, NULL, 0 };
     if (d.depth > 32) fatal("exceptions nested more than 32 deep");
     TOP = &d;
     if (vectored(rec, ctx)) { TOP = d.prev; return 1; }
@@ -308,6 +305,7 @@ static void dispatch_or_end(ExcRecord *rec, WinContext *ctx) {
  * callback in ExceptionInformation[0] with the record (a C++ runtime's catch block runs inside it), on the stack below the target frame, and goes on at
  * the address it returns. Windows 11 behaves that way in tests/win/crtsrc/console.c. */
 static __attribute__((noreturn)) void restore_with(WinContext *ctx, ExcRecord *rec) {
+    cxx_cut(ctx->r[REG_RSP]);                   /* C++: the catch blocks whose frames lie below the new RSP are over (cxx.c) */
     if (rec && rec->code == STATUS_LONGJUMP && rec->nparams >= 1 && rec->info[0]) {
         const uint64_t *jb = (const uint64_t *)rec->info[0];
         ctx->r[REG_RBX] = jb[1]; ctx->r[REG_RSP] = jb[2]; ctx->r[REG_RBP] = jb[3]; ctx->r[REG_RSI] = jb[4]; ctx->r[REG_RDI] = jb[5];
@@ -320,7 +318,7 @@ static __attribute__((noreturn)) void restore_with(WinContext *ctx, ExcRecord *r
         memcpy(ctx->fxsave, &fcw, 2);
         memcpy(ctx->fxsave + 160 + 6 * 16, jb + 12, 10 * 16);
     } else if (rec && rec->code == STATUS_UNWIND_CONSOLIDATE && rec->nparams >= 1 && rec->info[0]) {
-        Op c = { TOP, OP_CONSOLIDATE, TOP ? TOP->depth + 1 : 0, NULL, ctx, NULL };
+        Op c = { TOP, OP_CONSOLIDATE, TOP ? TOP->depth + 1 : 0, NULL, ctx, NULL, NULL, NULL, 0 };
         TOP = &c;
         void *next = ((void *(WINAPI_ *)(ExcRecord *))rec->info[0])(rec);
         TOP = c.prev;
@@ -329,9 +327,41 @@ static __attribute__((noreturn)) void restore_with(WinContext *ctx, ExcRecord *r
     winrun_restore_context(ctx);
 }
 
+/* The frames of an unwind, from ctx outwards: every frame's UNW_FLAG_UHANDLER handler is called with EXCEPTION_UNWINDING (and EXCEPTION_TARGET_UNWIND in the
+ * target frame). 1 when the target frame was reached (ctx is then its context); 0 when the walk ended first, which an exit unwind (target_frame 0) expects.
+ * A walk that reaches winrun's own code goes on through the operations in progress (resume_walk). */
+static int walk_unwind(WinContext *ctx, uint64_t target_frame, uint64_t target_ip, ExcRecord *rec, Op *u) {
+    uint64_t lo, hi;
+    stack_bounds(&lo, &hi);
+    uint32_t scope = 0;
+    int walked = 0;
+    for (;;) {
+        WinContext next = *ctx;
+        Frame f;
+        if (!step(&next, UNW_FLAG_UHANDLER, &f, lo, hi)) {
+            if (walked && !winrun_module_at(ctx->rip) && resume_walk(ctx, u, 1, rec, &scope)) continue;
+            return 0;
+        }
+        walked = 1;
+        if (target_frame && f.frame > target_frame) return 0;
+        if (f.frame == target_frame) rec->flags |= EXCEPTION_TARGET_UNWIND;
+        if (f.hrva) {
+            DispatcherContext dc = { f.pc, f.m->base, f.fe, f.frame, target_ip, ctx, (void *)(f.m->base + f.hrva), (const void *)(f.m->base + f.drva), NULL,
+                                     scope, 0 };
+            u->at = ctx;
+            u->dc = &dc;
+            ((LangHandler)(f.m->base + f.hrva))(rec, f.frame, ctx, &dc);
+            u->at = NULL;
+            u->dc = NULL;
+        }
+        scope = 0;
+        if (f.frame == target_frame) return 1;
+        *ctx = next;
+    }
+}
+
 /* RtlUnwindEx's work: unwinds from the caller's context (or, for the unwind __C_specific_handler starts, from the exception context of the dispatch that
- * called it) up to the frame target_frame, running the termination handlers on the way, and continues there at target_ip with RAX = retval. A walk that
- * reaches winrun's own code goes on through the operations in progress (resume_walk). */
+ * called it) up to the frame target_frame, running the termination handlers on the way, and continues there at target_ip with RAX = retval. */
 static __attribute__((noreturn)) void do_unwind(uint64_t target_frame, uint64_t target_ip, ExcRecord *rec, uint64_t retval, const WinContext *caller) {
     WinContext ctx;
     const Op *d = TOP;
@@ -347,40 +377,35 @@ static __attribute__((noreturn)) void do_unwind(uint64_t target_frame, uint64_t 
         rec = &local;
     }
     rec->flags |= EXCEPTION_UNWINDING | (target_frame ? 0 : EXCEPTION_EXIT_UNWIND);
-    Op u = { TOP, OP_UNWIND, TOP ? TOP->depth + 1 : 0, caller, NULL, NULL };
+    Op u = { TOP, OP_UNWIND, TOP ? TOP->depth + 1 : 0, caller, NULL, NULL, NULL, NULL, 0 };
     if (u.depth > 32) fatal("exceptions nested more than 32 deep");
     TOP = &u;
-    uint64_t lo, hi;
-    stack_bounds(&lo, &hi);
-    uint32_t scope = 0;
-    int walked = 0;
-    for (;;) {
-        WinContext next = ctx;
-        Frame f;
-        if (!step(&next, UNW_FLAG_UHANDLER, &f, lo, hi)) {
-            if (walked && !winrun_module_at(ctx.rip) && resume_walk(&ctx, &u, 1, rec, &scope)) continue;
-            fatal("RtlUnwindEx: the target frame is not on the stack");
-        }
-        walked = 1;
-        if (target_frame && f.frame > target_frame) fatal("RtlUnwindEx: the target frame is not on the stack");
-        if (f.frame == target_frame) rec->flags |= EXCEPTION_TARGET_UNWIND;
-        if (f.hrva) {
-            DispatcherContext dc = { f.pc, f.m->base, f.fe, f.frame, target_ip, &ctx, (void *)(f.m->base + f.hrva), (const void *)(f.m->base + f.drva), NULL,
-                                     scope, 0 };
-            u.at = &ctx;
-            u.dc = &dc;
-            ((LangHandler)(f.m->base + f.hrva))(rec, f.frame, &ctx, &dc);
-            u.at = NULL;
-            u.dc = NULL;
-        }
-        scope = 0;
-        if (f.frame == target_frame) break;
-        ctx = next;
-    }
+    if (!walk_unwind(&ctx, target_frame, target_ip, rec, &u)) fatal("RtlUnwindEx: the target frame is not on the stack");
     ctx.r[REG_RAX] = retval;
     ctx.rip = target_ip;
     while (TOP && (uint64_t)TOP < ctx.r[REG_RSP]) TOP = TOP->prev;         /* the operations below the target frame are over (this one too) */
     restore_with(&ctx, rec);
+}
+
+/* C++ (cxx.c): the unwind a language-specific handler starts, from the exception context of the dispatch in progress */
+__attribute__((noreturn)) void seh_unwind(uint64_t target_frame, uint64_t target_ip, ExcRecord *rec, uint64_t retval) {
+    do_unwind(target_frame, target_ip, rec, retval, NULL);
+}
+
+/* C++ (cxx.c): fn(arg) as a guarded call (OP_GUARD, above) */
+void seh_guarded(void (*fn)(void *), void *arg, void (*hook)(void *, ExcRecord *), void *hook_arg) {
+    Op g = { TOP, OP_GUARD, TOP ? TOP->depth : 0, NULL, NULL, NULL, hook, hook_arg, 0 };
+    TOP = &g;
+    fn(arg);
+    TOP = g.prev;
+}
+
+/* C++ (cxx.c): the hook of the consolidation callback that runs now (the innermost operation) */
+void seh_consolidation_hook(void (*hook)(void *, ExcRecord *), void *hook_arg) {
+    Op *c = TOP;
+    if (!c || c->kind != OP_CONSOLIDATE) fatal("a consolidation hook outside a consolidation callback");
+    c->hook = hook;
+    c->hook_arg = hook_arg;
 }
 
 /* __C_specific_handler: the language-specific handler of C's __try. Its data is a scope table: a count, then (BeginAddress, EndAddress, HandlerAddress,
@@ -681,7 +706,7 @@ __asm__(
 
     /* seh_capture_call: the body of the Windows calls that need their caller's context (ms_abi arguments in rcx, rdx, r8, r9; r10 = the C function):
      * builds that CONTEXT on the stack and calls r10(rcx, rdx, r8, r9, &context) in the System V convention. */
-    "seh_capture_call:\n"
+    ".globl seh_capture_call\nseh_capture_call:\n"
     " push %rbp\n mov %rsp, %rbp\n sub $0x4e0, %rsp\n and $-16, %rsp\n"
     SAVE_GPRS("%rsp")
     " mov (%rbp), %rax\n mov %rax, 0xa0(%rsp)\n lea 16(%rbp), %rax\n mov %rax, 0x98(%rsp)\n mov 8(%rbp), %rax\n mov %rax, 0xf8(%rsp)\n"

@@ -44,13 +44,60 @@ static Process *process_alloc(void) {
     return p;
 }
 
+/* ---- /proc/<pid>/exe: the running program's path, whole ----
+ * Linux keeps the path up to PATH_MAX; the Process has room for one such path already (cwd_path) and stays within its two pages, so this one lives on the heap
+ * at its own length (exec's full path, at most PATH_MAX - 1 bytes). It never changes once made: fork shares it (a reference), execve makes a new one and lets the
+ * old one go. Taking, swapping and reading happen under irq_save (Giant), so a reader on another CPU never meets one an execve has just freed. */
+typedef struct ExePath { u32 refs; char path[]; } ExePath;
+
+static void exe_put(ExePath *e) {
+    if (!e) return;
+    u64 f = irq_save();
+    bool last = --e->refs == 0;
+    irq_restore(f);
+    if (last) kfree(e);
+}
+
+void process_set_exe(Process *p, const char *path) {
+    size_t n = strnlen(path, PATH_MAX - 1);
+    ExePath *e = kmalloc(sizeof *e + n + 1);
+    if (e) {
+        e->refs = 1;
+        memcpy(e->path, path, n);
+        e->path[n] = 0;
+    }
+    u64 f = irq_save();
+    ExePath *old = p->exe;
+    p->exe = e;
+    irq_restore(f);
+    exe_put(old);
+}
+
+size_t process_exe(const Process *p, char *buf, size_t cap) {
+    u64 f = irq_save();
+    size_t n = strlcpy(buf, p->exe ? p->exe->path : "", cap);
+    irq_restore(f);
+    return n;
+}
+
+bool process_exe_is(const Process *p, const char *path) {
+    u64 f = irq_save();
+    bool same = p->exe && !strcmp(p->exe->path, path);
+    irq_restore(f);
+    return same;
+}
+
 static void process_free(Process *p) {
+    signal_process_exit(p);                         /* signals queued after process_finalize purged them (it marks the process a zombie only later) go back to
+                                                     * the pool: before 2026-12-15 they were lost with the Process (review-linux-abi, finding 23) */
     u64 f = irq_save();
     for (Process **pp = &g_procs; *pp; pp = &(*pp)->all_next) {
         if (*pp == p) { *pp = p->all_next; break; }
     }
     g_nprocs--;
     irq_restore(f);
+    exe_put(p->exe);
+    cred_drop_groups(&p->cred);
     if (p->fds != p->fd_small) kfree((void **)p->fds - 1);      /* a grown descriptor table (its link and flags share the block) */
     for (void **b = p->fd_retired; b;) { void **n = *b; kfree(b); b = n; }      /* and the tables it replaced (fd_reserve) */
     kfree(p);
@@ -355,6 +402,16 @@ bool process_vfork_release(Process *c, AddrSpace *borrowed) {
     return true;
 }
 
+/* May the child's id be stored at a (CLONE_CHILD_SETTID)? uvm_write goes through the direct map, which ignores the page's rights and does not stop at the user
+ * half (the kernel's half is in every address space's tables): so the word must lie in the user half, inside one mapping the program may write, and not on device
+ * or shared-buffer pages (VMA_IO: those may be no RAM at all). Linux ignores a child_tid it cannot write, and so does this. (review-linux-abi, 2026-12-15, finding 2:
+ * before, any address was written, the kernel's own text and data included.) */
+static bool settid_writable(AddrSpace *as, u64 a) {
+    if (!user_range_ok((void *)a, sizeof(u32))) return false;
+    Vma *v = vma_find(as, a);
+    return v && (v->prot & PROT_WRITE) && !(v->flags & VMA_IO) && a + sizeof(u32) <= v->end;
+}
+
 static int fork_common(TrapFrame *tf, u64 settid_addr, u64 cleartid_addr, bool lend) {
     Process *par = current->proc;
     if (rlimit_nproc_exceeded(par)) return -EAGAIN;        /* RLIMIT_NPROC: the real user has as many tasks (processes and threads) as the limit allows */
@@ -366,7 +423,7 @@ static int fork_common(TrapFrame *tf, u64 settid_addr, u64 cleartid_addr, bool l
     c->pgid = par->pgid;
     c->sid = par->sid;
     c->ctty = par->ctty;
-    c->cred = par->cred;
+    cred_fork_groups(&c->cred, &par->cred);         /* the ids; a long list of supplementary groups is shared (kernel/sys/creds.c) */
     c->ruid = par->ruid;
     c->rgid = par->rgid;
     c->umask = par->umask;
@@ -375,7 +432,9 @@ static int fork_common(TrapFrame *tf, u64 settid_addr, u64 cleartid_addr, bool l
     strlcpy(c->name, par->name, sizeof c->name);
     strlcpy(c->cwd_path, par->cwd_path, sizeof c->cwd_path);
     strlcpy(c->cmdline, par->cmdline, sizeof c->cmdline);
-    strlcpy(c->exe, par->exe, sizeof c->exe);
+    u64 ef = irq_save();                            /* the program's path is shared (an execve on another thread replaces the parent's under irq_save) */
+    if ((c->exe = par->exe)) c->exe->refs++;
+    irq_restore(ef);
     c->arg_start = par->arg_start, c->arg_end = par->arg_end, c->env_start = par->env_start, c->env_end = par->env_end, c->start_stack = par->start_stack;   /* the copy of memory has the same layout: /proc/<pid>/cmdline */
     c->nice = par->nice;
     c->cwd = par->cwd;
@@ -432,7 +491,7 @@ static int fork_common(TrapFrame *tf, u64 settid_addr, u64 cleartid_addr, bool l
 
     /* Only the calling thread survives in the child: it keeps its TLS base and signal mask, and becomes the child's first thread. */
     ThreadInit ti = { .utid = c->pid, .fs_base = current->fs_base, .gs_base = current->gs_base, .clear_tid = cleartid_addr, .sig_blocked = current->sig_blocked };
-    if (settid_addr) {
+    if (settid_addr && settid_writable(&c->as, settid_addr)) {
         u32 tid = (u32)c->pid;
         uvm_write(&c->as, settid_addr, &tid, sizeof tid);
     }
@@ -479,7 +538,18 @@ static NORETURN void process_finalize(Process *p, int status) {
     vmm_switch(vmm_kernel_pml4());
     current->pml4 = vmm_kernel_pml4();
     if (process_vfork_release(p, &p->as)) p->as.pml4 = 0, p->as.vmas = NULL;      /* a vfork child that ends without an execve: the address space goes back to the parent */
-    else uvm_destroy(&p->as);
+    else {
+        /* The mappings leave the process under Giant first and are freed afterwards: /proc readers walk p->as under Giant and without its lock, and
+         * uvm_destroy frees the Vmas one by one with interrupts on (before 2026-12-15 a reader preempted into that walk read freed Vmas: review-linux-abi). */
+        AddrSpace dying;
+        u64 g = irq_save();
+        dying = p->as;
+        p->as.vmas = NULL;
+        p->as.pml4 = 0;
+        p->as.exe_deny = NULL;
+        irq_restore(g);
+        uvm_destroy(&dying);
+    }
 
     u64 f = irq_save();
     bool wake_init = false;
@@ -504,9 +574,9 @@ static NORETURN void process_finalize(Process *p, int status) {
     p->task = NULL;                                 /* the Task is about to be reaped; zombies keep only their status */
     Process *parent = p->parent;
     int my_pgid = p->pgid;
-    irq_restore(f);
-    pidfd_notify();                                 /* a pidfd of this process polls readable from now on (kernel/fs/pidfd.c) */
-
+    /* The parent is told before Giant is given back: from then on it may reap this process (p is freed), and nothing holds a reference on the parent
+     * either (it may exit and be reaped itself). Before 2026-12-15 both were used after irq_restore (review-linux-abi); signal_send_info is called with
+     * interrupts off elsewhere too (the alarm and the POSIX timers). */
     if (wake_init) wq_wake_all(&g_init_proc->wait_wq);
     if (parent) {
         if (parent->abi == ABI_LINUX) {                 /* its handler (or sigwaitinfo) is told who died, how, and how long it ran */
@@ -519,6 +589,8 @@ static NORETURN void process_finalize(Process *p, int status) {
         }
         wq_wake_all(&parent->wait_wq);
     }
+    irq_restore(f);
+    pidfd_notify();                                 /* a pidfd of this process polls readable from now on (kernel/fs/pidfd.c) */
     /* Our leaving can orphan process groups; a group that is orphaned and holds a stopped member gets SIGHUP and SIGCONT,
      * because nobody is left who could continue it (POSIX 2.2.2.52). */
     pgrp_check_orphaned(my_pgid);

@@ -93,8 +93,9 @@ long lnx_accept4(TrapFrame *tf) {
     if (flags & ~(LNX_SOCK_NONBLOCK | LNX_SOCK_CLOEXEC)) return -EINVAL;
     long fd = native(SYS_accept, tf);
     if (fd >= 0 && flags) {
-        File *nf = fd_get(me(), (int)fd);
+        File *nf = fd_get_ref(me(), (int)fd);                  /* (a reference: a sibling may close the new descriptor at once; review-linux-abi, finding 26) */
         if (nf && (flags & LNX_SOCK_NONBLOCK)) nf->flags |= O_NONBLOCK;
+        if (nf) file_put(nf);
         if (flags & LNX_SOCK_CLOEXEC) fd_setflags(me(), (int)fd, FD_CLOEXEC, 0);
     }
     return fd;
@@ -525,7 +526,7 @@ static long msg_recv(File *f, struct lnx_msghdr *mh, int flags) {
             if (copy_to_user((void *)mh->msg_name, sa, n)) return -EFAULT;
             mh->msg_namelen = (u32)sl;
         } else if (!inet && dgram && uctl.fromlen) {
-            struct lnx_sockaddr_un sun;
+            struct { u16 sun_family; char sun_path[UNIX_NAME_MAX]; } sun;     /* a full sun_path and the NUL the kernel added: 111 bytes (unixsock.h) */
             memset(&sun, 0, sizeof sun);
             sun.sun_family = LNX_AF_UNIX;
             memcpy(sun.sun_path, uctl.from, uctl.fromlen);

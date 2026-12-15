@@ -223,7 +223,8 @@ static void take_pending(Process *p, Task *t, int sig, SigInfo *info) {
         *info = q->info;
         sigq_release(q);
         if (info->si_code == SI_TIMER) ktimer_signal_taken(p, info);        /* the timer's overrun count goes into si_overrun */
-    } else if (p->abi == ABI_LINUX) {                   /* a native program has no use for a siginfo */
+    } else {                                            /* (a native program has no use for a siginfo, but a signalfd it inherited copies this one out:
+                                                         * before 2026-12-15 it was left as the caller's stack had it, review-linux-abi, finding 12) */
         siginfo_clear(info, sig, SI_KERNEL);
     }
 }
@@ -396,8 +397,9 @@ static inline bool init_shrugs_off(const Process *p, int sig) {
     return p == g_init_proc && p->sigact[sig].handler == SIG_DFL;
 }
 
-/* May `from` send a signal to `to`? Root, or the same user (real or effective ids). */
+/* May `from` send a signal to `to`? Root, or the same user (real or effective ids). A sender of the Linux personality goes by kill(2)'s rule (kernel/linux/signal.c). */
 bool signal_permitted(const Process *from, const Process *to) {
+    if (from->abi == ABI_LINUX) return lnx_signal_permitted(from, to);
     return from == to || from->cred.uid == 0 || from->cred.uid == to->cred.uid || from->cred.uid == to->ruid || from->ruid == to->ruid ||
            from->ruid == to->cred.uid;
 }
@@ -431,12 +433,17 @@ int signal_send_from(const Process *from, Process *to, int sig) {
 long signal_kill(Process *self, long pid, int sig) {
     if (pid > 0) {
         if (pid > 0x7fffffffL) return -ESRCH;                           /* not a pid: do not let it wrap around to one (kill(2^32 + 1) was init) */
+        /* The lookup, the checks and the send are one stretch under Giant: a Process has no reference count, and a target that exits and is reaped while the
+         * caller is preempted between them would be freed memory by the time the signal is deposited (review-linux-abi, 2026-12-15, finding 14). */
+        u64 f = irq_save();
         Process *t = process_by_pid((int)pid);
-        if (!t || t->state == PROC_ZOMBIE) return -ESRCH;
-        if (!signal_permitted(self, t)) return -EPERM;
-        if (t == g_init_proc && sig == SIGKILL && self->cred.uid == 0) { signal_kill_init(t); return 0; }       /* root may end init on purpose: the machine panics, which the panic tests rely on */
-        if (sig) signal_send_from(self, t, sig);
-        return 0;
+        long rc = 0;
+        if (!t || t->state == PROC_ZOMBIE) rc = -ESRCH;
+        else if (!signal_permitted(self, t)) rc = -EPERM;
+        else if (t == g_init_proc && sig == SIGKILL && self->cred.uid == 0) { irq_restore(f); signal_kill_init(t); return 0; }   /* root may end init on purpose: the machine panics, which the panic tests rely on (init is never reaped) */
+        else if (sig) signal_send_from(self, t, sig);
+        irq_restore(f);
+        return rc;
     }
     if (pid == -1) {                                                    /* everybody the caller may signal (init and the caller excepted) */
         int r = signal_group_from(self, 0, sig, true);

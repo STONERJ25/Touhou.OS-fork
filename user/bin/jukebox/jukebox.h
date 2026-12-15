@@ -2,10 +2,10 @@
  * jukebox: Reimu's Jukebox, the music player of HakureiDE, staged in the Prismriver Concert Hall.
  *
  * The Prismriver sisters (Lunasa, Merlin and Lyrica) play whatever the playlist holds: the songs that ship with the
- * system (the .tms files in /ScarletDevilMansion/share/music, see tms(5)) and the .tms, .mod, FLAC, WAV, AIFF and AU files in ~/Music. The sound goes
- * through /dev/audio like any other program's; the window is one KApp whose tick keeps the device fed. Sound files are read by libaudio's afile (FLAC with
- * its Vorbis comments for the title and the artist, WAV in all its kinds, AIFF, AU); when the next track has the same sample format as the one that ends,
- * the device stream is not stopped in between, so an album plays gapless.
+ * system (the .tms files in /ScarletDevilMansion/share/music, see tms(5)) and the .tms, .mod, FLAC, WAV, AIFF, AU and MP3 files in ~/Music. The sound
+ * goes through /dev/audio like any other program's; the window is one KApp whose tick keeps the device fed. Sound files are read by libaudio's afile (FLAC
+ * with its Vorbis comments for the title and the artist, WAV in all its kinds, AIFF, AU, MP3 with its ID3 tags and its cover picture); when the next track
+ * has the same sample format as the one that ends, the device stream is not stopped in between, so an album plays gapless.
  *
  *   player.c    what is loaded, the stream to the sound device, play / pause / seek, the picture of the sound
  *   playlist.c  finding the music
@@ -21,6 +21,7 @@
 #include <afile.h>
 #include <chip.h>
 #include <music.h>
+#include <img.h>
 
 typedef enum { TK_MUSIC, TK_FILE } TrackKind;          /* a song or module (libaudio's Music), or a sampled sound file (libaudio's AudioFile) */
 
@@ -33,6 +34,8 @@ typedef struct Track {
     bool shipped;                       /* part of the system, not the user's own */
     char err[100];                      /* why it cannot be played, or "" */
     uint32_t rate, channels, format;    /* what the device is set to for it (to see whether the next track can follow without a gap); 0 if it cannot be played */
+    uint32_t picture_size;              /* a cover picture in the file's tags (MP3), 0 if none */
+    char picture_mime[32];
 } Track;
 
 #define SPEC_BANDS 32
@@ -79,7 +82,14 @@ typedef struct Jukebox {
     float level[3], level_peak[3];      /* the three performers' bands */
     float spec[SPEC_BANDS], spec_peak[SPEC_BANDS];
     uint64_t last_analysis_ms;
+
+    /* the cover picture of the loaded track (an MP3's ID3v2 picture), decoded once per track */
+    int cover_track;                    /* the track it belongs to, -1 for none */
+    Image cover, cover_small;           /* at most COVER_MAX on a side for the stage, COVER_SMALL for next to the title; px NULL when there is none */
 } Jukebox;
+
+#define COVER_MAX   96
+#define COVER_SMALL 34
 
 extern Jukebox J;
 
@@ -103,6 +113,7 @@ void player_set_volume(int percent);
 void player_set_mute(bool mute);
 double player_position(void);                                   /* seconds into the loaded track as it is heard now */
 double player_length(void);
+void player_cover(void);                                        /* decodes the loaded track's cover picture if it has one and it is not decoded yet */
 void trace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 /* ui.c */

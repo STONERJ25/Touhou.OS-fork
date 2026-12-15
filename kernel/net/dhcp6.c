@@ -214,12 +214,13 @@ static void take_config(Dhcp6 *c, const D6Msg *m) {
 #define RESOLV_MARK " # DHCPv6"
 
 /* /etc/resolv.conf with the servers and the search list of every card's DHCPv6 in it: the lines this code wrote before are replaced, the others stay; a server that is in the
- * file already (the router advertisement's RDNSS, say) is not written twice. */
+ * file already (the router advertisement's RDNSS, say) is not written twice. The file is read and written as dhcp.c says ("never through a link"): a link at the name
+ * reads as no file and is replaced by one, and a file too large to be a list of name servers is left alone. */
 static void resolv_update(void) {
     char *old = NULL;
     size_t olen = 0;
-    void *data = NULL;
-    if (vfs_read_file("/etc/resolv.conf", &data, &olen) == 0) old = data;
+    int rrc = net_resolv_read(&old, &olen);
+    if (rrc && rrc != -ENOENT && rrc != -EINVAL) return;
     char *out = kmalloc(olen + D6_MAX_IF * (D6_MAX_DNS * 70 + D6_MAX_SEARCH + 20) + 8);
     if (!out) { kfree(old); return; }
     size_t n = 0;
@@ -252,7 +253,7 @@ static void resolv_update(void) {
     }
     bool ours_now = n > kept;
     bool same = old && n == olen && !memcmp(out, old, n);
-    if (!same && (ours_now || old)) vfs_write_file("/etc/resolv.conf", out, n, 0644);
+    if (!same && (ours_now || old)) net_resolv_write(out, n);
     kfree(out);
     kfree(old);
 }

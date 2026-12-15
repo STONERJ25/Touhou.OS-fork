@@ -603,6 +603,9 @@ static long clone_thread(TrapFrame *tf, u64 flags) {
     if ((flags & base) != base) return -EINVAL;
     if (flags & ~(base | optional)) return -ENOSYS;
     if (!A1(tf)) return -EINVAL;                    /* a thread runs on a stack of its own */
+    /* The TLS base goes into MSR_FS_BASE at the new thread's first switch, and a WRMSR of a non-canonical address is a #GP in ring 0: refuse anything outside
+     * the user half, as arch_prctl(ARCH_SET_FS) does (EPERM is Linux's answer). Before 2026-12-15 any value was taken (review-linux-abi, finding 1). */
+    if ((flags & LNX_CLONE_SETTLS) && A4(tf) >= USER_TOP) return -EPERM;
     Process *p = me();
     if (p->vfork_parent) return -EAGAIN;            /* a vfork child lives on borrowed memory until it execs: no threads there */
     if (p->nthreads >= THREADS_PER_PROC_MAX || thread_count() >= THREADS_TOTAL_MAX) return -EAGAIN;
@@ -626,7 +629,10 @@ static long lnx_clone(TrapFrame *tf) {
     TrapFrame child = *tf;
     if (A1(tf)) child.rsp = A1(tf);
     bool vf = (flags & (LNX_CLONE_VM | LNX_CLONE_VFORK)) == (LNX_CLONE_VM | LNX_CLONE_VFORK);       /* what posix_spawn passes: the child borrows the address space (docs/COW.md, "vfork") */
-    long pid = (vf ? process_vfork : process_fork_ex)(&child, (flags & LNX_CLONE_CHILD_SETTID) ? A3(tf) : 0, (flags & LNX_CLONE_CHILD_CLEARTID) ? A3(tf) : 0);
+    /* The child's id is stored for CLONE_CHILD_SETTID through the direct map (uvm_write), which knows nothing of the user half: an address outside it is ignored, as
+     * Linux ignores a child_tid it cannot write (review-linux-abi, finding 2: before 2026-12-15 a kernel address was written to). fork_common checks again. */
+    u64 settid = (flags & LNX_CLONE_CHILD_SETTID) && user_range_ok((void *)A3(tf), sizeof(u32)) ? A3(tf) : 0;
+    long pid = (vf ? process_vfork : process_fork_ex)(&child, settid, (flags & LNX_CLONE_CHILD_CLEARTID) ? A3(tf) : 0);
     if (pid > 0 && (flags & LNX_CLONE_PARENT_SETTID) && A2(tf)) {
         u32 v = (u32)pid;
         copy_to_user((void *)A2(tf), &v, sizeof v);
@@ -650,6 +656,7 @@ static long futex_timeout(u64 utimeout, bool absolute, bool realtime, u64 *deadl
     struct { s64 sec, nsec; } ts;
     if (copy_from_user(&ts, (void *)utimeout, sizeof ts)) return -EFAULT;
     if (ts.sec < 0 || ts.nsec < 0 || ts.nsec >= 1000000000) return -EINVAL;
+    if ((u64)ts.sec > (~0ULL >> 2) / 1000) return 0;       /* too far to count in milliseconds: never (before 2026-12-15 the product wrapped into the past) */
     u64 ms = (u64)ts.sec * 1000 + (u64)ts.nsec / 1000000 + ((ts.nsec % 1000000) ? 1 : 0);
     if (!absolute) { *deadline = uptime_ms_ceil() + ms; return 0; }
     TrapFrame none;
@@ -841,7 +848,7 @@ static const LinuxCall g_calls[LINUX_NSYSCALLS] = {
     [LNX_timer_getoverrun] = OWN(lnx_timer_getoverrun), [LNX_timer_delete] = OWN(lnx_timer_delete),
     /* the credential calls (ids.c: saved ids, the file system ids, the capability sets), and the supplementary groups */
     [LNX_setreuid] = OWN(lnx_setreuid), [LNX_setregid] = OWN(lnx_setregid), [LNX_setresuid] = OWN(lnx_setresuid), [LNX_getresuid] = OWN(lnx_getresuid),
-    [LNX_setresgid] = OWN(lnx_setresgid), [LNX_getresgid] = OWN(lnx_getresgid), [LNX_getgroups] = NATIVE(SYS_getgroups), [LNX_setgroups] = NATIVE(SYS_setgroups),
+    [LNX_setresgid] = OWN(lnx_setresgid), [LNX_getresgid] = OWN(lnx_getresgid), [LNX_getgroups] = OWN(lnx_getgroups), [LNX_setgroups] = OWN(lnx_setgroups),
     [LNX_setfsuid] = OWN(lnx_setfsuid), [LNX_setfsgid] = OWN(lnx_setfsgid), [LNX_capget] = OWN(lnx_capget), [LNX_capset] = OWN(lnx_capset),
     /* sockets (kernel/linux/net.c): the ones whose arguments and results are the native ones go straight to the native handlers */
     [LNX_socket] = OWN(lnx_socket), [LNX_socketpair] = OWN(lnx_socketpair), [LNX_connect] = NATIVE(SYS_connect), [LNX_accept] = NATIVE(SYS_accept),

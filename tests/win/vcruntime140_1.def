@@ -1,0 +1,4 @@
+; The vcruntime140_1.dll name the C++ test programs import for their FH4 tables (tests/win/cxxsrc, tools/make-wincxx.py), for llvm-dlltool.
+LIBRARY vcruntime140_1.dll
+EXPORTS
+__CxxFrameHandler4

@@ -311,6 +311,26 @@ static char *find_dll_file(const char *name) {
     return p ? p : find_in(".", file);
 }
 
+/* windows-cxx: a built-in DLL that the program may bring itself (vcruntime140.dll and its kind): Windows looks in the program's directory first, and so
+ * does winrun. Decided once per name, when the imports are resolved, so that LoadLibrary and GetModuleHandle agree with them later. */
+int winrun_dll_is_local(const char *name) {
+    static struct { char name[32]; int local; } seen[8];
+    static int nseen;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    int r = -1;
+    for (int i = 0; i < nseen; i++) if (!strcasecmp(seen[i].name, name)) { r = seen[i].local; break; }
+    if (r < 0) {
+        char *path = find_module(name) ? NULL : find_dll_file(name);
+        r = find_module(name) || path;
+        free(path);
+        if (nseen < 8 && strlen(name) < sizeof seen[0].name) { snprintf(seen[nseen].name, sizeof seen[nseen].name, "%s", name); seen[nseen++].local = r; }
+        if (winrun_verbose) fprintf(stderr, "winrun: %s: %s\n", name, r ? "the program's own copy" : "built in");
+    }
+    pthread_mutex_unlock(&lock);
+    return r;
+}
+
 /* removes m from the process (its DllMain ran with DLL_PROCESS_DETACH already, or never ran); the loader lock is held. Its record stays in the list,
  * dead (a few hundred bytes per unloaded DLL), for the readers that walk the list without the lock. */
 static void unload(WinModule *m) {

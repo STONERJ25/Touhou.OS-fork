@@ -118,7 +118,8 @@ typedef struct Process {
 
     u64 start_ms;
     char cmdline[128];
-    char exe[128];                  /* absolute path of the running program (/proc/<pid>/exe) */
+    struct ExePath *exe;            /* absolute path of the running program (/proc/<pid>/exe), whole: process_exe() reads it, process_set_exe() replaces it (127 bytes
+                                       inline until 2026-12-15: a deeper program's link named a file that does not exist); NULL: none */
 
     u64 arg_start, arg_end, env_start, env_end, start_stack;   /* where execve put the arguments, the environment and the initial stack pointer (the strings are read back through the page tables: /proc/<pid>/cmdline, environ) */
     u8 abi;                         /* system call personality: ABI_NATIVE or ABI_LINUX (docs/COMPAT.md); fork copies it, execve picks it from the file's markers (a file with none, or SYS_setabi's request: see exec.c) */
@@ -149,6 +150,11 @@ extern Process *g_init_proc;
 /* lifecycle */
 void     process_init(void);
 Process *process_by_pid(int pid);
+/* /proc/<pid>/exe (kernel/sys/process.c): the path is a string of its own length (up to PATH_MAX) that fork shares and execve replaces, read under irq_save so that
+ * an execve on another thread or CPU never frees it under a reader. */
+void     process_set_exe(Process *p, const char *path);                 /* execve: the new program's path (a copy; the old one is let go) */
+size_t   process_exe(const Process *p, char *buf, size_t cap);          /* the program's path into BUF ("" without one); its length */
+bool     process_exe_is(const Process *p, const char *path);            /* is PATH the running program's path? */
 int      process_spawn_init(const char *path, char *const argv[]);      /* kernel: start PID 1 */
 NORETURN void process_exit(int status);                                  /* status is a wait() word */
 int      process_fork(TrapFrame *tf);                                    /* child pid or -errno */

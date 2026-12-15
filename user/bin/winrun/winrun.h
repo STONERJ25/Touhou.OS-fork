@@ -15,6 +15,7 @@ typedef struct {
 typedef struct {
     const char *dll;                    /* as the import table names it, compared without case */
     const Win32Export *exports, *more, *more2, *more3, *more4;      /* W4: more lists (seh.c's, modules.c's; windows-console: crt.c's; windows-proc: proc.c's) */
+    int local_first;                    /* windows-cxx: a copy of the DLL next to the program (or in the current directory) is used instead, as on Windows */
 } Win32Dll;
 
 extern const Win32Dll win32_dlls[];
@@ -60,6 +61,9 @@ int win_split_cmdline(const char *cmd, char ***argv);          /* proc.c: the Wi
 char *win_env_value(const char *name, size_t nlen, const char *value);     /* paths.c: a variable's value in Windows form, or NULL to keep it */
 char *native_env_value(const char *name, size_t nlen, const char *value);  /* paths.c: and back, for a native child */
 int win32_fd(void *h);                  /* win32.c: the descriptor behind a file handle, or -1 */
+int winrun_dll_is_local(const char *name);
+/* windows-cxx: the built-in vcruntime140.dll (cxx.c, rtti.c), vcruntime140_1.dll and ucrtbase.dll (cxx.c) */
+extern const Win32Export cxx_vcruntime_exports[], rtti_vcruntime_exports[], cxx_vcruntime1_exports[], cxx_ucrtbase_exports[];      /* modules.c: the program has its own copy of this DLL (loaded, or a file it would load) */
 void *win32_file_handle(int fd);        /* win32.c: a new handle owning fd, or NULL (fd closed) */
 int win32_close(void *h);               /* win32.c: CloseHandle */
 int win32_std_fd(int which);            /* win32.c: the descriptor of standard handle 0, 1 or 2 as SetStdHandle left it */
@@ -74,6 +78,7 @@ intptr_t winrun_spawn(int mode, const char *file, const char *const *argv, const
 void win32_program_dir(char *out, size_t n);    /* win32.c: the Windows directory of the running program (no trailing \) */
 int *win32_crt_errno(void);             /* win32.c: msvcrt's errno of the calling thread */
 uint32_t *win32_crt_doserrno(void);
+void *win32_cxx_thread(void);           /* win32.c: 64 zeroed bytes per thread for the C++ runtime (cxx.c) */
 void *winrun_c_specific_handler(void);  /* seh.c: __C_specific_handler, which msvcrt.dll exports as well */
 void winrun_msvcrt_init(void);          /* msvcrt.c: the character table and the three standard streams, before the program runs */
 void *winrun_msvcrt_special(const char *name);  /* msvcrt.c: an export that lives elsewhere (__C_specific_handler), or NULL */

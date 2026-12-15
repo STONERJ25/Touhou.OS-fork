@@ -1,5 +1,6 @@
 /*
- * afile.h: one way to read the sampled-sound files libaudio knows, whatever they are: FLAC, WAV (RIFF/WAVE, RF64 and BW64 too), AIFF and AIFF-C, and Sun .au.
+ * afile.h: one way to read the sampled-sound files libaudio knows, whatever they are: FLAC, WAV (RIFF/WAVE, RF64 and BW64 too), AIFF and AIFF-C, Sun .au,
+ * and MP3 (MPEG audio Layer III).
  * The kind is found by the first bytes of the file, never by its name.
  *
  *     AudioFileInfo info;
@@ -16,7 +17,7 @@
  *     }
  *     afile_close(f);
  *
- * Every format is decoded to integers first (compressed and companded formats to 16 bits, floating point to 32 bits) and then
+ * Every format is decoded to integers first (compressed and companded formats, MP3 among them, to 16 bits, floating point to 32 bits) and then
  * packed into the smallest sample format the sound device has that holds them: 8 bits unsigned, 16, 24 or 32 bits signed; a
  * sample of 12 bits goes into 16 left-justified (shifted up), so nothing is lost or invented. Files with more than two channels
  * are mixed down to stereo when AFILE_DOWNMIX is given (by the speaker positions the file names, or the usual layout for the
@@ -34,18 +35,26 @@
 typedef struct AudioFile AudioFile;
 
 #define AFILE_DOWNMIX 1                     /* mix more than two channels down to stereo */
+#define AFILE_QUICK   2                     /* only the header and the tags: an MP3 without a header that gives its length gets an estimate from its size
+                                               (length_estimated) instead of having its frames counted, which reads the whole file (a playlist opens many) */
 
 typedef struct AudioFileInfo {
-    char     format[12];                    /* "FLAC", "WAV", "RF64", "BW64", "AIFF", "AIFF-C", "AU" */
-    char     codec[24];                     /* "PCM", "IEEE float", "A-law", "mu-law", "IMA ADPCM", "MS ADPCM", "FLAC" */
+    char     format[12];                    /* "FLAC", "WAV", "RF64", "BW64", "AIFF", "AIFF-C", "AU", "MP3" */
+    char     codec[24];                     /* "PCM", "IEEE float", "A-law", "mu-law", "IMA ADPCM", "MS ADPCM", "FLAC", "MPEG-1 Layer III", ... */
     uint32_t rate;                          /* frames per second */
     uint32_t channels;                      /* in the file */
     uint32_t bits;                          /* significant bits per sample in the file (16 for what is decoded to 16 bits, 32 for floating point) */
     uint32_t channel_mask;                  /* WAVEFORMATEXTENSIBLE speaker positions, 0 if the file does not say */
     uint64_t frames;                        /* 0 when the file does not say */
     bool     length_known;
+    bool     length_estimated;              /* frames is an estimate (AFILE_QUICK on an MP3 without a Xing/Info/VBRI header) */
     bool     big_file;                      /* needed 64-bit sizes (RF64, BW64) */
     char     title[128], artist[128], album[128], track[16], date[32];
+    uint32_t bitrate;                       /* kbit/s of a compressed format whose bit rate means something (MP3; the average when it varies), else 0 */
+    bool     vbr;                           /* ... and it varies */
+    uint64_t picture_offset;                /* a picture in the file's tags (MP3: the front cover of the ID3v2 tag): where its bytes are */
+    uint32_t picture_size;                  /* 0: none */
+    char     picture_mime[32];              /* "image/jpeg", "image/png", ... */
 
     uint32_t out_format;                    /* AUDIO_FMT_* of what afile_read delivers */
     uint32_t out_channels;                  /* 1 or 2 with AFILE_DOWNMIX, else as in the file */
@@ -64,7 +73,7 @@ const char *afile_damage_message(const AudioFile *f);           /* the last one,
 const AudioFileInfo *afile_info(const AudioFile *f);
 void     afile_close(AudioFile *f);
 
-/* Is this file one of ours, judging by its first bytes only (a regular file; nothing else is touched)? kind gets "FLAC", "WAV", "AIFF" or "AU". A file
+/* Is this file one of ours, judging by its first bytes only (a regular file; nothing else is touched)? kind gets "FLAC", "WAV", "AIFF", "AU" or "MP3". A file
  * that is of a kind we know but cannot be played (an unsupported codec) still answers true: afile_open then says why not. */
 bool     afile_probe(const char *path, char kind[12]);
 

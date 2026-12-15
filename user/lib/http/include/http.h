@@ -45,6 +45,8 @@ enum {
     HTTP_E_NOMEM = -113,
     HTTP_E_REQUEST = -114,      /* the request cannot be sent as asked: header fields too long or malformed, a method that is
                                    not a token (it is refused whole, never cut) */
+    HTTP_E_WS_HANDSHAKE = -115, /* WebSocket (httpws.h): the server's answer is not the handshake RFC 6455 4.1 asks for */
+    HTTP_E_WS_PROTOCOL = -116,  /* WebSocket: the server broke the protocol (a bad frame, text that is not UTF-8, a message too big) */
 };
 
 /* ---- URLs ---- */

@@ -335,10 +335,12 @@ class _Http(http.server.BaseHTTPRequestHandler):
 
 
 def serve(server_cls, handler, port=None):
-    port = port or free_port()
-    srv = server_cls(("127.0.0.1", port), handler)
+    """A host-side server on 127.0.0.1 in a thread of its own: (server, port). Without a port the server binds port 0 and takes the one the system hands out for
+    its own kind of socket. (free_port() probes with a TCP socket, and Windows keeps ranges from UDP that TCP may use: Hyper-V and WSL reserve them per protocol,
+    `netsh int ipv4 show excludedportrange protocol=udp`, so a UDP responder bound to such a port failed with WinError 10013 before the guest even started.)"""
+    srv = server_cls(("127.0.0.1", port or 0), handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    return srv, port
+    return srv, srv.server_address[1]
 
 
 @test

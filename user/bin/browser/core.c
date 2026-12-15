@@ -86,6 +86,7 @@ static const char *error_kind(int e) {
     case BR_E_NOT_FOUND: return "notfound";
     case BR_E_ACCESS: return "access";
     case BR_E_SCHEME: return "scheme";
+    case BR_E_PORT: return "port";
     case BR_E_URL: return "url";
     default: return "io";
     }
@@ -256,6 +257,7 @@ BrCore *brc_new(const BrHost *host, int scale) {
     c->painter = c->fonts ? brp_new(c->fonts) : NULL;
     c->loader = brl_new();
     if (!c->fonts || !c->painter || !c->loader) { brc_free(c); return NULL; }
+    c->ws = brw_new(c->loader);                                          /* (without it, pages get no WebSocket) */
     c->wloader.user = c;
     c->wloader.fetch = eng_fetch;
     c->wloader.cancel = eng_cancel;
@@ -304,6 +306,7 @@ void brc_free(BrCore *c) {
     save_cookies(c, true);
     free(c->nav_body);
     for (int i = 0; i < c->nhist; i++) free(c->hist[i].state);
+    brw_free(c->ws);                                                     /* (its threads close their connections, then touch nothing of ours) */
     brl_free(c->loader);
     brp_free(c->painter);
     brf_free(c->fonts);
@@ -972,6 +975,8 @@ static void pump(BrCore *c, uint64_t now_ms) {
         else if (ev.type == BR_EV_DONE) sub_done_event(c, p, &ev);
     }
     if (c->page && c->page->prefetch) deliver_prefetch(c);
+    if (c->page && c->page->script && !c->script_depth) brs_ws_pump(c->page->script);   /* WebSocket events: open, messages, close */
+    if (c->next && c->next->script && !c->script_depth) brs_ws_pump(c->next->script);
     if (c->page && c->page->script && !c->script_depth) brs_flush_mutations(c->page->script);   /* changes the core made, for observers */
     if (c->page && c->page->hc_new && !c->script_depth) {                /* a fragment navigation's hashchange */
         BrPage *p = c->page;

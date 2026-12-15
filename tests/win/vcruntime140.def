@@ -1,0 +1,20 @@
+; The vcruntime140.dll names the C++ test programs import (tests/win/cxxsrc, docs/WINDOWS.md "C++ exceptions and RTTI"), for llvm-dlltool.
+LIBRARY vcruntime140.dll
+EXPORTS
+_CxxThrowException
+__CxxFrameHandler3
+__RTDynamicCast
+__RTtypeid
+__RTCastToVoid
+__std_type_info_name
+__std_type_info_compare
+__std_type_info_hash
+__std_type_info_destroy_list
+__std_exception_copy
+__std_exception_destroy
+__std_terminate
+__C_specific_handler
+__current_exception
+__current_exception_context
+__uncaught_exceptions
+_purecall

@@ -76,6 +76,34 @@ paddr_t vmm_translate(paddr_t pml4, u64 virt, u64 *flags) {
     return (*pte & PTE_ADDR) | (virt & 0xFFF);
 }
 
+/* The first address above va where an entry of the level that maps (1 << shift) bytes begins. */
+static inline u64 next_boundary(u64 va, unsigned shift) { return (va | ((1UL << shift) - 1)) + 1; }
+
+/* How many 4 KiB pages of [start, end) the tables below pml4 map (what vmm_translate would find: present, a non-zero frame), counting only leaves that carry
+ * every flag in `need` and leaving out the frames `skip` says no to (NULL: none). An absent entry of an upper level is skipped as a whole, so the cost follows the tables
+ * that exist and not the size of the range: /proc counted the resident pages of a mapping one vmm_translate per page, and a 64 TiB PROT_NONE reservation
+ * (nothing behind it, no limit stops it) made one read of /proc/PID/statm 2^34 walks with interrupts off (review-linux-abi, 2026-12-15, finding 7). */
+u64 vmm_count_present(paddr_t pml4, u64 start, u64 end, u64 need, bool (*skip)(paddr_t frame)) {
+    u64 n = 0;
+    if (!pml4) return 0;
+    for (u64 va = start & ~(u64)(PAGE_SIZE - 1); va < end && va < 0x0000800000000000UL; ) {
+        u64 e4 = tbl(pml4)[(va >> 39) & 511];
+        if (!(e4 & PTE_P) || (e4 & PTE_PS)) { va = next_boundary(va, 39); continue; }
+        u64 e3 = tbl(e4 & PTE_ADDR)[(va >> 30) & 511];
+        if (!(e3 & PTE_P) || (e3 & PTE_PS)) { va = next_boundary(va, 30); continue; }
+        u64 e2 = tbl(e3 & PTE_ADDR)[(va >> 21) & 511];
+        if (!(e2 & PTE_P) || (e2 & PTE_PS)) { va = next_boundary(va, 21); continue; }
+        u64 *l1 = tbl(e2 & PTE_ADDR);
+        for (; va < end; va += PAGE_SIZE) {
+            u64 e = l1[(va >> 12) & 511];
+            paddr_t frame = e & PTE_ADDR;
+            if ((e & PTE_P) && frame && (e & need) == need && !(skip && skip(frame))) n++;
+            if (((va >> 12) & 511) == 511) { va += PAGE_SIZE; break; }      /* the end of this table: the next one is looked up afresh */
+        }
+    }
+    return n;
+}
+
 void vmm_switch(paddr_t pml4) {
     if (read_cr3() != pml4) write_cr3(pml4);
 }

@@ -73,6 +73,11 @@ char *etc_merge_accounts(const char *name, const char *people, size_t plen, cons
  * copy of *olen bytes (the text itself for the other files), or NULL with errno. etckeep compares the kept copy with this. */
 char *etc_volume_text(const char *name, const void *data, size_t len, size_t *olen);
 
+/* Passwords set outside TouhouOS's passwd (init's watch of /etc/shadow, docs/ACCOUNTS.md "Kept across restarts"): the names of the lines of the shadow text NOW
+ * whose password field differs from the line of the same name in BEFORE (a name BEFORE does not have is not counted; with ONLY, a space-separated list, just
+ * those names are looked at), separated by spaces in WHO. Returns how many. */
+int etc_shadow_changes(const char *now, size_t nlen, const char *before, size_t blen, const char *only, char *who, size_t whocap);
+
 /* Like etc_commit, but the live file only: the text is checked and written atomically; the volume is never touched.
  * 0, or -1 with errno (EINVAL: not well-formed) and etc_note() saying why. */
 int etc_commit_ram(const char *name, const void *data, size_t len);

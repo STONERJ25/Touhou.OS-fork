@@ -19,7 +19,7 @@ static bool has_suffix(const char *s, const char *suffix) {
 
 /* The names of the sampled sound files libaudio reads (the content decides what a file really is; the name only says that it is worth looking at). */
 static bool is_sound_name(const char *s) {
-    static const char *const ext[] = { ".wav", ".wave", ".flac", ".fla", ".aif", ".aiff", ".aifc", ".au", ".snd", NULL };
+    static const char *const ext[] = { ".wav", ".wave", ".flac", ".fla", ".aif", ".aiff", ".aifc", ".au", ".snd", ".mp3", NULL };
     for (int i = 0; ext[i]; i++) if (has_suffix(s, ext[i])) return true;
     return false;
 }
@@ -33,7 +33,7 @@ static void base_title(const char *path, char *out, size_t n) {
     if (dot && dot != out) *dot = 0;
 }
 
-/* "FLAC 44.1 kHz 16-bit stereo": what the window shows next to the time, and the tail of a playlist entry's second line. */
+/* "FLAC 44.1 kHz 16-bit stereo" or "MP3 128 kbit/s 44.1 kHz stereo": what the window shows next to the time, and the tail of a playlist entry's second line. */
 void jukebox_format_text(const AudioFileInfo *in, char *out, size_t n) {
     char rate[16], ch[16];
     if (in->rate % 1000 == 0) snprintf(rate, sizeof rate, "%u kHz", in->rate / 1000);
@@ -41,6 +41,10 @@ void jukebox_format_text(const AudioFileInfo *in, char *out, size_t n) {
     if (in->channels == 1) snprintf(ch, sizeof ch, "mono");
     else if (in->channels == 2) snprintf(ch, sizeof ch, "stereo");
     else snprintf(ch, sizeof ch, "%u ch", in->channels);
+    if (in->bitrate) {                                                          /* a compressed format: its bit rate says more than a bit depth */
+        snprintf(out, n, "%s %s%u kbit/s %s %s", in->format, in->vbr ? "VBR " : "", in->bitrate, rate, ch);
+        return;
+    }
     const bool plain = !strcmp(in->codec, "PCM") || !strcmp(in->codec, in->format);
     snprintf(out, n, "%s%s%s %s %u-bit %s", in->format, plain ? "" : " ", plain ? "" : in->codec, rate, in->bits, ch);
 }
@@ -89,7 +93,7 @@ int playlist_add(const char *path, bool shipped, bool named) {
         char err[200];
         AudioFile *f;
         AudioFileInfo in;
-        int rc = afile_open(path, AFILE_DOWNMIX, &f, &in, err, sizeof err);
+        int rc = afile_open(path, AFILE_DOWNMIX | AFILE_QUICK, &f, &in, err, sizeof err);   /* quick: an MP3's frames are counted when it is played */
         if (rc) {                                                               /* stays in the list, with the decoder's own words */
             snprintf(t->err, sizeof t->err, "%s", err);
             snprintf(t->sub, sizeof t->sub, "cannot be played");
@@ -109,6 +113,8 @@ int playlist_add(const char *path, bool shipped, bool named) {
             t->rate = in.rate;
             t->channels = in.out_channels;
             t->format = in.out_format;
+            t->picture_size = in.picture_size;
+            snprintf(t->picture_mime, sizeof t->picture_mime, "%s", in.picture_mime);
             afile_close(f);
         }
     }

@@ -35,6 +35,21 @@ u64 lnx_sigset_to_linux(u64 kset) { return (kset >> 1) | (kset << 63); }
 
 static bool is_signal(int sig) { return sig > 0 && sig <= SIGRTMAX_K; }
 
+/* ------------------------------------------------------------------ who may signal whom */
+
+/* kill(2): "For a process to have permission to send a signal, it must either be privileged (CAP_KILL), or the real or effective user ID of the sending process
+ * must equal the real or saved set-user-ID of the target process." Privileged is an effective uid of 0 here (ids.c: this kernel has no capability sets). The
+ * target's effective id does not count: a daemon of root's that took a resident's id for a while (seteuid, as a file server does to act for its client) is not
+ * that resident's to kill, while a set-user-ID program its caller started keeps the caller as its real user and stays the caller's. The sender's saved id does not
+ * count either. Until 2026-12-15 kill, tkill, tgkill, rt_sigqueueinfo and pidfd_send_signal of this personality used the native rule (kernel/sys/signal.c, "the
+ * same user": any of the sender's real and effective ids against the target's real and effective ones), which let a resident signal a process that had only taken
+ * her effective id and refused a set-user-ID program's saved owner (tests/linux/src/kill_perm.c against a real Linux). SIGCONT's own rule (any process of the
+ * sender's session) is not made here. */
+bool lnx_signal_permitted(const Process *from, const Process *to) {
+    if (from == to || from->cred.uid == 0) return true;
+    return from->ruid == to->ruid || from->ruid == to->cred.suid || from->cred.uid == to->ruid || from->cred.uid == to->cred.suid;
+}
+
 /* ------------------------------------------------------------------ the calls */
 
 struct lnx_sigaction { u64 handler, flags, restorer, mask; };       /* the kernel's struct sigaction on x86-64 (32 bytes) */

@@ -218,22 +218,32 @@ static long sys_kill(TrapFrame *tf) {
 static long sys_setpgid(TrapFrame *tf) {
     if ((s64)A0(tf) < 0 || A0(tf) > 0x7fffffffUL || (s64)A1(tf) < 0 || A1(tf) > 0x7fffffffUL) return -EINVAL;
     int pid = (int)A0(tf), pg = (int)A1(tf);
+    /* the lookup and every use of the target in one stretch under Giant: a child reaped meanwhile would be freed memory (a Process has no reference count;
+     * review-linux-abi, 2026-12-15, finding 15) */
+    u64 f = irq_save();
     Process *t = pid ? process_by_pid(pid) : me();
-    if (!t || t->state == PROC_ZOMBIE) return -ESRCH;
-    if (t != me() && t->ppid != me()->pid) return -EPERM;
-    if (t->sid == t->pid) return -EPERM;                                /* a session leader keeps its group */
-    if (t->sid != me()->sid) return -EPERM;
-    if (pg && pg != t->pid && !pgrp_in_session(pg, t->sid)) return -EPERM;     /* only a group of the same session may be joined */
-    int old_pgid = t->pgid;
-    t->pgid = pg ? pg : t->pid;
-    if (old_pgid != t->pgid) pgrp_check_orphaned(old_pgid);        /* leaving may have orphaned the old group (job control) */
-    return 0;
+    long rc = 0;
+    if (!t || t->state == PROC_ZOMBIE) rc = -ESRCH;
+    else if (t != me() && t->ppid != me()->pid) rc = -EPERM;
+    else if (t->sid == t->pid) rc = -EPERM;                             /* a session leader keeps its group */
+    else if (t->sid != me()->sid) rc = -EPERM;
+    else if (pg && pg != t->pid && !pgrp_in_session(pg, t->sid)) rc = -EPERM;  /* only a group of the same session may be joined */
+    if (!rc) {
+        int old_pgid = t->pgid;
+        t->pgid = pg ? pg : t->pid;
+        if (old_pgid != t->pgid) pgrp_check_orphaned(old_pgid);    /* leaving may have orphaned the old group (job control) */
+    }
+    irq_restore(f);
+    return rc;
 }
 
 static long sys_getpgid(TrapFrame *tf) {
     if (A0(tf) > 0x7fffffffUL) return -ESRCH;
+    u64 f = irq_save();                                                 /* (the same reason as setpgid's) */
     Process *t = A0(tf) ? process_by_pid((int)A0(tf)) : me();
-    return t ? t->pgid : -ESRCH;
+    long rc = t ? t->pgid : -ESRCH;
+    irq_restore(f);
+    return rc;
 }
 
 static long sys_setsid(TrapFrame *tf) {
@@ -530,18 +540,21 @@ static long sys_readlink(TrapFrame *tf) {
 /* The working directory of p becomes v (a reference the process takes over); abs is its normalized absolute path. Another thread may be resolving a relative path against the
  * old directory right now, so a threaded process keeps the old reference in a small ring and drops the oldest one instead (everything is released at exit). */
 void process_set_cwd(Process *p, VNode *v, const char *abs) {
+    /* Reading the old directory, keeping it in the ring and storing the new one are one step under Giant: two threads that changed directory at once both
+     * read the same old one and both put it in the ring (one reference, two entries: freed twice later), and the directory one of them had stored leaked
+     * (before 2026-12-15: review-linux-abi, finding 17). The reference that drops out is given back afterwards, outside. */
+    u64 f = irq_save();
     VNode *old = p->cwd;
     if (old && p->nthreads > 1) {
-        u64 f = irq_save();
         VNode *drop = p->old_cwd[0];
         for (unsigned i = 0; i + 1 < ARRAY_SIZE(p->old_cwd); i++) p->old_cwd[i] = p->old_cwd[i + 1];
         p->old_cwd[ARRAY_SIZE(p->old_cwd) - 1] = old;
-        irq_restore(f);
         old = drop;
     }
-    if (old) vnode_put(old);
     p->cwd = v;
     strlcpy(p->cwd_path, abs, sizeof p->cwd_path);
+    irq_restore(f);
+    if (old) vnode_put(old);
 }
 
 static long sys_chdir(TrapFrame *tf) {
@@ -720,7 +733,12 @@ static long do_mmap(TrapFrame *tf) {
     if (!(flags & MAP_ANONYMOUS)) {                         /* what can be refused is refused before anything already mapped at a fixed address is replaced */
         f = fd_get_ref(me(), fd);
         if (!f || !f->vn) return -EBADF;
-        if (!(flags & MAP_SHARED) && (f->flags & O_ACCMODE) == O_WRONLY) return -EACCES;       /* a private mapping reads the file */
+        /* mmap(2)'s EACCES: every file mapping reads the file, so a descriptor open for writing only maps nothing; and a shared mapping that may be written
+         * writes the file, so it needs a descriptor open for reading and writing. Before 2026-12-15 a shared mapping took the caller's prot whatever the
+         * descriptor allowed, and the pages of a tmpfs file are the file itself: a root-owned file anybody may read (/etc/passwd, a set-uid program) could be
+         * written through it (review-linux-abi, finding 19; do_mprotect keeps the mapping that way). */
+        if ((f->flags & O_ACCMODE) == O_WRONLY) return -EACCES;
+        if ((flags & MAP_SHARED) && (prot & PROT_WRITE) && (f->flags & O_ACCMODE) != O_RDWR) return -EACCES;
         if (off & (PAGE_SIZE - 1)) return -EINVAL;
     }
     if (flags & MAP_FIXED) {
@@ -747,10 +765,19 @@ static long do_mmap(TrapFrame *tf) {
         Vma *vma = vma_find(as, addr);
         for (u64 o = 0; o < len; o += PAGE_SIZE) {
             paddr_t pa;
-            if (v->ops->mmap_phys(v, off + o, &pa)) { uvm_unmap(as, addr, len); return -EINVAL; }
-            bool ram = pmm_page_managed(pa);
-            if (ram) pmm_get_page(pa);
-            else if (vma) vma->flags |= VMA_WC;
+            bool ram;
+            if (S_ISREG(v->mode) && v->ops->cache_page) {
+                /* a file's own page, its reference taken under the file system's lock: mmap_phys hands the page out without one, and a truncation
+                 * between it and the pmm_get_page below freed the page first; the mapping then showed a free page (taken for device memory, or with a
+                 * reference on a page already given to somebody else). Before 2026-12-15: review-linux-abi, finding 22. */
+                if (v->ops->cache_page(v, off + o, &pa)) { uvm_unmap(as, addr, len); return -EINVAL; }
+                ram = true;
+            } else {
+                if (v->ops->mmap_phys(v, off + o, &pa)) { uvm_unmap(as, addr, len); return -EINVAL; }
+                ram = pmm_page_managed(pa);
+                if (ram) pmm_get_page(pa);
+            }
+            if (!ram && vma) vma->flags |= VMA_WC;
             if (vmm_map(as->pml4, addr + o, pa, pte_flags_for(prot, ram ? 0 : VMA_WC))) {
                 if (ram) pmm_free_page(pa);
                 uvm_unmap(as, addr, len);
@@ -791,8 +818,15 @@ static long do_munmap(TrapFrame *tf) {
 
 static long do_mprotect(TrapFrame *tf) {
     u64 addr = A0(tf), len = ALIGN_UP(A1(tf), PAGE_SIZE);
+    u32 prot = (u32)A2(tf);
     if (addr & (PAGE_SIZE - 1)) return -EINVAL;
-    return uvm_protect(&me()->as, addr, len, (u32)A2(tf));
+    /* mprotect(2)'s EACCES: write access to a shared mapping of a file that was not opened for reading and writing (the check do_mmap makes, which mprotect
+     * would otherwise undo). The shared file mappings are the VMA_IO ones that keep their File (uvm_attach_file). */
+    if ((prot & PROT_WRITE) && len <= USER_TOP && addr <= USER_TOP - len) {
+        for (const Vma *v = me()->as.vmas; v; v = v->next)
+            if (v->start < addr + len && v->end > addr && (v->flags & VMA_IO) && v->mfile && (v->mfile->flags & O_ACCMODE) != O_RDWR) return -EACCES;
+    }
+    return uvm_protect(&me()->as, addr, len, prot);
 }
 
 /* The mappings of a process are shared by all its threads: every call that changes them (and fork's copy, and the page
@@ -990,6 +1024,15 @@ void syscall_dispatch(TrapFrame *tf) {
     if (ret == -EINTR && current->proc && signal_cancel_pending(current)) ret = -ECANCELED;      /* pthread_cancel: see signal.c */
     if (foreign || nr != SYS_sigreturn) tf->rax = (u64)ret;
     task_on_trap_return(tf);                /* reschedule if due, deliver signals */
+    /* The way back is an iretq, and an iretq to a non-canonical address is a #GP in ring 0, which is a panic. A call can leave such an address behind: a forged
+     * signal frame (rt_sigreturn), a handler changed by another thread while a frame was built, or a `syscall` in the last bytes of the user half (the next
+     * instruction is USER_TOP itself). None of that is a reason to stop the machine: the process ends with SIGSEGV, as for a frame it cannot return to.
+     * (review-linux-abi, 2026-12-15, findings 3 and 4.) */
+    if ((tf->cs & 3) == 3 && tf->rip >= USER_TOP && current->proc) {
+        klog("Eiki", "'%s' (pid %d) would return into the Boundary (rip %#lx, rsp %#lx) -- exorcised", current->proc->name, current->proc->pid,
+             (unsigned long)tf->rip, (unsigned long)tf->rsp);
+        process_exit(SIGSEGV);
+    }
     giant_check_user_return();              /* nothing of Giant may be held on the way back to ring 3 (kernel/include/spinlock.h) */
     cli();
 }

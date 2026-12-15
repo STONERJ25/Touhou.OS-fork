@@ -46,8 +46,8 @@ class DOMException extends Error {
   get code() { return DOM_CODES[this.name] || 0; }
 }
 /* the natives that fail with a DOM error say its name first ("HierarchyRequestError: ..."): such errors become DOMExceptions */
-var DOM_ERR = new RegExp("^(HierarchyRequestError|NotFoundError|InvalidCharacterError|QuotaExceededError|SecurityError|SyntaxError): ");
-["insert", "remove", "setAttr", "create", "createNS", "storage", "pushState", "navigate"].forEach(function (k) {
+var DOM_ERR = new RegExp("^(HierarchyRequestError|NotFoundError|InvalidCharacterError|QuotaExceededError|SecurityError|SyntaxError|InvalidAccessError): ");
+["insert", "remove", "setAttr", "create", "createNS", "storage", "pushState", "navigate", "wsOpen", "wsClose"].forEach(function (k) {
   var f = N[k];
   N[k] = function (a, b, c, d) {
     try { return f(a, b, c, d); }
@@ -931,10 +931,10 @@ function parseURL(href) {
   if (!m) return { href: href, protocol: "", host: "", hostname: "", port: "", pathname: "", search: "", hash: "", origin: "null" };
   var protocol = m[1].toLowerCase(), hostname = (m[2] || "").toLowerCase(), port = m[3] || "";
   var host = hostname + (port ? ":" + port : "");
-  var special = protocol === "http:" || protocol === "https:";
-  return { href: href, protocol: protocol, host: host, hostname: hostname, port: port, pathname: m[4] || (special ? "/" : ""),
+  var special = protocol === "http:" || protocol === "https:", ws = protocol === "ws:" || protocol === "wss:";
+  return { href: href, protocol: protocol, host: host, hostname: hostname, port: port, pathname: m[4] || (special || ws ? "/" : ""),
            search: m[5] && m[5] !== "?" ? m[5] : "", hash: m[6] && m[6] !== "#" ? m[6] : "",
-           origin: special ? protocol + "//" + host : "null" };
+           origin: special ? protocol + "//" + host : ws ? protocol + "//" + hostname + (port && port !== (protocol === "ws:" ? "80" : "443") ? ":" + port : "") : "null" };
 }
 var URL_PARTS = ["protocol", "host", "hostname", "port", "pathname", "search", "hash", "origin"];
 
@@ -1760,6 +1760,136 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
 }
 XMLHttpRequest.UNSENT = 0; XMLHttpRequest.OPENED = 1; XMLHttpRequest.HEADERS_RECEIVED = 2; XMLHttpRequest.LOADING = 3; XMLHttpRequest.DONE = 4;
 
+/* WebSocket (the WHATWG WebSockets standard). The connection is the RFC 6455 client of libhttp on a thread of the browser (wsconn.c);
+ * what protects other sites and the browser (the URL, mixed content, the subprotocols, the close code and reason, the budget) is
+ * checked again in C (websocket.c), since a page can rewrite this text. The events come from the browser through api.wsEvent. */
+var SOCKETS = new Map(), WSS = new WeakMap();
+class CloseEvent extends Event {
+  constructor(type, init) {
+    super(type, init);
+    init = init || {};
+    this.wasClean = !!init.wasClean;
+    this.code = init.code === undefined ? 0 : Number(init.code) & 65535;
+    this.reason = init.reason === undefined ? "" : String(init.reason);
+  }
+}
+class MessageEvent extends Event {
+  constructor(type, init) {
+    super(type, init);
+    init = init || {};
+    this.data = init.data === undefined ? null : init.data;
+    this.origin = init.origin === undefined ? "" : String(init.origin);
+    this.lastEventId = init.lastEventId === undefined ? "" : String(init.lastEventId);
+    this.source = init.source === undefined ? null : init.source;
+    this.ports = init.ports === undefined ? [] : Array.from(init.ports);
+  }
+}
+function wsState(ws) {
+  var s = WSS.get(ws);
+  if (!s) throw new TypeError("Illegal invocation: not a WebSocket");
+  return s;
+}
+/* WebIDL [Clamp] unsigned short: clamped to 0..65535, rounded to the nearest integer, a half to the even one */
+function clampShort(v) {
+  var x = Number(v);
+  if (x !== x) x = 0;
+  x = Math.min(Math.max(x, 0), 65535);
+  var f = Math.floor(x), d = x - f;
+  return d > 0.5 || (d === 0.5 && f % 2 === 1) ? f + 1 : f;
+}
+class WebSocket extends EventTarget {
+  constructor(url, protocols) {
+    super();
+    if (arguments.length < 1) throw new TypeError("WebSocket: a URL is needed");
+    var abs = N.resolve(String(url));
+    if (abs === null) throw new DOMException("WebSocket: \"" + String(url) + "\" is not a valid URL", "SyntaxError");
+    var colon = abs.indexOf(":"), scheme = abs.slice(0, colon).toLowerCase();
+    if (scheme === "http") scheme = "ws"; else if (scheme === "https") scheme = "wss";
+    if (scheme !== "ws" && scheme !== "wss") throw new DOMException("WebSocket: the URL scheme must be ws: or wss:, not " + scheme + ":", "SyntaxError");
+    if (abs.indexOf("#") >= 0) throw new DOMException("WebSocket: a WebSocket URL has no fragment", "SyntaxError");
+    abs = scheme + abs.slice(colon);
+    var list = [];
+    if (protocols !== undefined) {
+      if (protocols !== null && typeof protocols === "object" && typeof protocols[Symbol.iterator] === "function") list = Array.from(protocols, String);
+      else list = [String(protocols)];
+    }
+    for (var i = 0; i < list.length; i++) {
+      if (!HEADER_NAME.test(list[i])) throw new DOMException("WebSocket: the subprotocol \"" + list[i] + "\" is not a token", "SyntaxError");
+      if (list.indexOf(list[i]) !== i) throw new DOMException("WebSocket: the subprotocol \"" + list[i] + "\" is given twice", "SyntaxError");
+    }
+    if (scheme === "ws" && N.info()[0].slice(0, 6).toLowerCase() === "https:")
+      throw new DOMException("WebSocket: an https page may not open the insecure connection " + abs + " (mixed content): use wss:", "SecurityError");
+    var id = N.wsOpen(abs, list.join(", "));
+    WSS.set(this, { id: id, url: abs, state: 0, protocol: "", extensions: "", binaryType: "blob", buffered: -1, after: 0, origin: parseURL(abs).origin });
+    SOCKETS.set(id, this);
+  }
+  get url() { return wsState(this).url; }
+  get readyState() { return wsState(this).state; }
+  get bufferedAmount() { var s = wsState(this); return s.buffered >= 0 ? s.buffered + s.after : N.wsBuffered(s.id); }
+  get extensions() { return wsState(this).extensions; }
+  get protocol() { return wsState(this).protocol; }
+  get binaryType() { return wsState(this).binaryType; }
+  set binaryType(v) { v = String(v); if (v === "blob" || v === "arraybuffer") wsState(this).binaryType = v; }
+  send(data) {
+    var s = wsState(this);
+    if (arguments.length < 1) throw new TypeError("WebSocket.send: there is nothing to send");
+    if (s.state === 0) throw new DOMException("WebSocket.send: the connection is not open yet", "InvalidStateError");
+    var buf = null, off = 0, n = 0, text = null;
+    if (data instanceof Blob) { var b = BLOBS.get(data).bytes; buf = b.buffer; off = b.byteOffset; n = b.byteLength; }
+    else if (data instanceof ArrayBuffer) { buf = data; n = data.byteLength; }
+    else if (ArrayBuffer.isView(data)) { buf = data.buffer; off = data.byteOffset; n = data.byteLength; }
+    else text = String(data);
+    if (s.buffered >= 0) { s.after += text === null ? n : N.utf8Encode(text).byteLength; return; }
+    N.wsSend(s.id, text === null ? buf : text, text !== null, off, n);
+  }
+  close(code, reason) {
+    var s = wsState(this), c = 0, r = "";
+    if (code !== undefined) {
+      c = clampShort(code);
+      if (c !== 1000 && (c < 3000 || c > 4999)) throw new DOMException("WebSocket.close: the code " + c + " is neither 1000 nor in 3000 to 4999", "InvalidAccessError");
+    }
+    if (reason !== undefined) {
+      r = String(reason);
+      if (N.utf8Encode(r).byteLength > 123) throw new DOMException("WebSocket.close: the reason is longer than 123 bytes of UTF-8", "SyntaxError");
+    }
+    if (s.state === 2 || s.state === 3) return;
+    if (s.state === 0) N.wsClose(s.id, -1, "");
+    else N.wsClose(s.id, code === undefined ? 0 : c, code === undefined ? "" : r);
+    s.state = 2;
+  }
+}
+["open", "message", "error", "close"].forEach(function (t) {
+  Object.defineProperty(WebSocket.prototype, "on" + t, { configurable: true, enumerable: true,
+    get: function () { var h = wsState(this).handlers; return h && h[t] ? h[t] : null; },
+    set: function (f) { var s = wsState(this); if (!s.handlers) s.handlers = Object.create(null); s.handlers[t] = typeof f === "function" || (f !== null && typeof f === "object") ? f : null; } });
+});
+[["CONNECTING", 0], ["OPEN", 1], ["CLOSING", 2], ["CLOSED", 3]].forEach(function (k) {
+  Object.defineProperty(WebSocket, k[0], { value: k[1], enumerable: true });
+  Object.defineProperty(WebSocket.prototype, k[0], { value: k[1], enumerable: true });
+});
+function wsEvent(id, kind, a, b, c, d, e) {
+  var ws = SOCKETS.get(id);
+  if (!ws) return;
+  var s = WSS.get(ws);
+  if (kind === 1) {
+    if (s.state !== 0) return;
+    s.state = 1; s.protocol = a; s.extensions = b;
+    dispatch(ws, trusted(new Event("open")));
+  } else if (kind === 2) {
+    if (s.state !== 1) return;
+    var data = b ? a : s.binaryType === "blob" ? new Blob([a]) : a;
+    dispatch(ws, trusted(new MessageEvent("message", { data: data, origin: s.origin })));
+  } else if (kind === 3) {
+    if (s.state < 2) s.state = 2;
+  } else if (kind === 4) {
+    SOCKETS.delete(id);
+    s.state = 3;
+    s.buffered = e;
+    if (d) dispatch(ws, trusted(new Event("error")));
+    dispatch(ws, trusted(new CloseEvent("close", { wasClean: c, code: a, reason: b })));
+  }
+}
+
 /* localStorage and sessionStorage (HTML 12.2): a Storage object whose named properties are the items */
 var AREAS = new WeakMap();
 class Storage {
@@ -2083,7 +2213,7 @@ expose("CSS", { escape: function (s) { return String(s).replace(new RegExp("[^a-
  HTMLFormElement, HTMLAnchorElement, HTMLImageElement, HTMLButtonElement, HTMLScriptElement, HTMLLabelElement, NodeList, HTMLCollection,
  DOMTokenList, DOMRect, DOMException, Location, ValidityState, URL, URLSearchParams, MutationObserver, MutationRecord, Headers, Request, Response,
  XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload, ProgressEvent, AbortController, AbortSignal, FormData, TextEncoder, TextDecoder,
- Storage, History, PopStateEvent, HashChangeEvent, Blob, File, FileList].forEach(function (C) { expose(C.name, C); });
+ Storage, History, PopStateEvent, HashChangeEvent, Blob, File, FileList, WebSocket, MessageEvent, CloseEvent].forEach(function (C) { expose(C.name, C); });
 def(HTMLInputElement, { files: [function () { return inputType(this) === "file" ? filesOf(this) : null; }] });
 expose("fetch", fetch);
 Object.defineProperty(G, "localStorage", { get: function () { return storageArea(0); }, configurable: true, enumerable: true });
@@ -2120,6 +2250,7 @@ return {
       else e.resolve(netResponse(status, statusText, url, headers, body, type, redirected));
     } else e.xhr._done(status, statusText, url, headers, body, error);
   },
+  wsEvent: wsEvent,
   timer: function (id) {
     var t = TIMERS.get(id);
     if (!t) return;

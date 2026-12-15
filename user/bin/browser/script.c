@@ -293,6 +293,7 @@ void brs_attach(BrScript *s, WebDoc *doc) {
 
 void brs_free(BrScript *s) {
     if (!s) return;
+    brs_ws_free_all(s);                                               /* its WebSockets close with 1001 (Going Away) on their threads */
     drop_runtime(s);
     brs_net_free_all(s);                                              /* (the loader cancels their requests with the page's generation) */
     brs_modules_free(s);

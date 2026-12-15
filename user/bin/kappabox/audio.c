@@ -357,7 +357,7 @@ out:
     return rc;
 }
 
-/* ---------------------------------------------------------------- sound files: FLAC, WAV, AIFF, AU */
+/* ----------------------------------------------------------- sound files: FLAC, WAV, AIFF, AU, MP3 */
 
 static void file_summary(const char *path, const AudioFileInfo *in, bool full) {
     char kind[48], ch[24], len[32] = "length unknown";
@@ -368,10 +368,11 @@ static void file_summary(const char *path, const AudioFileInfo *in, bool full) {
     else snprintf(ch, sizeof ch, "%u channels", in->channels);
     if (in->length_known) {
         double s = (double)in->frames / (double)in->rate;
-        if (s < 60) snprintf(len, sizeof len, "%.1f s", s);
-        else clock_text(s, len, sizeof len);
+        if (s < 60) snprintf(len, sizeof len, "%s%.1f s", in->length_estimated ? "about " : "", s);
+        else { clock_text(s, len, sizeof len); if (in->length_estimated) { char t[32]; snprintf(t, sizeof t, "about %s", len); snprintf(len, sizeof len, "%s", t); } }
     }
-    printf("%s: %s, %u Hz, %u-bit, %s, %s\n", path, kind, in->rate, in->bits, ch, len);
+    if (in->bitrate) printf("%s: %s, %u Hz, %s%u kbit/s, %s, %s\n", path, kind, in->rate, in->vbr ? "VBR " : "", in->bitrate, ch, len);   /* compressed: no bit depth */
+    else printf("%s: %s, %u Hz, %u-bit, %s, %s\n", path, kind, in->rate, in->bits, ch, len);
     if (!full) return;
     if (in->length_known) printf("  %llu frames\n", (unsigned long long)in->frames);
     if (in->channels > 2 && in->channel_mask) printf("  speakers 0x%x (played mixed down to stereo)\n", in->channel_mask);
@@ -381,9 +382,10 @@ static void file_summary(const char *path, const AudioFileInfo *in, bool full) {
     if (in->album[0]) printf("  album: %s\n", in->album);
     if (in->track[0]) printf("  track: %s\n", in->track);
     if (in->date[0]) printf("  date: %s\n", in->date);
+    if (in->picture_size) printf("  picture: %s, %u bytes\n", in->picture_mime[0] ? in->picture_mime : "unknown kind", in->picture_size);
 }
 
-/* Plays (or, with -i, describes; with -w, renders to a WAV file) one FLAC, WAV, AIFF or AU file. *ap is the device, opened on first use. */
+/* Plays (or, with -i, describes; with -w, renders to a WAV file) one FLAC, WAV, AIFF, AU or MP3 file. *ap is the device, opened on first use. */
 static int play_afile(Audio **ap, const char *path, const PlayOpts *o, int volume) {
     AudioFile *f;
     AudioFileInfo in;
@@ -458,7 +460,7 @@ static int play_afile(Audio **ap, const char *path, const PlayOpts *o, int volum
                    "       play -i [-t SECONDS] FILE                      (describe a file; for a song also measure it; no sound device needed)\n" \
                    "       play -w OUT.wav FILE                           (render to a WAV file: all channels, the file's own rate)\n" \
                    "       play -V FILE.flac                              (decode it all and check its MD5 and length; no sound device needed)\n" \
-                   "       FILE is a sound file (FLAC, WAV, AIFF, AU: found by its first bytes), a FILE.tms song or a FILE.mod ProTracker module.\n"
+                   "       FILE is a sound file (FLAC, WAV, AIFF, AU, MP3: found by its first bytes), a FILE.tms song or a FILE.mod ProTracker module.\n"
 
 APPLET(play) {
     unsigned rate = 44100, channels = 2, bits = 16;
@@ -505,14 +507,14 @@ APPLET(play) {
             continue;
         }
         char kind[12];
-        if (strcmp(path, "-") && afile_probe(path, kind)) {                      /* a FLAC, WAV, AIFF or AU file, by its first bytes */
+        if (strcmp(path, "-") && afile_probe(path, kind)) {                      /* a FLAC, WAV, AIFF, AU or MP3 file, by its first bytes */
             rc = play_afile(&a, path, &o, volume);
             if (rc) status = 1;
             if (a && !g_stop && gap_ms > 0 && i + 1 < argc) usleep((useconds_t)gap_ms * 1000);
             else if (a && !g_stop) audio_drain(a);
             continue;
         }
-        if (o.info || o.wavout) { kb_error("%s: -i and -w need a sound file (FLAC, WAV, AIFF, AU), a song (*.tms) or a module (*.mod)", path); status = 1; continue; }
+        if (o.info || o.wavout) { kb_error("%s: -i and -w need a sound file (FLAC, WAV, AIFF, AU, MP3), a song (*.tms) or a module (*.mod)", path); status = 1; continue; }
         if (!a) {
             a = audio_open(0);
             if (!a) { no_device("cannot play", errno); return 1; }

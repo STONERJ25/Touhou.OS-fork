@@ -834,6 +834,66 @@ NATIVE(netCancel) {
     return JS_UNDEFINED;
 }
 
+/* N.wsOpen(url, protocols): a WebSocket's id; a DOMException's name heads the error when it is refused at once (websocket.c) */
+NATIVE(wsOpen) {
+    UNUSED;
+    STR(url, 0);
+    char *prot = js_is_null(argv[1]) || js_is_undefined(argv[1]) ? NULL : js_to_utf8(ctx, argv[1], NULL);
+    JSValue r = JS_EXCEPTION;
+    if (prot || js_is_null(argv[1]) || js_is_undefined(argv[1])) {
+        char err[500];
+        uint32_t id = brs_ws_open(S, url, prot ? prot : "", err, sizeof err);
+        r = id ? js_number((double)id) : js_throw_error(ctx, JS_TYPE_ERROR, "%s", err);
+    }
+    js_free_utf8(ctx, url);
+    if (prot) js_free_utf8(ctx, prot);
+    return r;
+}
+
+/* N.wsSend(id, data, isText, offset, length): data a string (sent as UTF-8) or an ArrayBuffer (length bytes from offset); returns 0
+ * (queued), 1 (not sent: closing) or -1 (the page's buffer was full: the WebSocket closes) */
+NATIVE(wsSend) {
+    UNUSED;
+    double id = 0, off = 0, len = 0;
+    if (num_arg(ctx, argv[0], &id) < 0) return JS_EXCEPTION;
+    if (!(id >= 1 && id <= 4294967295.0)) return js_int(1);
+    if (js_is_string(argv[1])) {
+        size_t n = 0;
+        char *t = js_to_utf8(ctx, argv[1], &n);
+        if (!t) return JS_EXCEPTION;
+        int rc = brs_ws_send(S, (uint32_t)id, true, t, n);
+        js_free_utf8(ctx, t);
+        return js_int(rc);
+    }
+    size_t blen = 0;
+    const uint8_t *b = js_array_buffer_data(ctx, argv[1], &blen);
+    if (!b) return js_throw_error(ctx, JS_TYPE_ERROR, "the data is neither a string nor an ArrayBuffer");
+    if (num_arg(ctx, argv[3], &off) < 0 || num_arg(ctx, argv[4], &len) < 0) return JS_EXCEPTION;
+    if (!(off >= 0 && len >= 0 && off <= (double)blen && len <= (double)blen - off)) return js_throw_error(ctx, JS_RANGE_ERROR, "the bytes to send are outside the buffer");
+    return js_int(brs_ws_send(S, (uint32_t)id, false, b + (size_t)off, (size_t)len));
+}
+
+/* N.wsClose(id, code, reason): code 0 none, -1 fail a connecting one; a DOMException's name heads the error when refused */
+NATIVE(wsClose) {
+    UNUSED;
+    double id = 0, code = 0;
+    if (num_arg(ctx, argv[0], &id) < 0 || num_arg(ctx, argv[1], &code) < 0) return JS_EXCEPTION;
+    if (!(id >= 1 && id <= 4294967295.0) || !(code >= -1 && code <= 65535) || code != (double)(int)code)   /* (never (int) of NaN: review F6) */
+        return js_throw_error(ctx, JS_TYPE_ERROR, "InvalidAccessError: not a WebSocket or not a close code");
+    STR(reason, 2);
+    char err[300];
+    bool ok = brs_ws_close(S, (uint32_t)id, (int)code, reason, err, sizeof err);
+    js_free_utf8(ctx, reason);
+    return ok ? JS_UNDEFINED : js_throw_error(ctx, JS_TYPE_ERROR, "%s", err);
+}
+
+NATIVE(wsBuffered) {
+    UNUSED;
+    double id = 0;
+    if (num_arg(ctx, argv[0], &id) < 0) return JS_EXCEPTION;
+    return js_number(id >= 1 && id <= 4294967295.0 ? brs_ws_buffered(S, (uint32_t)id) : 0);
+}
+
 /* UTF-8 bytes (an ArrayBuffer) as a string, bad bytes as U+FFFD (TextDecoder, Response.text) */
 NATIVE(utf8Decode) {
     UNUSED;
@@ -1128,7 +1188,7 @@ JSValue brs_natives(BrScript *s) {
         F(write, 1), F(title, 0), F(info, 0), F(resolve, 1), F(resolveWith, 2), F(currentScript, 0), F(runScript, 2), F(fetchScript, 2), F(log, 2), F(reportError, 1), F(alert, 1), F(confirm, 1), F(observing, 1),
         F(netStart, 6), F(netCancel, 1), F(utf8Decode, 1), F(utf8Encode, 1), F(cookieGet, 0), F(cookieSet, 1), F(storage, 4),
         F(navigate, 2), F(pushState, 3), F(historyInfo, 0), F(historyGo, 1), F(moduleScript, 3), F(chosenVersion, 1), F(chosenFile, 1),
-        F(setTimer, 2), F(clearTimer, 1), F(now, 0),
+        F(setTimer, 2), F(clearTimer, 1), F(now, 0), F(wsOpen, 2), F(wsSend, 5), F(wsClose, 3), F(wsBuffered, 1),
 #undef F
     };
     JSValue o = js_new_object(s->ctx);

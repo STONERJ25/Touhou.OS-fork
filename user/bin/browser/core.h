@@ -26,6 +26,7 @@
 #include "loader.h"
 #include "paint.h"
 #include "script.h"
+#include "wsconn.h"
 
 #define BR_HIST_MAX 100
 #define BR_CONSOLE_LINES 256                                     /* the log lines the core keeps (brc_console_line) */
@@ -139,6 +140,7 @@ typedef struct BrCore {
     BrFonts *fonts;
     BrPainter *painter;
     BrLoader *loader;
+    BrWsHub *ws;                     /* the pages' WebSocket connections (wsconn.h); NULL when it could not be had */
     WebLoader wloader;
     int scale;
     int vw, vh;                      /* the viewport in CSS px */

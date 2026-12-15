@@ -110,6 +110,7 @@ long lnx_setfsuid(TrapFrame *tf);
 long lnx_setfsgid(TrapFrame *tf);
 long lnx_capget(TrapFrame *tf);
 long lnx_capset(TrapFrame *tf);
+long lnx_setgroups(TrapFrame *tf), lnx_getgroups(TrapFrame *tf);
 bool may_inspect(const Process *caller, const Process *p);      /* proc(5): may CALLER read P's maps, environ, descriptors (ptrace access, read mode) */
 
 /* kernel/linux/timers.c */

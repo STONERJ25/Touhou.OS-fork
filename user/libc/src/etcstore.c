@@ -810,6 +810,53 @@ char *etc_volume_text(const char *name, const void *data, size_t len, size_t *ol
     return kept;
 }
 
+/* The line "NAME:..." of a shadow TEXT of TLEN bytes: its password field (after the first colon, up to the second) in *HASH and *HLEN; false without one. */
+static bool shadow_hash(const char *text, size_t tlen, const char *name, size_t nlen, const char **hash, size_t *hlen) {
+    for (size_t i = 0; i < tlen;) {
+        const char *line = text + i, *nl = memchr(line, '\n', tlen - i);
+        size_t ll = nl ? (size_t)(nl - line) : tlen - i;
+        if (ll > nlen && !memcmp(line, name, nlen) && line[nlen] == ':') {
+            const char *h = line + nlen + 1, *c = memchr(h, ':', ll - nlen - 1);
+            *hash = h;
+            *hlen = c ? (size_t)(c - h) : ll - nlen - 1;
+            return true;
+        }
+        i += ll + (nl ? 1 : 0);
+    }
+    return false;
+}
+
+/* Is NAME (NLEN bytes) one of the space-separated names of LIST? */
+static bool in_list(const char *list, const char *name, size_t nlen) {
+    for (const char *p = list; p && *p;) {
+        const char *e = strchr(p, ' ');
+        size_t l = e ? (size_t)(e - p) : strlen(p);
+        if (l == nlen && !memcmp(p, name, nlen)) return true;
+        p = e ? e + 1 : NULL;
+    }
+    return false;
+}
+
+int etc_shadow_changes(const char *now, size_t nlen, const char *before, size_t blen, const char *only, char *who, size_t whocap) {
+    int changed = 0;
+    if (whocap) who[0] = 0;
+    for (size_t i = 0; now && i < nlen;) {
+        const char *line = now + i, *nl = memchr(line, '\n', nlen - i), *c1;
+        size_t ll = nl ? (size_t)(nl - line) : nlen - i;
+        i += ll + (nl ? 1 : 0);
+        if (!(c1 = memchr(line, ':', ll)) || c1 == line) continue;
+        size_t name_len = (size_t)(c1 - line), h1len, h2len;
+        const char *h1, *h2;
+        if (only && !in_list(only, line, name_len)) continue;
+        if (!shadow_hash(now, nlen, line, name_len, &h1, &h1len) || !shadow_hash(before, before ? blen : 0, line, name_len, &h2, &h2len)) continue;
+        if (h1len == h2len && !memcmp(h1, h2, h1len)) continue;
+        size_t used = strlen(who);
+        if (used + name_len + 2 < whocap) snprintf(who + used, whocap - used, "%s%.*s", used ? " " : "", (int)name_len, line);
+        changed++;
+    }
+    return changed;
+}
+
 static int keep_on_volume(const char *name, const void *data, size_t len) {
     int ro;
     if (!etc_volume_present(&ro)) return 0;                           /* no volume: /etc is all there is, as before */

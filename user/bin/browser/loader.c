@@ -903,6 +903,13 @@ static int stop_request(BrFetch *f, const char *why) {
  * stops the fetch before anything is sent */
 static int on_request(void *ctx, const HttpUrl *url, const char *method, char *extra, size_t cap) {
     BrFetch *f = ctx;
+    if (br_port_blocked(url->port)) {                                    /* (a redirect too: Fetch checks every request) */
+        pthread_mutex_lock(&f->l->lock);
+        f->stop = BR_E_PORT;
+        snprintf(f->stop_why, sizeof f->stop_why, "port %d belongs to another protocol: browsers do not let pages talk to it", url->port);
+        pthread_mutex_unlock(&f->l->lock);
+        return -1;
+    }
     if (f->stay_origin) {                                                /* review F5: no redirect across origins without its preflight */
         char o[300];
         br_origin_http(url, o, sizeof o);
@@ -1035,6 +1042,13 @@ static bool has_field(const char *lines, const char *name) {
 
 static void fetch_http(BrFetch *f) {
     bool https = br_url_kind(f->url) == BR_URL_HTTPS;
+    HttpUrl pu;
+    if (http_url_parse(f->url, &pu) == 0 && br_port_blocked(pu.port)) {    /* before any connection (a redirect's hop: on_request) */
+        pthread_mutex_lock(&f->l->lock);
+        fail_locked(f, BR_E_PORT, "port %d belongs to another protocol: browsers do not let pages talk to it", pu.port);
+        pthread_mutex_unlock(&f->l->lock);
+        return;
+    }
     TlsConfig tc;
     memset(&tc, 0, sizeof tc);
     if (https) {
@@ -1088,12 +1102,44 @@ static void fetch_http(BrFetch *f) {
             const char *text = hr.error_text;
             if (e == BR_E_TOO_BIG) text = "this is larger than the browser reads (see the limits in docs/BROWSER.md)";
             else if (e == BR_E_TIMEOUT && f->stop == BR_E_TIMEOUT) text = "the download took longer than the browser waits for one resource";
-            else if (e == BR_E_ACCESS && f->stop == BR_E_ACCESS) text = f->stop_why;
+            else if ((e == BR_E_ACCESS && f->stop == BR_E_ACCESS) || e == BR_E_PORT) text = f->stop_why;
             fail_locked(f, e, "%s", text && *text ? text : http_strerror(hr.error));
         }
     }
     f->hr = NULL;
     pthread_mutex_unlock(&f->l->lock);
+}
+
+/* ---------------------------------------------------------------- for the WebSocket connections (wsconn.c) */
+
+void brl_wake(BrLoader *l) {
+    pthread_mutex_lock(&l->lock);
+    wake_locked(l);
+    pthread_mutex_unlock(&l->lock);
+}
+
+void brl_dns_lock(void) { pthread_mutex_lock(&g_dns_lock); }
+void brl_dns_unlock(void) { pthread_mutex_unlock(&g_dns_lock); }
+const TlsTrust *brl_trust(char *err, size_t cap) { return shared_trust(err, cap); }
+
+int brl_cookie_request(BrLoader *l, const char *url, const char *site, char *buf, size_t cap) {
+    HttpUrl u;
+    buf[0] = 0;
+    if (http_url_parse(url, &u) != 0) return 0;
+    HttpCookieContext cx = { 0, site ? !br_same_site_http(site, &u) : 0, 0 };
+    pthread_mutex_lock(&l->jar_lock);
+    int n = http_jar_header_ctx(l->jar, &u, (int64_t)time(NULL), &cx, buf, cap);
+    pthread_mutex_unlock(&l->jar_lock);
+    return n > 0 ? n : 0;
+}
+
+void brl_cookie_response(BrLoader *l, const char *url, const char *site, const char *set_cookie) {
+    HttpUrl u;
+    if (!set_cookie || http_url_parse(url, &u) != 0) return;
+    HttpCookieContext cx = { 0, site ? !br_same_site_http(site, &u) : 0, 0 };
+    pthread_mutex_lock(&l->jar_lock);
+    http_jar_set_ctx(l->jar, &u, set_cookie, (int64_t)time(NULL), &cx);
+    pthread_mutex_unlock(&l->jar_lock);
 }
 
 static void *worker(void *arg) {

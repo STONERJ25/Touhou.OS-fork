@@ -93,6 +93,9 @@ static const Entry ENTRIES[] = {
     { "access", "Eiki says that is not yours to open",
       "Kyouko may not echo what the judge has sealed.",
       "The file exists, but this user is not allowed to read it." },
+    { "port", "That gate belongs to another shrine",
+      "Kyouko does not shout through doors that other voices answer.",
+      "The address names a port of another protocol (mail, file sharing, chat...): browsers do not let pages talk to it." },
     { "scheme", "Kyouko does not speak that language",
       "She only knows http, https, file and data.",
       "The address uses a scheme this browser cannot fetch." },
@@ -196,12 +199,17 @@ char *br_about_page(size_t *len, int font_files, const char *font_dir) {
             "<tr><td>Ctrl+A, Ctrl+C</td><td>select all, copy</td></tr>"
             "<tr><td>Space, PgUp, PgDn, Home, End, arrows</td><td>scroll</td></tr><tr><td>Tab</td><td>next form control</td></tr>");
     put(&b, "<tr><th colspan=\"2\">What it reads</th></tr>"
-            "<tr><td>Addresses</td><td>http://, https:// (certificates always checked), file:// and plain paths, data:, about:blank</td></tr>"
-            "<tr><td>Content</td><td>HTML with CSS (no JavaScript), plain text, PNG, JPEG, GIF, BMP, TGA and PNM pictures</td></tr>"
+            "<tr><td>Addresses</td><td>http://, https:// (certificates always checked), file:// and plain paths, data:, about:blank; ws:// and wss:// for the pages' WebSockets</td></tr>"
+            "<tr><td>Content</td><td>HTML with CSS and JavaScript (Kosuzu), plain text, PNG, JPEG, GIF, BMP, TGA and PNM pictures</td></tr>"
             "<tr><td>Forms</td><td>method=get; text fields, areas, check boxes, radio buttons, selects</td></tr>");
     snprintf(tmp, sizeof tmp, "a page up to %u MiB, a stylesheet or picture up to %u MiB, %u requests per page, %d seconds of silence, %d seconds per download, %u MiB of memory for the document",
              (unsigned)(BR_MAX_DOC_BYTES >> 20), (unsigned)(BR_MAX_SUB_BYTES >> 20), (unsigned)BR_MAX_SUBRES, BR_TIMEOUT_MS / 1000, BR_DEADLINE_MS / 1000, (unsigned)(BR_MEMORY_LIMIT >> 20));
     put(&b, "<tr><th colspan=\"2\">Limits</th></tr><tr><td>Per page</td><td>");
+    put_escaped(&b, tmp);
+    put(&b, "</td></tr>");
+    snprintf(tmp, sizeof tmp, "%d open per page, a message up to %u MiB, %u MiB of messages the page has not taken yet, %u MiB waiting to be sent",
+             BRW_PER_PAGE, (unsigned)(BRW_MAX_MESSAGE >> 20), (unsigned)(BRW_IN_MAX >> 20), (unsigned)(BRW_OUT_MAX >> 20));
+    put(&b, "<tr><td>WebSockets</td><td>");
     put_escaped(&b, tmp);
     put(&b, "</td></tr>");
     snprintf(tmp, sizeof tmp, "%d TrueType file%s found in %s", font_files, font_files == 1 ? "" : "s", font_dir ? font_dir : "the font folder");

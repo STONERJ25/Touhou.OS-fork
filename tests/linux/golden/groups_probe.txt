@@ -1,0 +1,31 @@
+-- how many
+setgroups(16) counting down from 5000: ok
+  getgroups(0): 16; getgroups: 16, first 4985, last 5000, ascending
+setgroups(17) counting down from 5000: ok
+  getgroups(0): 17; getgroups: 17, first 4984, last 5000, ascending
+setgroups(100) counting down from 5000: ok
+  getgroups(0): 100; getgroups: 100, first 4901, last 5000, ascending
+setgroups(1000) counting down from 70000: ok
+  getgroups(0): 1000; getgroups: 1000, first 69001, last 70000, ascending
+setgroups(65536) counting down from 200000: ok
+  getgroups(0): 65536; getgroups: 65536, first 134465, last 200000, ascending
+setgroups(65537): EINVAL
+  getgroups(0) after it: 65536
+setgroups(-1): EINVAL
+getgroups(-1, ...): EINVAL
+getgroups(10, ...) with 65536: EINVAL
+-- duplicates and order
+setgroups({30, 10, 30, 20, 10}): ok
+  getgroups: 5: 10 10 20 30 30
+  /proc/self/status: Groups:	10 10 20 30 30 
+  /proc/self/status with 40: Groups:	1001 1002 1003 1004 1005 1006 1007 1008 1009 1010 1011 1012 1013 1014 1015 1016 1017 1018 1019 1020 1021 1022 1023 1024 1025 1026 1027 1028 1029 1030 1031 1032 1033 1034 1035 1036 1037 1038 1039 1040 
+-- what a long list does
+setgroups(3000): ok
+  a child: getgroups(0) 3000
+  uid 4242 in the 3000th group opens a file of that group, mode 0040: ok
+  uid 4242 calls setgroups(0): EPERM
+  the same with a group that is not in the list: EACCES
+after execve: getgroups(0) 3000
+setgroups(0): ok
+  getgroups(0): 0
+exit status: 0

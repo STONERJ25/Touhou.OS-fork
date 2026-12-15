@@ -51,6 +51,17 @@ text goes to `/HumanVillage/.system/etc/NAME` (written, synced, renamed, synced)
 `su` and `eiki` write nothing; the Control Panel's *Change password...* runs `passwd`. When the volume cannot keep a change (it is
 mounted read-only after an unclean shutdown) the tool says that the change lasts only until the next restart.
 
+**A password set outside TouhouOS's `passwd` is kept too** (since 2026-12-15). The Linux distribution's `passwd` (and `chpasswd`, `usermod -p`: shadow-utils and
+pam_unix) writes `/etc/shadow` itself, a new file renamed over the old one, never through `etc_commit`, so until then the next start brought the old password
+back. `init` now looks at `/etc/shadow` every two seconds while a HUMANVILLAGE volume is mounted (an alarm wakes its wait; also whenever a session ends): when
+root's or a resident's password hash changed since it last looked and the copy on the volume does not have the new one yet (after TouhouOS's own `passwd` it
+has), it keeps the file as `passwd` would (`etc_save`: root and the people only, written, synced, renamed) and Keine says whose (`[Keine] a password set outside
+TouhouOS's passwd (reimu) is kept on the HUMANVILLAGE volume, as passwd keeps one`). Only a changed password does that: any other hand edit of `shadow` is kept
+with `sudo etckeep save shadow` as before, and the first look at boot only notes what is there (a kept copy the restore found damaged is not overwritten by the
+defaults the start fell back to). A power cut within those two seconds loses the change; a read-only volume gets a line that says so. Test:
+`followups_a_password_set_elsewhere_is_kept` (`tests/case_followups.py`: the hash goes in the way shadow-utils writes it, a new file renamed over `/etc/shadow`;
+after a restart the password logs in).
+
 At boot `init` checks every kept file before it replaces the initrd default; a damaged one is skipped with one line in the log
 (`[Keine] /HumanVillage/.system/etc/passwd is damaged (line 2: ...): Keine falls back to the initrd default`). Each file falls
 back on its own, so a damaged `shadow` brings back the default (empty) passwords of the residents.
@@ -79,7 +90,11 @@ hand the volume the residents of `/etc/passwd` (`FATIOC_USERS_RELOAD`).
 
 Each process carries an effective uid/gid (what permission checks use), a real uid/gid (who really started it), a saved
 set-user-ID and set-group-ID (since 2026-12-08: what `exec` gave it, so a set-user-ID program can step down to its user and
-back up) and up to 16 supplementary groups. The kernel honours the setuid and setgid bits at `exec`, for native and Linux
+back up) and its supplementary groups: TouhouOS's own `setgroups` takes 16, the Linux personality's up to 65536 as Linux does
+(since 2026-12-15; a list longer than 16 is sorted and shared on the heap by the processes forked since, so a process grows by
+one pointer, `kernel/sys/creds.c`). Who may signal whom: root, or the same user by the real or effective ids on either side for a
+native sender; a Linux program goes by kill(2)'s rule (since 2026-12-15), its real or effective uid against the target's real or
+saved one, so a daemon of root's that took a resident's effective id is not hers to kill (`kernel/linux/signal.c`). The kernel honours the setuid and setgid bits at `exec`, for native and Linux
 programs alike since 2026-12-08, so a program owned by root with mode `4755` runs with root's effective uid whoever
 started it (not after `prctl(PR_SET_NO_NEW_PRIVS)`). A native program gets them only from the root tmpfs, where the initrd
 puts `su`, `passwd`, `eiki` and `pwcheck`; on a disk or in `/tmp` its bits are ignored (a Linux program's count wherever
@@ -154,4 +169,5 @@ reward that with a free shell: it opens the text `login` prompt, and the login s
 `tests/case_etc.py` (passwords, accounts, time zone and host name across two boots of one disk image; damaged records; the
 kept shadow's permissions; `nohumanvillage`; a USB stick),
 `tests/case_login.py` (the greeter with a wrong and a right password, switching resident with Tab, text login,
-autologin) and `tests/case_power.py` (ACPI poweroff and reset, and the seat check).
+autologin) and `tests/case_power.py` (ACPI poweroff and reset, and the seat check); `tests/case_followups.py` (`followups_a_password_set_elsewhere_is_kept`) and `tests/case_followups_linux.py` (kill's
+permission and setgroups beyond 16 groups against a real Linux).

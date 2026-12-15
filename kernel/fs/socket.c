@@ -59,7 +59,7 @@ typedef struct UMsg {
     struct UMsg *next;
     u32   len;
     u8    nlen;                                 /* the sender's name, if it had one */
-    char  nm[UNIX_PATH_MAX];
+    char  nm[UNIX_NAME_MAX];
     int   pid;
     u32   uid, gid;
     int   nfds;
@@ -79,7 +79,7 @@ typedef struct Conn {
     int  pid[2];
     u32  uid[2], gid[2];
     u8   nlen[2];                               /* the names the two ends had when the connection was made (what getsockname and getpeername show) */
-    char nm[2][UNIX_PATH_MAX];
+    char nm[2][UNIX_NAME_MAX];
     Anc *anc[2];                                /* anc[s]: descriptors on their way to side s, in stream order */
     u32  cuid, cbytes;                          /* who pays for the two queues while the connection lives (usermem_charge): its maker */
     bool seq;                                   /* SOCK_SEQPACKET: records in mq; q[] are not allocated */
@@ -96,7 +96,7 @@ typedef struct AbsName {                        /* a socket in the abstract name
     struct AbsName *next;
     struct Sock *owner;
     u8   nlen;
-    char nm[UNIX_PATH_MAX];
+    char nm[UNIX_NAME_MAX];
 } AbsName;
 
 typedef struct Sock {
@@ -116,7 +116,7 @@ typedef struct Sock {
     int    cpid;                                /* who made the socket (datagram sockets report this as the credentials of their peer) */
     u32    cuid, cgid;
     u8     nlen;                                /* the name bind() gave this socket: a path with its NUL, or an abstract name with its leading NUL; 0 = none */
-    char   nm[UNIX_PATH_MAX];
+    char   nm[UNIX_NAME_MAX];
     AbsName *abs;                               /* its entry in the abstract table, if it is bound there */
     u32    opts;                                /* the on/off options a program set (bit n for SO_n), so that getsockopt answers what was set */
     u32    rcvtimeo, sndtimeo;                  /* SO_RCVTIMEO, SO_SNDTIMEO in milliseconds (0: wait for ever): a wait that runs out is EAGAIN */
@@ -383,7 +383,7 @@ static Sock *name_sock(const UName *un, VNode *vn) {
 long unix_store_name(u64 uaddr, u64 ulenp, const char *nm, u8 nlen) {
     u32 have;
     if (!ulenp || copy_from_user(&have, (const void *)ulenp, sizeof have)) return -EFAULT;
-    struct { u16 family; char path[UNIX_PATH_MAX]; } sa;
+    struct { u16 family; char path[UNIX_NAME_MAX]; } sa;
     memset(&sa, 0, sizeof sa);
     sa.family = AF_UNIX;
     memcpy(sa.path, nm, nlen);
@@ -395,7 +395,7 @@ long unix_store_name(u64 uaddr, u64 ulenp, const char *nm, u8 nlen) {
 
 long unix_getname(File *f, bool peer, u64 uaddr, u64 ulenp) {
     Sock *s = f->priv;
-    char nm[UNIX_PATH_MAX];
+    char nm[UNIX_NAME_MAX];
     u8 nlen = 0;
     u64 fl = irq_save();
     if (s->type == SOCK_DGRAM) {
@@ -1368,7 +1368,7 @@ static long sys_accept(TrapFrame *tf) {
     Conn *c = l->pending[0];
     memmove(l->pending, l->pending + 1, (size_t)(--l->npending) * sizeof(Conn *));
     fill_cred(c, 1);
-    char peer_nm[UNIX_PATH_MAX];
+    char peer_nm[UNIX_NAME_MAX];
     u8 peer_len = c->nlen[0];
     memcpy(peer_nm, c->nm[0], peer_len);
     int ltype = l->type;                                      /* the new socket is of the listener's type (a stream or a sequenced-packet socket) */

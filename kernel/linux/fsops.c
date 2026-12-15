@@ -297,10 +297,12 @@ static bool fd_path(const char *abs, int *pid, int *fd) {
 long lnx_open_via_proc(const char *abs, int flags) {
     int pid, fd;
     if (!fd_path(abs, &pid, &fd)) return -ENOSYS;
-    Process *self = me(), *t = pid ? process_by_pid(pid) : self;
-    if (!t || t->state == PROC_ZOMBIE) return -ENOENT;
-    if (t != self && self->cred.uid != 0 && t->cred.uid != self->cred.uid) return -EACCES;      /* /proc/PID/fd is for the owner and root */
+    /* the lookup, the check and the fetch in one stretch under Giant: a target reaped in between would be freed memory, its descriptor table too (a Process
+     * has no reference count; review-linux-abi, 2026-12-15, finding 16) */
     u64 fl = irq_save();
+    Process *self = me(), *t = pid ? process_by_pid(pid) : self;
+    if (!t || t->state == PROC_ZOMBIE) { irq_restore(fl); return -ENOENT; }
+    if (t != self && self->cred.uid != 0 && t->cred.uid != self->cred.uid) { irq_restore(fl); return -EACCES; }      /* /proc/PID/fd is for the owner and root */
     File *f = fd >= 0 && fd < fd_slots(t) ? t->fds[fd] : NULL;
     if (f) file_get(f);
     irq_restore(fl);

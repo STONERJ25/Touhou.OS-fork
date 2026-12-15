@@ -156,13 +156,8 @@ static u64 resident_pages(Process *p, u64 *total) {
     u64 rss = 0, vm = 0;
     for (Vma *v = p->as.vmas; v; v = v->next) {
         vm += (v->end - v->start) >> PAGE_SHIFT;
-        if (v->flags & VMA_STACK) {                         /* the reserved 8 MiB: only look at the part near the top */
-            for (u64 va = v->end - USER_STACK_INIT * 4; va < v->end; va += PAGE_SIZE)
-                if (vmm_translate(p->as.pml4, va, NULL)) rss++;
-            continue;
-        }
-        for (u64 va = v->start; va < v->end; va += PAGE_SIZE)
-            if (vmm_translate(p->as.pml4, va, NULL)) rss++;
+        /* (the tables are walked, not the range page by page: a mapping of terabytes with nothing behind it costs nothing; review-linux-abi, 2026-12-15, finding 7) */
+        rss += vmm_count_present(p->as.pml4, v->start, v->end, 0, NULL);
     }
     *total = vm;
     return rss;
@@ -335,6 +330,9 @@ static int proc_root_lookup(VNode *dir, const char *name, VNode **out) {
         pid = 0;
         for (const char *p = name; *p; p++) {
             if (*p < '0' || *p > '9') return -ENOENT;
+            /* no process id has more than nine digits: a longer name is no process (before 2026-12-15 the sum wrapped, and /proc/4294967297 was the
+             * directory of process 1 with none of the Linux view's checks; review-linux-abi, finding 9) */
+            if (p - name >= 9) return -ENOENT;
             pid = pid * 10 + (*p - '0');
         }
     }
@@ -411,7 +409,7 @@ static ssize_t proclink_readlink(VNode *v, char *buf, size_t n) {
     if (p && p->state != PROC_ZOMBIE) {
         switch (pl->kind) {
         case PL_CWD: strlcpy(tmp, p->cwd_path, tmpsz); break;
-        case PL_EXE: strlcpy(tmp, p->exe, tmpsz); break;
+        case PL_EXE: process_exe(p, tmp, tmpsz); break;
         case PL_FD: {
             File *fl = (pl->fd >= 0 && pl->fd < fd_slots(p)) ? p->fds[pl->fd] : NULL;
             if (fl) describe_file(fl, tmp, tmpsz);

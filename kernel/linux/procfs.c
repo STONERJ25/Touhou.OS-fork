@@ -486,27 +486,18 @@ static int collect_segs(const Process *p, Seg *out, int max) {
     return m;
 }
 
+/* (The page counts walk the page tables, not the range page by page: a reservation of terabytes with nothing behind it costs nothing to count. kernel/mm/vmm.c,
+ * vmm_count_present; review-linux-abi, 2026-12-15, finding 7.) */
 static u64 seg_rss(const AddrSpace *as, const Seg *s) {
-    u64 n = 0;
     if (s->flags & VMA_IO) return 0;                             /* device and shared-buffer memory is not the process's own */
-    for (u64 va = s->start; va < s->end; va += PAGE_SIZE) {
-        paddr_t p = vmm_translate(as->pml4, va, NULL);
-        if (p && !pagecache_is_zero_page(p & PTE_ADDR)) n++;      /* the shared zero page is nobody's (Linux leaves it out of RSS too) */
-    }
-    return n;
+    return vmm_count_present(as->pml4, s->start, s->end, 0, pagecache_is_zero_page);     /* the shared zero page is nobody's (Linux leaves it out of RSS too) */
 }
 
 /* The resident pages of a file mapping that are still the file's pages (docs/PAGECACHE.md: read-only and marked copy-on-write; a page the process has written is its
  * own, anonymous memory, as on Linux): RssFile, and the shared column of statm. */
 static u64 seg_rss_file(const AddrSpace *as, const Seg *s) {
-    u64 n = 0;
     if ((s->flags & VMA_IO) || !s->file) return 0;
-    for (u64 va = s->start; va < s->end; va += PAGE_SIZE) {
-        u64 fl = 0;
-        paddr_t p = vmm_translate(as->pml4, va, &fl);
-        if (p && (fl & PTE_COW) && !pagecache_is_zero_page(p & PTE_ADDR)) n++;
-    }
-    return n;
+    return vmm_count_present(as->pml4, s->start, s->end, PTE_COW, pagecache_is_zero_page);
 }
 
 typedef struct VmInfo { u64 size, rss, rss_file, data, stack, exe, lib; } VmInfo;       /* bytes, except rss and rss_file (pages) */
@@ -522,7 +513,7 @@ static void vm_info(const PidCtx *c, VmInfo *vi) {
         if (s->flags & VMA_STACK) vi->stack += len;
         else if ((s->prot & PROT_WRITE) && !(s->flags & VMA_IO) && !s->file) vi->data += len;
         if (s->file && (s->prot & PROT_EXEC)) {
-            if (!strcmp(s->file->path, c->p->exe)) vi->exe += len;
+            if (process_exe_is(c->p, s->file->path)) vi->exe += len;
             else vi->lib += len;
         }
     }
@@ -534,7 +525,9 @@ static size_t read_user(const Process *p, u64 va, void *dst, size_t n) {
     if (!p->as.pml4) return 0;
     while (done < n) {
         paddr_t pa = vmm_translate(p->as.pml4, va + done, NULL);
-        if (!pa) break;
+        /* only RAM is in the direct map: a device page mapped over the arguments (a framebuffer through /dev/fb0) is no text, and reading it through
+         * phys_to_virt was a kernel page fault (review-linux-abi, 2026-12-15, finding 8) */
+        if (!pa || !pmm_page_managed(pa & PTE_ADDR)) break;
         size_t chunk = MIN(n - done, PAGE_SIZE - ((va + done) & (PAGE_SIZE - 1)));
         memcpy((u8 *)dst + done, phys_to_virt(pa), chunk);
         done += chunk;
@@ -616,7 +609,8 @@ static void pid_status(PidCtx *c) {
     bp(o, "Name:\t%.15s\nUmask:\t%04o\nState:\t%c (%s)\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\nUid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nFDSize:\t%d\nGroups:\t",
        p->name, p->umask, st, state_word(st), p->pid, tid, p->ppid, p->ruid, p->cred.uid, p->cred.suid, p->cred.uid, p->rgid, p->cred.gid, p->cred.sgid, p->cred.gid,
        fd_slots(p));                                       /* Uid and Gid: real, effective, saved, file system (the effective one, ids.c) */
-    for (u32 i = 0; i < p->cred.ngroups; i++) bp(o, "%u ", p->cred.groups[i]);
+    const u32 *gl = p->cred.more ? p->cred.more->gid : p->cred.groups;   /* (irq_save is held: a setgroups swaps the list under it, kernel/sys/creds.c) */
+    for (u32 i = 0; i < p->cred.ngroups && o->n + 2048 < o->cap; i++) bp(o, "%u ", gl[i]);      /* a list of thousands leaves room for the rest of the file */
     bp(o, "\nNStgid:\t%d\nNSpid:\t%d\nNSpgid:\t%d\nNSsid:\t%d\nKthread:\t0\n", p->pid, tid, p->pgid, p->sid);
     u64 rss_anon = (vi.rss - vi.rss_file) * 4, rss_file = vi.rss_file * 4;
     bp(o, "VmPeak:\t%8lu kB\nVmSize:\t%8lu kB\nVmLck:\t%8lu kB\nVmPin:\t%8lu kB\nVmHWM:\t%8lu kB\nVmRSS:\t%8lu kB\nRssAnon:\t%8lu kB\nRssFile:\t%8lu kB\nRssShmem:\t%8lu kB\n",
@@ -972,7 +966,7 @@ static ssize_t lp_readlink(VNode *v, char *buf, size_t n) {
         if (p && p->state != PROC_ZOMBIE) {
             if (me->cred.uid != 0 && me->cred.uid != p->cred.uid) {         /* /proc/<pid>/exe, cwd, root and fd are for the owner and root (Linux asks for ptrace access) */
                 r = -EACCES;
-            } else if (ln->kind == LK_LINK_EXE) strlcpy(tmp, p->exe, TMP);
+            } else if (ln->kind == LK_LINK_EXE) process_exe(p, tmp, TMP);
             else if (ln->kind == LK_LINK_CWD) strlcpy(tmp, p->cwd_path, TMP);
             else if (ln->kind == LK_LINK_ROOT) strlcpy(tmp, p->root && !me->root ? "/linux" : "/", TMP);
             else if (ln->kind == LK_LINK_FD) {

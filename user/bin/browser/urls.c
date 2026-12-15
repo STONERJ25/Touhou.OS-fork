@@ -286,3 +286,15 @@ bool br_same_site(const char *a, const char *b) {
     if (!b || http_url_parse(b, &ub) != 0) return false;
     return br_same_site_http(a, &ub);
 }
+
+/* The Fetch standard's "bad port" list (2.9, port blocking): the ports of other protocols (mail, file sharing, IRC, X11...), to which a
+ * page could otherwise send a request whose body the other protocol reads as its own commands (a no-cors POST of text/plain, a
+ * WebSocket's handshake). */
+bool br_port_blocked(int port) {
+    static const unsigned short bad[] = { 0, 1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102,
+        103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531,
+        532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566,
+        6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080 };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) if (bad[i] == port) return true;
+    return false;
+}

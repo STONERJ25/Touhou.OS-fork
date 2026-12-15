@@ -1,0 +1,6 @@
+; The ucrtbase.dll names the C++ test programs import (tests/win/cxxsrc: the terminate handler), for llvm-dlltool.
+LIBRARY ucrtbase.dll
+EXPORTS
+set_terminate
+_get_terminate
+terminate

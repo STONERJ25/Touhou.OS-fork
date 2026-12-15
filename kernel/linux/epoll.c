@@ -403,12 +403,14 @@ long lnx_pidfd_send_signal(TrapFrame *tf) {
     if (info.si_signo != sig) return -EINVAL;
     if ((info.si_code >= 0 || info.si_code == SI_TKILL) && pid != me()->pid) return -EPERM;
     if (z <= 0) return z;
+    /* the send stays inside the lookup's stretch under Giant: a Process has no reference count, and one reaped meanwhile would be freed memory (before
+     * 2026-12-15 the signal was deposited after irq_restore: review-linux-abi, finding 14) */
     u64 fl = irq_save();
     Process *t = process_by_pid(pid);
     long rc = !t || t->state == PROC_ZOMBIE ? -ESRCH : !signal_permitted(me(), t) ? -EPERM : 0;
+    if (!rc && sig) rc = signal_send_info(t, sig, &info) < 0 ? -EAGAIN : 0;
     irq_restore(fl);
-    if (rc || !sig) return rc;
-    return signal_send_info(t, sig, &info) < 0 ? -EAGAIN : 0;
+    return rc;
 }
 
 long lnx_timerfd_create(TrapFrame *tf) {

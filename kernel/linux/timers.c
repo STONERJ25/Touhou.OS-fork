@@ -483,9 +483,6 @@ long lnx_timer_create(TrapFrame *tf) {
             if (!found) return -EINVAL;
         }
     }
-    int count = 0;
-    for (KTimer *k = p->ktimers; k; k = k->next) count++;
-    if (count >= TIMERS_PER_PROC) return -EAGAIN;
     KTimer *k = kzalloc(sizeof *k);
     if (!k) return -ENOMEM;
     k->owner = p;
@@ -493,20 +490,26 @@ long lnx_timer_create(TrapFrame *tf) {
     k->notify = defaults ? SIGEV_SIGNAL : sev.notify;
     k->signo = defaults ? SIGALRM : sev.signo;
     k->tid = sev.tid;
+    /* The id is taken and given to the program first, and the timer joins the process's list only after that: once it is in the list another thread may arm
+     * or delete it, so it must never be taken back and freed. (Before 2026-12-15 it was linked first and freed again when the id could not be stored; a
+     * sibling that had armed it in between left a freed timer on the armed list, and the next tick followed it: review-linux-abi, finding 11. The count was
+     * also taken with interrupts on, through a list other threads change.) */
     u64 f = irq_save();
+    int count = 0;
+    for (KTimer *t = p->ktimers; t; t = t->next) count++;
+    if (count >= TIMERS_PER_PROC) { irq_restore(f); kfree(k); return -EAGAIN; }
     k->id = p->ktimer_next_id++;
+    irq_restore(f);
     k->value = defaults ? (u64)(u32)k->id : sev.value;
+    int id = k->id;
+    if (copy_to_user((void *)A2(tf), &id, sizeof id)) { kfree(k); return -EFAULT; }
+    f = irq_save();
+    count = 0;
+    for (KTimer *t = p->ktimers; t; t = t->next) count++;
+    if (count >= TIMERS_PER_PROC) { irq_restore(f); kfree(k); return -EAGAIN; }      /* other threads made timers meanwhile */
     k->next = p->ktimers;
     p->ktimers = k;
     irq_restore(f);
-    int id = k->id;
-    if (copy_to_user((void *)A2(tf), &id, sizeof id)) {
-        u64 g = irq_save();
-        for (KTimer **pp = &p->ktimers; *pp; pp = &(*pp)->next) if (*pp == k) { *pp = k->next; break; }
-        irq_restore(g);
-        kfree(k);
-        return -EFAULT;
-    }
     return 0;
 }
 

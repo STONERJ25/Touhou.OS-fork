@@ -76,18 +76,23 @@ void vnode_put(VNode *v) {
     kfree(v);
 }
 
-/* /proc/vnodes: one line per live vnode with the call chain that made it (symbols from the kernel's own table). */
+/* /proc/vnodes: one line per live vnode with the call chain that made it (symbols from the kernel's own table). A line is longer than any fixed margin can
+ * promise (four symbol names of any length), so every piece is checked against the room that is left and a line that does not fit is left out whole: before
+ * 2026-12-15 the margin was 200 bytes, snprintf's would-be length was added even when it had cut the text, `cap - n` then wrapped, and the next pieces and
+ * the newline went past the end of the buffer (review-linux-abi, finding 20; any user may read this file). */
 static size_t gen_vnodes(char *b, size_t cap) {
     size_t n = 0;
     u64 lf = irq_save();
-    for (VNode *v = g_vnode_ledger; v && n + 200 < cap; v = v->dbg_next) {
+    for (VNode *v = g_vnode_ledger; v && n + 2 < cap; v = v->dbg_next) {
+        size_t start = n;
         n += (size_t)snprintf(b + n, cap - n, "%p ino=%lu mode=%o refs=%d nlink=%u size=%lu <-", (void *)v, (unsigned long)v->ino, v->mode, v->refs, v->nlink,
                               (unsigned long)v->size);
-        for (int i = 0; i < 4 && v->alloc_ip[i]; i++) {
+        for (int i = 0; i < 4 && v->alloc_ip[i] && n < cap; i++) {
             u64 off = 0;
             const char *s = ksym_lookup(v->alloc_ip[i], &off);
             n += (size_t)snprintf(b + n, cap - n, " %s+%#lx", s ? s : "?", (unsigned long)off);
         }
+        if (n + 1 >= cap) { n = start; break; }
         b[n++] = '\n';
     }
     irq_restore(lf);
@@ -120,8 +125,7 @@ int vfs_access(VNode *v, const Cred *c, int mask) {
         if ((mask & X_OK) && !S_ISDIR(mode) && !(mode & 0111)) return -EACCES;
         return 0;
     }
-    bool in_group = c->gid == v->gid;
-    for (u32 i = 0; i < c->ngroups && !in_group; i++) in_group = c->groups[i] == v->gid;
+    bool in_group = cred_in_group(c, v->gid);                       /* (a long list of supplementary groups is searched under irq_save: kernel/sys/creds.c) */
     u32 bits = (c->uid == v->uid) ? (mode >> 6) : in_group ? (mode >> 3) : mode;
     return ((u32)mask & ~bits & 7) ? -EACCES : 0;
 }

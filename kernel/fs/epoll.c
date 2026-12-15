@@ -53,11 +53,15 @@ struct Epoll {
     EpItem *items;
     EpItem *ready_head, *ready_tail;
     Mutex ctl;                          /* one epoll_ctl at a time per instance: the existence checks and the changes are one step */
+    File *self;                         /* the epoll's own file (not counted: the Epoll lives exactly as long as it): its poll_watch names the sets this one is in */
+    u64 down_gen, up_gen;               /* the loop check that last measured this set (g_walk_gen), below and above it, and what it found: a set that many */
+    int down_val, up_val;               /* paths reach is measured once per check, so the walk costs the number of links, not the number of paths */
 };
 
 static const FileOps ep_fops;
 static const VNodeOps ep_node_ops;
 static Mutex g_nest;                    /* one epoll_ctl that nests an epoll in another at a time: the loop check walks the whole tree */
+static u64 g_walk_gen;                  /* (under g_nest) the number of the current loop check, for the answers ep_walk and ep_depth_above keep per set */
 
 bool ep_is(const File *f) { return f && f->fops == &ep_fops; }
 
@@ -252,18 +256,36 @@ long ep_wait(File *epf, struct EpEvent *out, int max, u64 deadline) {
 /* ---------------------------------------------------------------- epoll_ctl */
 
 /* Does the epoll `from` hold `target`, directly or through other epoll sets? Returns the depth of the deepest chain below `from` (1 for a plain set), or -1 if
- * the target is found. Called with IRQs off; the depth is bounded so that a corrupt tree could not recurse for ever. */
+ * the target is found. Called with IRQs off and g_nest held; the depth is bounded so that a corrupt tree could not recurse for ever, and the answer for each set
+ * is kept for the rest of this check (sets nested in many others would otherwise be walked once per path: 250 sets in each of four levels are 250^4 paths). */
 static int ep_walk(Epoll *from, Epoll *target, int level) {
+    if (from->down_gen == g_walk_gen) return from->down_val;
     int deepest = 1;
     if (level > EP_MAX_DEPTH) return level;
     for (EpItem *it = from->items; it; it = it->next) {
         if (!ep_is(it->file)) continue;
         Epoll *inner = it->file->priv;
-        if (inner == target) return -1;
-        int d = ep_walk(inner, target, level + 1);
-        if (d < 0) return -1;
+        int d = inner == target ? -1 : ep_walk(inner, target, level + 1);
+        if (d < 0) { deepest = -1; break; }
         if (d + 1 > deepest) deepest = d + 1;
     }
+    from->down_gen = g_walk_gen;
+    from->down_val = deepest;
+    return deepest;
+}
+
+/* How many epoll sets are stacked above `ep`: 0 when no set watches it, else one more than the deepest of the sets that do. The sets that watch an epoll are the
+ * registrations on its file's poll_watch list, and each of those belongs to a set (item->ep). Called with IRQs off and g_nest held; bounded like ep_walk. */
+static int ep_depth_above(Epoll *ep, int level) {
+    if (ep->up_gen == g_walk_gen) return ep->up_val;
+    int deepest = 0;
+    if (level > EP_MAX_DEPTH) return level;
+    for (EpItem *it = ep->self ? ep->self->poll_watch : NULL; it; it = it->fnext) {
+        int d = 1 + ep_depth_above(it->ep, level + 1);
+        if (d > deepest) deepest = d;
+    }
+    ep->up_gen = g_walk_gen;
+    ep->up_val = deepest;
     return deepest;
 }
 
@@ -279,17 +301,27 @@ long ep_ctl(File *epf, int op, int fd, File *tf, u32 events, u64 data) {
 
     if (op == EP_CTL_ADD) {
         if (it) { rc = -EEXIST; goto out; }
-        if (ep_is(tf)) {                                                              /* an epoll set inside an epoll set: no loops, and not too deep */
-            mutex_lock(&g_nest);
-            fl = irq_save();
-            int d = ep_walk(tf->priv, ep, 1);
-            irq_restore(fl);
-            mutex_unlock(&g_nest);
-            if (d < 0) { rc = -ELOOP; goto out; }
-            if (d >= EP_MAX_DEPTH) { rc = -EINVAL; goto out; }
-        }
         it = kzalloc(sizeof *it);
         if (!it) { rc = -ENOMEM; goto out; }
+        /* An epoll set inside an epoll set: no loops, and not too deep. The depth is that of the whole chain the new link makes: the sets already stacked above
+         * `ep` plus the ones below `tf` (before 2026-12-15 only those below were counted, so a chain built from the top grew without limit, and a wake-up at its
+         * bottom recursed through item_wake once per level until the kernel stack overflowed: review-linux-abi, finding 5). And g_nest is held until the item
+         * is linked, so that two threads linking A into B and B into A cannot both pass the loop check (finding 6). */
+        bool nest = ep_is(tf);
+        if (nest) {
+            mutex_lock(&g_nest);
+            fl = irq_save();
+            g_walk_gen++;
+            int d = ep_walk(tf->priv, ep, 1);
+            int up = d < 0 ? 0 : ep_depth_above(ep, 0);
+            irq_restore(fl);
+            if (d < 0 || up + d >= EP_MAX_DEPTH) {
+                mutex_unlock(&g_nest);
+                kfree(it);
+                rc = d < 0 ? -ELOOP : -EINVAL;
+                goto out;
+            }
+        }
         it->ep = ep;
         it->file = tf;
         it->fd = fd;
@@ -307,6 +339,7 @@ long ep_ctl(File *epf, int op, int fd, File *tf, u32 events, u64 data) {
         tf->poll_watch = it;
         it->fpprev = (EpItem **)&tf->poll_watch;
         irq_restore(fl);
+        if (nest) mutex_unlock(&g_nest);
     } else if (op == EP_CTL_DEL) {
         if (!it) { rc = -ENOENT; goto out; }
         fl = irq_save();
@@ -399,6 +432,7 @@ long ep_create(File **out) {
         kfree(ep);
         return -ENOMEM;
     }
+    ep->self = f;
     *out = f;
     return 0;
 }

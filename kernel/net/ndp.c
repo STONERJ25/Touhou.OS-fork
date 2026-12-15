@@ -363,14 +363,16 @@ void net6_resolv_changed(void) { g_resolv_dirty = true; }
 
 #define RESOLV_MARK " # RDNSS"
 
-/* /etc/resolv.conf with the IPv6 servers in it: whatever else the file says stays (the DHCP client's or netconf's lines), the lines this code wrote before are replaced. */
+/* /etc/resolv.conf with the IPv6 servers in it: whatever else the file says stays (the DHCP client's or netconf's lines), the lines this code wrote before are replaced.
+ * The file is read and written as dhcp.c says ("never through a link"): a link at the name reads as no file and is replaced by one (the DHCP client's lines come back
+ * at its next tick), and a file too large to be a list of name servers is left alone. */
 static void resolv_update(void) {
     In6 srv[RDNSS_MAX];
     size_t ns = net6_dns_servers(srv, RDNSS_MAX);
     char *old = NULL;
     size_t olen = 0;
-    void *data = NULL;
-    if (vfs_read_file("/etc/resolv.conf", &data, &olen) == 0) old = data;
+    int rrc = net_resolv_read(&old, &olen);
+    if (rrc && rrc != -ENOENT && rrc != -EINVAL) return;
     char *out = kmalloc(olen + 3 * 80 + 8);
     if (!out) { kfree(old); return; }
     size_t n = 0;
@@ -392,7 +394,7 @@ static void resolv_update(void) {
     }
     bool changed = ns > 0 || had_ours;
     if (ns && old && n == olen && !memcmp(out, old, n)) changed = false;   /* the file already says exactly this */
-    if (changed && (ns || old)) vfs_write_file("/etc/resolv.conf", out, n, 0644);
+    if (changed && (ns || old)) net_resolv_write(out, n);
     kfree(out);
     kfree(old);
 }

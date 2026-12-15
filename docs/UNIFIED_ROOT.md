@@ -854,3 +854,55 @@ here, in that order, before phase 5 puts such a volume on the owner's PC; the ex
   `sudo etckeep save shadow` keeps it (a PAM module of TouhouOS's own could do that by itself); `su` asks for `name_to_handle_at`, which is not implemented (it goes
   on without it); the Linux personality's `kill` permission still compares effective uids where Linux uses the real and saved ones (`signal_permitted` in
   `kernel/sys/signal.c`); nothing of this ran on the Dell.
+
+## State: the lead's follow-ups (2026-12-15, branch `agent/followups`)
+
+**What the reviews of phase 4 and Linux privileges left open, closed one by one** (agents/followups.md), each with a test that failed before its
+fix. Tried in QEMU only; nothing ran on the Dell.
+
+* **resolv.conf never through a link** (`kernel/net/dhcp.c`: `net_resolv_write`, `net_resolv_read`; `ndp.c` and `dhcp6.c` use them). The kernel's DHCP client
+  opened `/etc/resolv.conf` with `O_TRUNC`, following a link root put there later (the boot removes only the one a volume brought, F1), and the RDNSS and DHCPv6
+  merges read through it, so a link to `/etc/shadow` would have had its lines copied into a file everyone reads. Now the file is written as `etc_write_atomic`
+  writes one (`resolv.conf.new` made anew with `O_CREAT | O_EXCL | O_NOFOLLOW`, renamed over the name: a link is replaced, never followed), the merges read it
+  only when it is a regular file, and the DHCP client writes its lines again when the name was not a file. Test: `followups_resolv_conf_never_through_a_link`.
+* **HUMANVILLAGE of two** (`find_humanvillage` in `kernel/fs/mountpolicy.c`): the rule F7 gave OUTSIDEWORLD, for the people's volume, without breaking the owner's
+  setups. An internal partition that `blk.rw=` names wins (the Dell's command line names its HUMANVILLAGE partition so); of two internal candidates the command
+  line does not tell apart neither is used, one line naming both with their GUIDs; a stick's volume is used only without an internal one, the first stick as
+  before. STORAGE.md, rule 7. Tests: `followups_humanvillage_of_two_neither`, `followups_humanvillage_named_by_blk_rw_on_a_dell` (blk.ro, blk.rw= naming an NVMe
+  partition, a lookalike on a disk probed before it); `usbstor_internal_disk_wins` and `usbstor_two_sticks` unchanged.
+* **mkoutside and a second candidate** (`user/bin/mkfs/main.c`): before anything is written it reads the superblocks of the other partitions the kernel would
+  count (internal, typed and named OUTSIDEWORLD, an ext4 volume labelled so, writable), so a volume made earlier in the same session counts too, and says that of
+  two the kernel takes neither, with the `outsideworld=` that keeps the old one and the one that takes the new (or, when the command line names one, which one
+  the next start takes). The old note said the kernel uses the first one it finds. Test: `followups_mkoutside_names_a_second_candidate` (the kernel's line at the
+  next start names the same two GUIDs).
+* **The Linux `kill` permission** (`lnx_signal_permitted` in `kernel/linux/signal.c`, asked by `signal_permitted` for a sender of the Linux personality): kill(2)'s
+  rule, the sender's real or effective uid against the target's real or saved uid, or an effective root. kill, tkill, tgkill, rt_sigqueueinfo and
+  pidfd_send_signal follow it; so do prlimit and pidfd_getfd of a Linux caller, which use the same check (neither is exactly Linux's own rule, and neither was
+  before). SIGCONT's own rule (any process of the same session) is not made. Test: `followups_linux_kill_permission` (`tests/linux/src/kill_perm.c`, 19 pairs of
+  ids, a real Linux's answers in `tests/linux/golden/kill_perm.txt`).
+* **setgroups beyond 16** (`kernel/sys/creds.c`, `kernel/linux/ids.c`, the Cred in `kernel/include/vfs.h`): the Linux personality's own setgroups and getgroups take
+  up to 65536 groups (NGROUPS_MAX), sorted with duplicates kept, as Linux gives them back. Up to 16 stay in the Cred; a longer list is a GroupList on the heap,
+  sorted (permission checks find a group by binary search), shared by reference with the processes forked since, never changed once made, swapped and read under
+  irq_save and freed with its last holder: a process grows by one pointer. The native calls keep their 16. Test: `followups_linux_setgroups_beyond_16`
+  (`tests/linux/src/groups_probe.c`: 17, 100, 1000 and 65536 groups, EINVAL beyond, /proc/self/status, fork and execve, a file of the 3000th group).
+* **`/proc/<pid>/exe` whole** (`Process.exe` in `kernel/include/process.h`, `process_set_exe`, `process_exe`, `process_exe_is` in `kernel/sys/process.c`): a
+  reference-counted string of its own length (up to PATH_MAX) that fork shares and execve replaces, read under irq_save; it was `char exe[128]`. Test:
+  `followups_proc_exe_keeps_the_whole_path` (a program 817 bytes deep; TouhouOS's own tools take 1023 bytes at most, `user/libc/include/limits.h`).
+* **Passwords the distribution's `passwd` sets are kept** (`user/sbin/init.c`, `keep_passwords`; `etc_shadow_changes` in `user/libc/src/etcstore.c`): init looks at
+  `/etc/shadow` every two seconds while a HUMANVILLAGE volume is mounted and keeps it with `etc_save` when root's or a resident's hash changed and the kept copy
+  does not have it yet. ACCOUNTS.md, "Kept across restarts". Test: `followups_a_password_set_elsewhere_is_kept`. Not tried with Ubuntu's own `passwd` in the
+  guest (the test writes the hash the way shadow-utils does: a new file renamed over `/etc/shadow`).
+* **Two tests:** `net_sntp_host` (and every UDP responder of `tests/case_net.py`) binds port 0 instead of a port a TCP probe found free, which Windows may keep
+  from UDP (WinError 10013): `net_udp_responder_port` (no QEMU) shows it with such a port of this PC. The ext4 guest runs name paths up to PATH_MAX less the longer
+  of the model's directory and the mount point (`guest_max_path` in `tests/host/ext4ops.py`), and end with a chain of directories that deep (`Gen.deep`: a random
+  walk of 4000 steps never passed 767 bytes); `tests/host/test_followups_ext4ops.py`.
+* **Runs** (QEMU, 2026-12-15, `TOUHOU_TIMEOUT_SCALE=2`, a PC shared with nine other agents): on the branch's build all 8 `followups_` tests and
+  `net_udp_responder_port` pass, and on the build of `main` it started from (830fa7db) every one of them failed, each for the reason it tests (the DHCP client wrote
+  into the file the link named; one of two HUMANVILLAGE volumes was mounted, also against blk.rw=; mkoutside said nothing; 7 of kill_perm's 19 lines and
+  setgroups of 17 or more groups differed from Linux; the exe link was cut; the password was not kept; WinError 10013). Also passing on the branch:
+  `ext4_write_randomized_through_system_calls` with the deep chain (4147 operations, none answered otherwise than Linux, paths up to 3993 bytes), `usbstor_two_sticks`,
+  `usbstor_internal_disk_wins`, `storage_label_discovery_and_isolation`, `fsck_boot_readonly_device`, `net_nic_virtio`, `net_sntp_host`, `net6_nic_e1000`,
+  `net2_dhcp6_information_from_qemu`, `net2_dhcp6_stateful_with_a_server_on_the_link`, `accounts`, `accounts_admin`, `accounts_passwords`, `accounts_persist_password`,
+  `accounts_persist_adduser`, `accounts_persist_before_the_move`, `etc_status_sets_linuxroot_accounts_apart`, `login_text`, `jobctl`,
+  `linux_privileges_creds_match_linux`, `linux_rt_siginfo_matches_linux`, `linux_rt_cancel_and_setxid_match_linux`; host: `test_followups_ext4ops.py`,
+  `test_mkfs_ext4.py`.

@@ -14,6 +14,10 @@
 #include "vfs.h"
 
 #define UNIX_PATH_MAX 108               /* sizeof(((struct sockaddr_un *)0)->sun_path) */
+/* The longest name a socket keeps: a sun_path that fills all 108 bytes without a NUL gets one added (unix(7): such a name is accepted, and getsockname reports
+ * it with the NUL, 111 bytes in all), so every copy of a name needs one byte more than sun_path. Before 2026-12-15 the copies were UNIX_PATH_MAX bytes and the
+ * NUL went one past the end of buffers on the kernel stack (review-linux-abi, finding 10). */
+#define UNIX_NAME_MAX (UNIX_PATH_MAX + 1)
 #define UNIX_MAX_FDS  253               /* descriptors in one message (SCM_MAX_FD) */
 
 bool    unix_is_sock(const File *f);
@@ -39,7 +43,7 @@ typedef struct UnixCtl {
     u32    uid, gid;
     bool   passcred;                    /* the receiving socket has SO_PASSCRED set */
     u8     fromlen;                     /* the sender's name (datagrams), 0 if it has none */
-    char   from[UNIX_PATH_MAX];
+    char   from[UNIX_NAME_MAX];
     size_t full;                        /* the length of the datagram, which may be more than was stored */
     bool   dgram;
 } UnixCtl;

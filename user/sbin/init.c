@@ -282,6 +282,69 @@ static void restore_etc(bool late) {
     if (late && n > 0) tzset();
 }
 
+/* Passwords set outside TouhouOS's passwd (docs/ACCOUNTS.md, "Kept across restarts"). The Linux distribution's passwd (chpasswd, usermod -p: shadow-utils and
+ * pam_unix) writes /etc/shadow itself, a new file renamed over the old one, never through etc_commit, so the HUMANVILLAGE volume did not hear of it and the next
+ * start brought the old password back. init looks at /etc/shadow every two seconds while a volume is mounted (an alarm interrupts its wait) and whenever a
+ * session ends: when root's or a resident's password hash changed since it last looked and the copy kept on the volume does not have the new one already (which
+ * it has after TouhouOS's own passwd), it keeps the file the way TouhouOS's passwd does (etc_save: root and the people, written, synced, renamed) and Keine says
+ * whose. Only a changed password triggers it: other hand edits of the file stay a matter for `sudo etckeep save`. The first look, at boot, only notes what is
+ * there: a kept copy that the restore found damaged is never overwritten by the defaults the start fell back to. */
+#define KEPT_SHADOW ETC_KEEP_DIR "/shadow"
+
+static struct { uint64_t dev, ino; int64_t mtime, size; bool known; } g_shadow_seen;
+static char *g_shadow_last;                                               /* root's and the people's lines of /etc/shadow when init last looked */
+static size_t g_shadow_last_len;
+
+static void on_shadow_alarm(int sig) { (void)sig; }                      /* (only to interrupt the wait: SIGALRM's default would be dropped for init) */
+
+static void keep_passwords(void) {
+    struct stat st;
+    if (stat("/etc/shadow", &st) < 0) return;
+    if (g_shadow_seen.known && st.st_dev == g_shadow_seen.dev && st.st_ino == g_shadow_seen.ino && st.st_mtime == g_shadow_seen.mtime && st.st_size == g_shadow_seen.size)
+        return;                                                           /* (a rename gives a new inode; a write in place a new time or size) */
+    size_t len = 0, vlen = 0;
+    char *live = slurp_small("/etc/shadow", &len), *now = live ? etc_volume_text("shadow", live, len, &vlen) : NULL;
+    free(live);
+    if (!now) return;                                                     /* (looked at again at the next tick) */
+    bool first = !g_shadow_seen.known;
+    g_shadow_seen.dev = st.st_dev;
+    g_shadow_seen.ino = st.st_ino;
+    g_shadow_seen.mtime = st.st_mtime;
+    g_shadow_seen.size = st.st_size;
+    g_shadow_seen.known = true;
+    char who[120], missing[120], line[300], why[120];
+    if (!first && etc_shadow_changes(now, vlen, g_shadow_last, g_shadow_last_len, NULL, who, sizeof who) > 0 && etc_volume_present(NULL)) {
+        size_t klen = 0;
+        char *kept = slurp_small(KEPT_SHADOW, &klen);
+        bool usable = kept && etc_validate("shadow", kept, klen, why, sizeof why) == 0;
+        if (!usable || etc_shadow_changes(now, vlen, kept, klen, who, missing, sizeof missing) > 0) {      /* not kept yet (TouhouOS's passwd keeps its own) */
+            if (etc_save("shadow") == 0) snprintf(line, sizeof line, "a password set outside TouhouOS's passwd (%s) is kept on the HUMANVILLAGE volume, as passwd "
+                                                  "keeps one", who);
+            else snprintf(line, sizeof line, "a password set outside TouhouOS's passwd (%s) cannot be kept on the HUMANVILLAGE volume (%s): it lasts until the "
+                          "next restart; `sudo etckeep save shadow` keeps it once the volume can", who, etc_note());
+            keine_says(line);
+        }
+        free(kept);
+    }
+    free(g_shadow_last);
+    g_shadow_last = now;
+    g_shadow_last_len = vlen;
+}
+
+/* The alarm that wakes init's wait for keep_passwords: armed while a volume could keep something (a stick may come later: looked at every time round). */
+static void arm_shadow_watch(void) {
+    static bool installed;
+    if (cmdline_has("nohumanvillage") || !etc_volume_present(NULL)) { alarm(0); return; }
+    if (!installed) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_handler = on_shadow_alarm;                                  /* no SA_RESTART: wait() returns EINTR */
+        sigaction(SIGALRM, &sa, NULL);
+        installed = true;
+    }
+    alarm(2);
+}
+
 /* Time zone: tz=... on the command line wins over /Hakurei/etc/timezone (which libc reads by itself). If the clock chip keeps local
  * time (rtc=local: a PC that also runs Windows does that) the kernel read it as UTC, so correct the system clock. */
 static void setup_clock(void) {
@@ -545,8 +608,12 @@ int main(void) {
         }
         if (!spawned_ms) spawned_ms = mono_ms();
         int status = 0;
+        keep_passwords();                                                /* a password the distribution's passwd set (see keep_passwords) */
+        arm_shadow_watch();
         pid_t pid = wait(&status);
-        if (pid < 0) { sleep(1); continue; }
+        int werr = errno;
+        alarm(0);                                                        /* (the alarm wakes this wait only: what follows, rundir's wait among it, runs without it) */
+        if (pid < 0) { if (werr != EINTR) sleep(1); continue; }           /* (EINTR: the alarm of the shadow watch) */
         if (pid == g_sshd) { sshd_ended(status); continue; }
         if (pid == g_feeder) { feeder_ended(status); continue; }
         if (pid != child) continue;                                      /* an adopted orphan */

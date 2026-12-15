@@ -25,6 +25,7 @@
 #include <unistd.h>
 #include <http.h>
 #include <netconn.h>
+#include "httpint.h"
 
 typedef struct {
     const HttpOptions *o;
@@ -211,8 +212,8 @@ static int method_ok(const char *m) {
 }
 
 /* every line "name: value\r\n" with a token name and a value of no CR, LF or NUL (RFC 9110 5.5: field-vchar, SP, HTAB, obs-text);
- * no empty line (which would end the header block) */
-static int fields_ok(const char *s) {
+ * no empty line (which would end the header block). (ws.c checks a WebSocket request's lines with it too: httpint.h.) */
+int http_fields_ok(const char *s) {
     while (*s) {
         const char *colon = s;
         while (tchar((unsigned char)*colon)) colon++;
@@ -300,7 +301,7 @@ static int exchange(fetch *f, int timeout_ms) {
         conn_close(&c);
         return fail(r, HTTP_E_CALLBACK, "the request to %s was not sent: its caller stopped it", f->url.host);
     }
-    if (!fields_ok(extra)) { conn_close(&c); return fail(r, HTTP_E_REQUEST, "the request's header fields are malformed (a name that is not a token, or a CR, LF or NUL in a value): it is not sent"); }
+    if (!http_fields_ok(extra)) { conn_close(&c); return fail(r, HTTP_E_REQUEST, "the request's header fields are malformed (a name that is not a token, or a CR, LF or NUL in a value): it is not sent"); }
     char req[HTTP_MAX_PATH + 13000];
     long rl = http_request_build(req, sizeof req, f->method, &f->url, extra, !o->no_decode);
     if (rl < 0) { conn_close(&c); return fail(r, HTTP_E_URL, "the request does not fit"); }

@@ -87,10 +87,11 @@ long lnx_rt_sigqueueinfo(TrapFrame *tf) {
     if ((info.si_code >= 0 || info.si_code == SI_TKILL) && current->utid != pid) return -EPERM;       /* no pretending to be the kernel or kill(2) */
     info.si_signo = sig;
     if (!valid_sig(sig)) return -EINVAL;
+    /* lookup, checks and send in one stretch under Giant: a target reaped in between would be freed memory (review-linux-abi, 2026-12-15, finding 14) */
+    u64 fl = irq_save();
     Process *t = pid > 0 ? process_by_pid(pid) : NULL;
-    if (!t || t->state == PROC_ZOMBIE) return -ESRCH;
-    if (!signal_permitted(me(), t)) return -EPERM;
-    long rc = sig ? signal_send_info(t, sig, &info) : 0;
+    long rc = !t || t->state == PROC_ZOMBIE ? -ESRCH : !signal_permitted(me(), t) ? -EPERM : sig ? signal_send_info(t, sig, &info) : 0;
+    irq_restore(fl);
     return rc < 0 ? rc : 0;                             /* 1: merged into a signal that was pending already -- not an error */
 }
 
