@@ -101,6 +101,67 @@ Other keys handled by the server: Alt+Tab (switcher), Alt+F4 (close), Alt+drag (
 Ctrl+F12 (screenshot: `~/Pictures/Screenshot-<date>-<time>.png` and `/tmp/screenshot.ppm`; `FM_SCREENSHOT` takes a path ending in `.png`,
 `.bmp` or anything else for PPM, or `""` for both defaults, see `MEDIA.md`).
 
+Added for the Wayland bridge (docs/WAYLAND.md, phase W2, 2026-12-15), usable by any client; the old messages are unchanged:
+
+* **Moving and resizing a window without a frame**: `FM_BEGIN_MOVE` and `FM_BEGIN_RESIZE` (`FmResize`: `FR_TOP`, `FR_BOTTOM`, `FR_LEFT`, `FR_RIGHT`,
+  xdg-shell's edge values) start the drag a frame would start, while the left button is held on the window (its press went to it) and only in the
+  normal state; the window hears the pointer leave, and the drag ends at the release. libfairy: `fairy_window_begin_move`, `fairy_window_begin_resize`.
+  The resize now takes the frame's size from the window, so it works for windows with and without one.
+* **The larger clipboard**: up to `FAIRY_CLIP_MAX` (1 MiB). `FM_CLIPBOARD_SET_FILE` (`FmClipFile`: length and a path in `/tmp/fairy`) hands a file
+  over the way window buffers travel; the server reads and deletes it (rules: "Who may talk to fairyd" below).
+  `FM_CLIPBOARD_GET_FILE` is answered with `FE_CLIPBOARD_FILE` naming a new file of the server's, mode 0600, that the client reads and deletes. `FM_SUBSCRIBE_CLIPBOARD` brings `FE_CLIPBOARD_CHANGED` (`FeClipChanged`: the length and the setter's client id) after
+  every change. `FE_CLIPBOARD`, the old answer, still carries at most 1024 bytes, now cut at a character boundary. libfairy: `fairy_clipboard_set`
+  takes the file way by itself above 1024 bytes; `fairy_clipboard_subscribe` (event `FEV_CLIPBOARD_CHANGED`, `u.clipchange.mine` tells a
+  client its own change) and `fairy_clipboard_fetch` (the whole text, synchronously). A test tool: `/ScarletDevilMansion/lib/kernel-tests/fairyclip`
+  (`get`, `short`, `set TEXT`, `setn N`, `watch SECONDS`). Cost: the clipboard's own memory in fairyd (up to 1 MiB) and one file write and read in
+  `/tmp/fairy` (tmpfs) per transfer of more than 1024 bytes.
+* **Pointer images**: `FM_SET_CURSOR_IMAGE` (`FmCursorImage`: width and height up to `FAIRY_CURSOR_MAX` = 128 image pixels, the hot spot, the
+  image's scale and a file of premultiplied `0xAARRGGBB` pixels, read and deleted like the clipboard's) gives the window its own pointer, shape
+  `FC_IMAGE`; the server scales it to the screen's ui scale (nearest neighbour, at most 256 physical pixels a side), keeps it with the window and
+  blends it over the screen. `FC_NONE` hides the pointer. libfairy: `fairy_window_set_cursor_image`. Cost: one copy of the image per window
+  (64 KiB at 128 x 128), a copy into the server's pointer sprite when the pointer comes to the window, and the blend of the pointer's own pixels per
+  frame, as for the drawn shapes. The frame service (VNC) gets the image with its alpha cut at one half.
+* `fairy_window_decor` gives the frame's sizes around the content (from `FE_CREATED`).
+
+### Who may talk to fairyd, and which files it takes (2026-12-15)
+
+At the login screen fairyd runs as root (`hakurei-session --greeter`, started by init), while residents may be logged in over ssh. So:
+
+* **The door.** A fairyd serves its own user and root, nobody else: `server_accept` asks the kernel who connected (`getpeercred`) and closes the
+  connection of anybody else before reading a word, with a line in the kernel log (`[fairyd] refused a client of user N ...`). The login screen's
+  serves root only: its clients are the greeter and the VNC server (whose frame service asks for root anyway). A resident's desktop is not
+  drawn on, shown or read (the clipboard) by another resident, as with the sockets of X and Wayland servers. libfairy checks the other side too:
+  `fairy_connect` uses only a server of root's, of its own user's or, for a root program started with `sudo`, of that resident (`SUDO_USER`),
+  and says nothing to any other (not even HELLO). When something is at the socket's name that does not answer or is not such a server, it
+  tries again for up to 3 s: `hakurei-session` starts the greeter as soon as a name is there, which may be what a resident left.
+* **The directory.** `/tmp/fairy` is sticky (mode 01777: everybody makes entries, only an entry's owner, the directory's owner or root
+  removes or renames one). A root fairyd wants it to be its own: a link, a file or another user's directory found there (made before the
+  login screen started) is moved aside whole to a new name, `/tmp/fairy.moved-<pid>-<n>`, nothing in it followed or deleted, with a line in the kernel log. A
+  resident's fairyd takes root's directory or its own and refuses anything else. fairyd then works inside it (`chdir`, checked against what
+  was checked), so a name is looked up in that directory and never through the path again.
+* **The files clients name** (window buffers, the larger clipboard, pointer images): one plain name after `/tmp/fairy/`, no `/` in it (a
+  directory part could be swapped for a link between the checks and the use); opened with `O_NOFOLLOW` (a link is refused); a regular file of
+  the client's own user (root's clients: root's files). fairyd deletes such a file by name only while `lstat` still finds the file it opened
+  there (device and inode). Its own files (the clipboard answer, the frame service's) are new ones (`O_CREAT|O_EXCL|O_NOFOLLOW`), mode 0600,
+  and are never chowned or chmodded. libfairy makes its files the same way (window buffers mode 0600) and reads the clipboard answer without
+  following a link. A program fairyd starts (the terminal of Ctrl+Alt+T) starts in `$HOME`, not in fairyd's directory.
+* **fairyd's own files in `/tmp`** (`/tmp/fairyd.stat` every two seconds, the screenshot `/tmp/screenshot.ppm`, a client's screenshot path): a new
+  file of a new name (`O_CREAT|O_EXCL|O_NOFOLLOW`), renamed over the name when complete (`own_file_begin`, `own_file_end` in `comp.c`). Whatever
+  was at the name, a link a resident left there included, is replaced and never followed or written; a reader never sees half a file. The
+  screenshot is mode 0600 (the desktop's user's).
+* **What the door also closes**: before it, any resident could ask root's fairyd at the login screen for a screenshot written to any path
+  (`FM_SCREENSHOT`, as root: over `/etc/passwd` for instance, with pixels of a window of theirs) or end the login screen (`FM_QUIT_SERVER`).
+* **Shown with the old fairyd in QEMU** (2026-12-15, a text boot as root starting `hakurei-session --greeter`): a resident's `ln -s /etc
+  /tmp/fairy` made root's fairyd delete every file in `/etc` (its clean-up at start went through the link; `/etc/shadow` and `/etc/passwd`
+  gone, the greeter's buffer and `fairyd.sock` made there instead), and `ln -s /etc/shadow /tmp/fairyd.stat` had `/etc/shadow` overwritten
+  with the statistics. The same runs with this fairyd are the tests below.
+* **Tests**: `fairies_root_server_refuses_tricks` and `fairies_root_server_moves_a_residents_directory_aside` (`tests/case_wayland_bridge.py`),
+  with `/ScarletDevilMansion/lib/kernel-tests/fairytrick TARGET [FOREIGN]`: a resident is turned away at the door; root's own client tries a link
+  to `/etc/shadow` as a window buffer, a pointer image and a clipboard file, the same through a directory name that leads to `/etc`, and a
+  resident's plain file; every one is refused, and `/etc/shadow` keeps its owner, mode and contents. `fairies_root_server_writes_no_link_in_tmp`:
+  links to `/etc/shadow` at `/tmp/fairyd.stat` and `/tmp/screenshot.ppm` become root's own files (`fairytrick --screenshot` asks for the default
+  screenshot), `/etc/shadow` untouched.
+
 ## Pictures: wallpaper, screenshots, thumbnails, the Gallery
 
 `user/lib/kappa/include/kappa_media.h` (on top of libimg, see `MEDIA.md`) is what desktop programs use for pictures:

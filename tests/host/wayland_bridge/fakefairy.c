@@ -3,6 +3,8 @@
  * milliseconds after the first window was made):
  *
  *   focus | enter X Y | move X Y | press B | release B | wheel N | key CODE DOWN | type TEXT | configure W H | maximize | close | dump NAME | quit
+ *   ctrl LETTER (Ctrl+letter) | clip TEXT (another client sets the clipboard) | pmove X Y | ppress B | prelease B (to the newest popup) |
+ *   closepopups (a click elsewhere: fairyd closes every popup)
  *
  * Events go to the newest window. `dump NAME` writes every window's pixels to $FAKEFAIRY_DUMP/NAME-ID.ppm. Like fairyd, a new window gets the focus, and
  * fairy_window_move with another content size answers with a configure. Only the calls the bridge makes are here. */
@@ -38,6 +40,8 @@ struct FairyDisplay {
     long t0;
     uint8_t mods;
     bool quit;
+    char *clip;
+    size_t cliplen;
 };
 
 typedef struct { long at; char cmd[16]; char arg[64]; int a, b; } Step;
@@ -69,7 +73,15 @@ static void push(FairyEvent ev) {
     g_d.qh = n;
 }
 
-static FairyWindow *newest(void) { return g_d.wins; }
+static FairyWindow *newest(void) {                             /* the newest window that is not a popup */
+    for (FairyWindow *w = g_d.wins; w; w = w->next) if (!(w->flags & FW_POPUP)) return w;
+    return NULL;
+}
+
+static FairyWindow *newest_popup(void) {
+    for (FairyWindow *w = g_d.wins; w; w = w->next) if (w->flags & FW_POPUP) return w;
+    return NULL;
+}
 
 static void focus_to(FairyWindow *w) {
     if (g_d.focus == w) return;
@@ -118,10 +130,20 @@ static void dump(const char *name) {
     }
 }
 
-static void pointer(int kind, int x, int y, int button, int wheel) {
-    FairyWindow *w = newest();
+static void pointer_to(FairyWindow *w, int kind, int x, int y, int button, int wheel);
+static void pointer(int kind, int x, int y, int button, int wheel) { pointer_to(newest(), kind, x, y, button, wheel); }
+
+static void pointer_to(FairyWindow *w, int kind, int x, int y, int button, int wheel) {
     if (!w) return;
+    static FairyWindow *last_w;                                 /* presses, releases and the wheel happen where the pointer is, as fairyd has it */
+    static int last_x, last_y;
+    static uint8_t buttons;
+    if (kind == FP_ENTER || kind == FP_MOVE) { last_w = w; last_x = x; last_y = y; }
+    else if (last_w == w) { x = last_x; y = last_y; }
+    if (kind == FP_PRESS) buttons |= (uint8_t)button;
+    if (kind == FP_RELEASE) buttons &= (uint8_t)~button;
     FairyEvent e = { .type = FEV_POINTER, .window = w };
+    e.u.pointer.buttons = buttons;
     e.u.pointer.x = x; e.u.pointer.y = y; e.u.pointer.kind = (uint8_t)kind; e.u.pointer.button = (uint8_t)button; e.u.pointer.wheel = wheel;
     e.u.pointer.mods = g_d.mods;
     push(e);
@@ -160,6 +182,28 @@ static void run_step(const Step *s) {
         push(e);
     } else if (!strcmp(s->cmd, "dump")) dump(s->arg);
     else if (!strcmp(s->cmd, "quit")) g_d.quit = true;
+    else if (!strcmp(s->cmd, "ctrl")) {
+        bool shift;
+        uint8_t c = char_code(s->arg[0], &shift);
+        key(KEY_LCTRL, 1);
+        key(c, 1);
+        key(c, 0);
+        key(KEY_LCTRL, 0);
+    } else if (!strcmp(s->cmd, "clip")) {
+        free(g_d.clip);
+        g_d.clip = strdup(s->arg);
+        g_d.cliplen = strlen(s->arg);
+        FairyEvent e = { .type = FEV_CLIPBOARD_CHANGED };
+        e.u.clipchange.len = (uint32_t)g_d.cliplen;
+        e.u.clipchange.mine = 0;
+        push(e);
+    } else if (!strcmp(s->cmd, "pmove")) pointer_to(newest_popup(), FP_MOVE, s->a, s->b, 0, 0);
+    else if (!strcmp(s->cmd, "ppress")) pointer_to(newest_popup(), FP_PRESS, 0, 0, s->a, 0);
+    else if (!strcmp(s->cmd, "prelease")) pointer_to(newest_popup(), FP_RELEASE, 0, 0, s->a, 0);
+    else if (!strcmp(s->cmd, "closepopups")) {
+        for (FairyWindow *p = g_d.wins; p; p = p->next)
+            if (p->flags & FW_POPUP) { FairyEvent e = { .type = FEV_CLOSE, .window = p }; push(e); }
+    }
 }
 
 static void load_script(void) {
@@ -202,22 +246,29 @@ void fairy_screen_size(FairyDisplay *d, int *w, int *h) { (void)d; *w = 1024; *h
 void fairy_work_area(FairyDisplay *d, int *x, int *y, int *w, int *h) { (void)d; *x = 0; *y = 0; *w = 1024; *h = 736; }
 void fairy_subscribe_windows(FairyDisplay *d) { (void)d; }
 
+FairyWindow *fairy_window_create_at(FairyDisplay *d, int x, int y, int w, int h, const char *title, unsigned flags, FairyWindow *parent);
 FairyWindow *fairy_window_create(FairyDisplay *d, int w, int h, const char *title, unsigned flags) {
+    return fairy_window_create_at(d, -1, -1, w, h, title, flags, NULL);
+}
+
+FairyWindow *fairy_window_create_at(FairyDisplay *d, int x, int y, int w, int h, const char *title, unsigned flags, FairyWindow *parent) {
+    (void)parent;
     FairyWindow *win = calloc(1, sizeof *win);
     win->id = d->next_id++;
     win->bs = (flags & FW_HIDPI) ? d->scale : 1;
     win->w = win->cw = w;
     win->h = win->ch = h;
-    win->ox = 40;
-    win->oy = 30;
+    win->ox = x >= 0 ? x : 40;
+    win->oy = y >= 0 ? y : 30;
     win->flags = flags;
     win->px = calloc((size_t)w * h * win->bs * win->bs, 4);
     snprintf(win->title, sizeof win->title, "%s", title);
     win->next = d->wins;
     d->wins = win;
     if (!d->t0) d->t0 = now_ms();
-    flog("window %u created %dx%d \"%s\" flags 0x%x", win->id, w, h, title, flags);
-    focus_to(win);
+    if (flags & FW_POPUP) flog("popup %u created at %d,%d %dx%d flags 0x%x", win->id, win->ox, win->oy, w, h, flags);
+    else flog("window %u created %dx%d \"%s\" flags 0x%x", win->id, w, h, title, flags);
+    if (!(flags & FW_POPUP)) focus_to(win);                    /* popups never take the focus */
     return win;
 }
 
@@ -301,3 +352,44 @@ int fairy_next_event(FairyDisplay *d, FairyEvent *ev, int timeout_ms) {
     }
     return 0;
 }
+
+/* ---- W2: the clipboard, cursor images, move and resize, activation ---- */
+
+void fairy_clipboard_set(FairyDisplay *d, const char *text, size_t len) {
+    free(d->clip);
+    d->clip = malloc(len + 1);
+    memcpy(d->clip, text, len);
+    d->clip[len] = 0;
+    d->cliplen = len;
+    flog("clipboard set, %zu bytes: '%.60s'", len, d->clip);
+}
+
+void fairy_clipboard_subscribe(FairyDisplay *d) { (void)d; flog("clipboard subscribed"); }
+
+char *fairy_clipboard_fetch(FairyDisplay *d, size_t *len) {
+    char *t = malloc(d->cliplen + 1);
+    if (!t) return NULL;
+    memcpy(t, d->clip ? d->clip : "", d->cliplen);
+    t[d->cliplen] = 0;
+    if (len) *len = d->cliplen;
+    flog("clipboard fetched, %zu bytes", d->cliplen);
+    return t;
+}
+
+int fairy_window_set_cursor_image(FairyWindow *win, const uint32_t *argb, int w, int h, int hotx, int hoty, int scale) {
+    int opaque = 0;
+    for (int i = 0; i < w * h; i++) opaque += (argb[i] >> 24) != 0;
+    flog("window %u cursor image %dx%d, hot spot %d,%d, scale %d, %d pixels not transparent", win->id, w, h, hotx, hoty, scale, opaque);
+    return 0;
+}
+
+void fairy_window_begin_move(FairyWindow *win) { flog("window %u begin move", win->id); }
+void fairy_window_begin_resize(FairyWindow *win, unsigned edges) { flog("window %u begin resize, edges %u", win->id, edges); }
+void fairy_window_decor(FairyWindow *win, int *l, int *t, int *r, int *b) {
+    bool frame = !(win->flags & (FW_NO_DECOR | FW_POPUP));
+    if (l) *l = frame ? 4 : 0;
+    if (t) *t = frame ? 26 : 0;
+    if (r) *r = frame ? 4 : 0;
+    if (b) *b = frame ? 4 : 0;
+}
+void fairy_window_activate(FairyDisplay *d, uint32_t id) { (void)d; flog("window %u activated", id); }

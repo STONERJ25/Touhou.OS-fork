@@ -496,7 +496,7 @@ The lead decided on 2026-12-08: choices 1, 2, 3, 5, 7 and 8 as recommended (copi
 tables, `wayland-bridge` with the log tag Parsee, US keyboard only); choice 4 (packages for the tests) the owner approved the same day, and the lead
 installed them. The probe exists (`tools/wayland-probe.py` and `tools/wayland-probe-shim.c`; the numbers above come from it, run in WSL through
 `tools/wslcap.py`), with clients for GTK 3 and 4, Qt 6, SDL 2, Xwayland (rootful, rootless, glxgears) and EGL; rerun it for every new distribution or
-toolkit. Phases W0 and W1 (the bridge) are below.
+toolkit. Phases W0, W1 (the bridge) and W2 (GTK 3 in full) are below.
 
 ### State: W0, the ground (2026-12-08, branch `agent/wayland-w0`)
 
@@ -637,3 +637,75 @@ toolkit. Phases W0 and W1 (the bridge) are below.
   W1 tests pass; `wl_raw`'s 60 frames through frame callbacks took 1 213 ms in the guest. **GTK 3 in the guest**: the session started the bridge by itself, the
   window's first frame came 10.5 s after `python3` started (Python, ctypes, GTK 3 and 60-odd libraries through the distribution's `ld.so`), "Hi"
   arrived in the entry, Alt+F4 ended it through `xdg_toplevel.close`; GLib's file monitor asked for `inotify_init1` and went on without it.
+
+### State: W2, GTK 3 in full (2026-12-15, branch `agent/wayland-w2`)
+
+* **Popups** (`xdg.c`): `xdg_positioner` kept whole (size, anchor rectangle, anchor, gravity, constraint adjustments, offset; checked as xdg-shell
+  says: a size and an anchor rectangle are needed, anchor and gravity at most 8); `xdg_popup` placed by the bridge: the anchor point on the anchor
+  rectangle, the popup on the gravity's side, the offset, then per axis flip (kept only if the flipped place fits, the offset mirrored), slide and
+  resize against fairyd's work area in the parent's coordinates; `xdg_popup.configure` relative to the parent's window geometry, then an
+  `FW_POPUP | FW_NO_DECOR | FW_SKIP_TASKS` window (with `FW_HIDPI` at scale) at the screen position (the parent's content origin, from the window
+  list and `fairy_window_decor`, or a parent popup's place), cut to the popup's own window geometry as toplevels are. fairyd's `FE_CLOSE` on a click
+  elsewhere is `popup_done` for the popup and every popup above it, topmost first, and its window goes at once; a toplevel that unmaps takes its popups
+  with it. A popup with a grab takes the keyboard while it is up: fairyd keeps the focus on the toplevel, and `keyboard_target` sends its keys to the
+  topmost grabbing popup over it (`wl_keyboard.leave`/`enter` as it comes and goes). `reposition` answers `repositioned` and moves the window at the
+  next commit. Tooltips are popups without a grab. A popup whose parent is not on the screen gets `popup_done` at once.
+* **The clipboard** (`data.c`): one selection; `set_selection` is taken only with the serial of one of the client's sixteen latest input events
+  (keys, buttons, enters); the client with the keyboard is offered it (`data_offer` with its types, then `selection`) whenever the keyboard comes to
+  it and whenever it changes; a paste (`receive(type, fd)`) between Wayland clients is forwarded to the source (`send(type, fd)`), any type, any
+  size. To Fairies: a selection with a text type is read at once through the bridge's own pipe (UTF-8 first, at most 1 MiB) and given to
+  `fairy_clipboard_set`; the text outlives its source (a clipboard manager's behaviour). From Fairies: `FE_CLIPBOARD_CHANGED` (another client's
+  change) makes the whole text, fetched with `fairy_clipboard_fetch`, the selection, offered as the five text types; the bridge writes it into the
+  receiver's pipe itself (non-blocking, in the poll loop), and the old Wayland source hears `cancelled`. Drag and drop and the primary selection are
+  W8's.
+* **Subsurfaces** (`sub.c`): `wl_subcompositor` and `wl_subsurface`: a surface in a tree keeps its last pixels (premultiplied ARGB), and the root's
+  window is drawn from the tree, bottom first, the root opaque and the others blended over it (nearest neighbour between buffer scales);
+  synchronized commits are cached and shown at the parent's commit, desynchronized ones at once; positions apply at the parent's commit, the
+  stacking order (`place_above`, `place_below`) at once (a simplification). The pointer goes to the topmost surface whose input region (its bounding
+  box: the bridge keeps no more of a region) holds it, and an implicit grab keeps the surface a press went to.
+* **Pointer images** (`seat.c`): `wl_pointer.set_cursor` with a surface: its pixels (kept at every commit, so the order of `set_cursor` and the
+  commit does not matter) go to fairyd with the hot spot and the buffer scale (`FM_SET_CURSOR_IMAGE`), for the window under the pointer; a null
+  surface hides the pointer (`FC_NONE`). `wp_cursor_shape_manager_v1` maps the 34 CSS names onto Fairies' ten shapes. Measured on the host: GTK 3,
+  GTK 4 and Qt 6 all set 24 x 24 images (GTK 3's arrow, I-beam and hand).
+* **The scale**: `wl_output.scale`, `wl_surface.enter` and `preferred_buffer_scale` (version 6) say the ui scale; a surface whose buffer scale is the
+  ui scale gets an `FW_HIDPI` window and is copied pixel for pixel (W1's code; W2 tests it at `ui.scale=2`).
+* **Also**: `zxdg_output_manager_v1` (version 3: logical position and size, name, description, then `wl_output.done`), `xdg_activation_v1` (tokens
+  `parsee-<ms>-<n>`; `activate` brings the toplevel forward through `FM_ACTIVATE`; Qt 6 uses it when its menu closes), `xdg_toplevel.move` and
+  `resize` (`FM_BEGIN_MOVE`/`RESIZE`, with a recent input serial; an edge that is not one of the eight is `invalid_resize_edge`). The 18 core tables
+  still agree with libwayland's, now with `wl_subcompositor` and `wl_subsurface`.
+* **Fairies** (the part of `docs/DESKTOP.md` that says what is new): `FM_BEGIN_MOVE`, `FM_BEGIN_RESIZE`, a clipboard of up to 1 MiB
+  (`FM_CLIPBOARD_SET_FILE`, `FM_CLIPBOARD_GET_FILE`/`FE_CLIPBOARD_FILE`, `FM_SUBSCRIBE_CLIPBOARD`/`FE_CLIPBOARD_CHANGED`) and `FM_SET_CURSOR_IMAGE`.
+  Native programs are untouched: the old messages are the same, `FE_CLIPBOARD` still carries at most 1024 bytes (now cut at a character), and the
+  desktop groups pass (below). Before the merge the lead found that the new file handling, and the older window buffers, gave a resident a way to
+  root through the login screen's fairyd (root's): fixed the same day ("Who may talk to fairyd" in `docs/DESKTOP.md`: a fairyd serves its own user
+  and root only, `/tmp/fairy` is sticky and root's, a client's file is one plain name opened without links, its own, deleted only if unchanged).
+  The bridge did not change for it: it makes and reads its files through libfairy.
+* **Tests.** QEMU (`tests/case_wayland_bridge.py`; `python tools/qemu-slot.py --slots 3 -- python tests/run_all.py wayland_,fairies_`):
+  `wayland_gtk3_window` (row W2's test, the guest with `make-linux-root.py --python --gui`: HakureiDE's red title bar and the label's dark pixels;
+  "Hi" typed arrives; Ctrl+A, Ctrl+C put it on the Fairies clipboard, which `fairyclip get` (a native tool, `user/test/fairyclip.c`) prints; a
+  text `fairyclip set` put there pastes into GTK with Ctrl+V; a right click opens GTK's menu as a popup at the click, within 4 pixels; a click on
+  the desktop closes it; the close button ends the program with status 0), `wayland_gtk3_window_scale2` (`ui.scale=2` at 2048 x 1536: the
+  window is `FW_HIDPI`, its buffers 720 x 320 for 360 x 160, the label drawn at twice the size), `wayland_raw_w2_cases` (`wl_raw`'s green
+  pointer image on the screen, its popup at the click with the keyboard and a click in it, closed by a click on the desktop, the magenta
+  subsurface on the screen and the pointer reported on it, copy into Fairies and paste from it), `wayland_raw_csd_move` (a window without a
+  frame moves itself, `FM_BEGIN_MOVE`, and keeps the keyboard), `wayland_bad_clients` with W2's four broken requests (a positioner without a
+  size, a surface as its own subsurface, cursor shape 99, resize edge 3), `fairies_clipboard_large_and_events` (5 000 bytes and 1 MiB through
+  the file, the old message's 1024, a subscriber's events and whose change it was). Host (`tests/host/test_wayland_bridge.py`, 13 tests): the
+  probe's GTK 3, GTK 4 and Qt 6 windows copy into the stand-in Fairies clipboard, paste from it and open their context menus as popups that a
+  click elsewhere closes; `wl_raw`'s popup, submenu (its own grab; `popup_done` topmost first; the keyboard follows the grabs down again),
+  tooltip (no grab), subsurface (its pixels in the window, the pointer on it), copy and paste, pointer image; the broken requests; the 20 core
+  tables (with `wl_subcompositor` and `wl_subsurface`) against libwayland's.
+* **Runs** (2026-12-15). The Fairies changes against the native desktop: `desktop_`, `explorer_`, `notebook_`, `sketchbook_`, `hidpi_`,
+  `tooltip_`, `apps_`, `vnc_`, `lock_`, `login_screen`, `hwaudit_fairyd_frame_stats`, the W1 bridge tests and the clipboard test: 66 tests, none
+  failed (12:30). The W2 tests: all pass (12:33 to 12:42), and at 12:46 the ten W1 and W2 tests on the final build, none failed. Two failures on the way, both of `wayland_raw_w2_cases`: its own expectation of
+  where the pointer enters the subsurface (that depends on the pointer's path), and at 12:38 a popup placed at the previous motion's position:
+  fairyd sends motion at most every 8 ms, so the last motion of a quick move can be dropped, and the client places its menu where it last heard
+  the pointer; the bridge now tells the press's own position first when it differs (`seat.c`), which GTK's menus need as much. Measured: 1 MiB set and fetched back through the files in 30 ms in the guest;
+  GTK 3's menu (149 x 165) opened at the click; `wl_raw`'s 60 frames through frame callbacks in 1 213 ms (W1's clock, unchanged). The host
+  run's dumps show GTK 3's menu (Cut, Copy, Paste, Delete, Select All, Insert Emoji) cut to its window geometry, its shadow left out.
+* **Approximations and what is left.** The stacking order of subsurfaces (`place_above`, `place_below`) applies at once, not at the parent's
+  commit; an input region is its bounding box; opaque regions are not used. A popup's grab is kept even with a stale serial (other compositors
+  dismiss such a popup at once). Reading a client's selection has no time limit: a source that never closes its pipe keeps it open (only that
+  pipe). No measured client binds `wp_cursor_shape_manager_v1` (they all set images); its mapping is tested only for its error.
+  `fairy_window_create` still waits up to 10 s when fairyd has its 128 windows. GTK 4 and Qt 6 run only in the host test (the guest's GUI root
+  has GTK 3 alone). Drag and drop, the primary selection, text input, fullscreen and pointer warps are later phases (W4, W8).

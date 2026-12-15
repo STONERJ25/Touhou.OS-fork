@@ -12,8 +12,18 @@
  *   --bad KIND   break the protocol once the window is up, and report the error the bridge answers with (status 3): object (a request to an
  *                object that does not exist), opcode (an opcode wl_compositor does not have), pool (a buffer outside its pool), huge (a 1 GiB sparse
  *                pool), garbage (a message whose size is not a multiple of 4), string (a title without its terminating zero), unconfigured (a
- *                buffer before the first configure), noread (100000 wl_display.sync requests and no reading: the bridge must cut it off)
- * Lives in /ScarletDevilMansion/lib/kernel-tests. Written from wayland.xml, xdg-shell.xml, xdg-decoration-unstable-v1.xml and the wire format. */
+ *                buffer before the first configure), noread (100000 wl_display.sync requests and no reading: the bridge must cut it off);
+ *                W2's: positioner (a popup with a positioner that has no size), subself (a surface as its own subsurface), shape (cursor shape
+ *                99), edge (an interactive resize by edge 3)
+ * Phase W2's cases, the ones GTK does not reach or not in a way a test can see:
+ *   --popup       a right click opens a 120x80 popup (green) at the click, with a grab; it reports its configure, the keyboard and pointer coming to
+ *                 it, a click in it, and popup_done
+ *   --sub         a 60x40 magenta subsurface at (30, 30), desynchronized; the pointer over it is reported as on the subsurface
+ *   --copy TEXT   the key y sets the selection to TEXT (text/plain;charset=utf-8), the key p pastes what is offered and reports it
+ *   --cursor      a 16x16 green pointer image (wl_pointer.set_cursor with a surface)
+ *   --csd         no frame (as --no-deco); a press in its top 24 pixels asks the bridge to move the window (xdg_toplevel.move)
+ * Lives in /ScarletDevilMansion/lib/kernel-tests. Written from wayland.xml, xdg-shell.xml, xdg-decoration-unstable-v1.xml, cursor-shape-v1.xml and
+ * the wire format. */
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -32,7 +42,8 @@
 #include <gensokyo.h>
 
 enum { T_NONE, T_DISPLAY, T_REGISTRY, T_CALLBACK, T_COMPOSITOR, T_SHM, T_POOL, T_BUFFER, T_SURFACE, T_SEAT, T_POINTER, T_KEYBOARD, T_OUTPUT,
-       T_WM, T_XSURF, T_TOPLEVEL, T_DECOMGR, T_DECO, T_FRAMECB };
+       T_WM, T_XSURF, T_TOPLEVEL, T_DECOMGR, T_DECO, T_FRAMECB, T_POSITIONER, T_PSURF, T_PXSURF, T_POPUP, T_SUBCOMP, T_SUBSURF, T_SUBOBJ,
+       T_DDM, T_DEVICE, T_SOURCE, T_CURSURF, T_SHAPEMGR, T_SHAPEDEV };
 #define MAXID 4096
 
 static int g_fd = -1;
@@ -42,7 +53,11 @@ static char g_title[64] = "wl_raw";
 static int g_want_w = 320, g_want_h = 200, g_shadow, g_scale = 1, g_deco = 1;
 static const char *g_bad;
 static uint32_t g_compositor, g_shm, g_seat, g_wm, g_decomgr, g_output, g_surface, g_xsurf, g_toplevel, g_deco_obj, g_registry, g_sync;
-static uint32_t g_name_comp, g_name_shm, g_name_seat, g_name_wm, g_name_deco, g_name_out;
+static uint32_t g_name_comp, g_name_shm, g_name_seat, g_name_wm, g_name_deco, g_name_out, g_name_subcomp, g_name_ddm, g_name_shape;
+static uint32_t g_subcomp, g_ddm, g_device, g_shapemgr;
+static bool g_opt_popup, g_opt_sub, g_opt_cursor, g_opt_csd;
+static const char *g_copy_text;
+static uint32_t g_ptr_surface, g_press_serial, g_key_serial, g_enter_serial;
 static bool g_sync_done;
 
 static void say(const char *fmt, ...) {
@@ -265,6 +280,22 @@ static void misbehave(void) {
     } else if (!strcmp(g_bad, "string")) {
         uint32_t m[5] = { g_toplevel, (20u << 16) | 2, 8, 0x41414141, 0x41414141 };   /* set_title, 8 bytes, no zero */
         raw_send(m, sizeof m);
+    } else if (!strcmp(g_bad, "positioner")) {              /* a positioner with neither a size nor an anchor rectangle */
+        uint32_t pos = new_id(T_POSITIONER), surf = new_id(T_PSURF), xs = new_id(T_PXSURF), pop = new_id(T_POPUP);
+        req(g_wm, 1, "n", pos);
+        req(g_compositor, 0, "n", surf);
+        req(g_wm, 2, "no", xs, surf);
+        req(xs, 2, "noo", pop, g_xsurf, pos);
+    } else if (!strcmp(g_bad, "subself")) {                 /* a surface as its own subsurface */
+        uint32_t sub = new_id(T_SUBOBJ);
+        req(g_subcomp, 1, "noo", sub, g_surface, g_surface);
+    } else if (!strcmp(g_bad, "shape")) {                   /* a cursor shape that does not exist */
+        uint32_t ptr = 0, dev = new_id(T_SHAPEDEV);
+        for (uint32_t i = 1; i < MAXID && i < g_next; i++) if (g_type[i] == T_POINTER) ptr = i;
+        req(g_shapemgr, 1, "no", dev, ptr);
+        req(dev, 1, "uu", g_enter_serial, 99u);
+    } else if (!strcmp(g_bad, "edge")) {                    /* resize by edge 3 (top and bottom at once) */
+        req(g_toplevel, 6, "ouu", g_seat, g_press_serial, 3u);
     } else if (!strcmp(g_bad, "noread")) {
         static uint32_t m[3 * 1000];
         uint32_t id = g_next;
@@ -278,11 +309,189 @@ static void misbehave(void) {
 
 /* ---------------------------------------------------------------- events */
 
+/* ---------------------------------------------------------------- W2: a popup, a subsurface, the clipboard, a pointer image */
+
+/* A buffer of one colour with a 2-pixel border, in a pool of its own (enough for these small surfaces). */
+static uint32_t solid_buffer(int w, int h, uint32_t fill, uint32_t border) {
+    size_t len = (size_t)w * (size_t)h * 4;
+    int fd = shm_file(len);
+    if (fd < 0) return 0;
+    uint32_t *px = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (px == MAP_FAILED) { close(fd); return 0; }
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) px[(size_t)y * w + x] = (x < 2 || y < 2 || x >= w - 2 || y >= h - 2) ? border : fill;
+    munmap(px, len);
+    uint32_t pool = new_id(T_POOL), buf = new_id(T_BUFFER);
+    req(g_shm, 0, "nhi", pool, fd, (int)len);
+    close(fd);
+    req(pool, 0, "niiiiu", buf, 0, w, h, w * 4, 0u);
+    req(pool, 1, "");                                            /* the buffer keeps the pool's memory */
+    return buf;
+}
+
+/* Three popups: [0] the menu a right click opens, [1] its submenu (the key s while the menu has the keyboard), [2] a tooltip (the key t: no grab). */
+typedef struct { uint32_t pos, surf, xsurf, popup; int w, h; const char *name; } RawPopup;
+static RawPopup g_pp[3] = { { 0, 0, 0, 0, 120, 80, "popup" }, { 0, 0, 0, 0, 100, 60, "submenu" }, { 0, 0, 0, 0, 90, 24, "tooltip" } };
+#define g_pp_surf (g_pp[0].surf)
+
+static void popup_open_k(int k, uint32_t parent_xsurf, int ax, int ay, int aw, int ah, uint32_t anchor, uint32_t gravity, uint32_t serial, bool grab) {
+    RawPopup *pp = &g_pp[k];
+    if (pp->popup) return;
+    pp->pos = new_id(T_POSITIONER);
+    req(g_wm, 1, "n", pp->pos);
+    req(pp->pos, 1, "ii", pp->w, pp->h);                         /* set_size */
+    req(pp->pos, 2, "iiii", ax, ay, aw, ah);                     /* set_anchor_rect */
+    req(pp->pos, 3, "u", anchor);
+    req(pp->pos, 4, "u", gravity);
+    req(pp->pos, 5, "u", 15u);                                   /* slide and flip on both axes */
+    pp->surf = new_id(T_PSURF);
+    req(g_compositor, 0, "n", pp->surf);
+    pp->xsurf = new_id(T_PXSURF);
+    req(g_wm, 2, "no", pp->xsurf, pp->surf);
+    pp->popup = new_id(T_POPUP);
+    req(pp->xsurf, 2, "noo", pp->popup, parent_xsurf, pp->pos);
+    if (grab) req(pp->popup, 1, "ou", g_seat, serial);
+    req(pp->surf, 6, "");
+}
+
+static void popup_open(int x, int y, uint32_t serial) {
+    popup_open_k(0, g_xsurf, x, y, 1, 1, 8u, 8u, serial, true);   /* at the click, below and right of it */
+    say("popup asked at %d,%d", x, y);
+}
+
+static void popup_gone_k(int k) {
+    RawPopup *pp = &g_pp[k];
+    req(pp->popup, 0, "");
+    req(pp->xsurf, 0, "");
+    req(pp->surf, 0, "");
+    req(pp->pos, 0, "");
+    pp->popup = pp->xsurf = pp->surf = pp->pos = 0;
+}
+
+static int popup_of(uint32_t id) {
+    for (int k = 0; k < 3; k++) if (id && (g_pp[k].surf == id || g_pp[k].xsurf == id || g_pp[k].popup == id)) return k;
+    return -1;
+}
+
+static uint32_t g_sub_surf, g_sub_obj;
+
+static void sub_open(void) {
+    g_sub_surf = new_id(T_SUBSURF);
+    req(g_compositor, 0, "n", g_sub_surf);
+    g_sub_obj = new_id(T_SUBOBJ);
+    req(g_subcomp, 1, "noo", g_sub_obj, g_sub_surf, g_surface);
+    req(g_sub_obj, 1, "ii", 30 + g_shadow, 30 + g_shadow);       /* set_position: applied by the parent's commit */
+    req(g_sub_obj, 5, "");                                       /* set_desync */
+    uint32_t b = solid_buffer(60, 40, 0xFFFF00FF, 0xFF101010);
+    req(g_sub_surf, 1, "oii", b, 0, 0);
+    req(g_sub_surf, 9, "iiii", 0, 0, 60, 40);
+    req(g_sub_surf, 6, "");
+    req(g_surface, 6, "");
+    say("subsurface at 30,30, 60x40");
+}
+
+/* the clipboard */
+static uint32_t g_new_offer, g_sel_offer;
+static bool g_new_offer_text, g_sel_text;
+static uint32_t g_source;
+
+static void copy_now(void) {
+    if (!g_device || !g_copy_text) return;
+    g_source = new_id(T_SOURCE);
+    req(g_ddm, 0, "n", g_source);
+    req(g_source, 0, "s", "text/plain;charset=utf-8");
+    req(g_device, 1, "ou", g_source, g_key_serial);
+    say("selection set to '%s'", g_copy_text);
+}
+
+static void paste_now(void) {
+    if (!g_sel_offer || !g_sel_text) { say("nothing to paste"); return; }
+    int pfd[2];
+    if (pipe(pfd) < 0) return;
+    req(g_sel_offer, 1, "sh", "text/plain;charset=utf-8", pfd[1]);
+    close(pfd[1]);
+    char buf[2048];
+    size_t n = 0;
+    long end = gap_time_ms() + 3000;
+    while (n < sizeof buf - 1 && gap_time_ms() < end) {
+        struct pollfd pf = { pfd[0], POLLIN, 0 };
+        if (poll(&pf, 1, 100) <= 0) continue;
+        ssize_t r = read(pfd[0], buf + n, sizeof buf - 1 - n);
+        if (r <= 0) break;
+        n += (size_t)r;
+    }
+    close(pfd[0]);
+    buf[n] = 0;
+    say("pasted '%s'", buf);
+}
+
+static uint32_t g_cur_surf;
+
+static void cursor_set(uint32_t serial) {
+    if (!g_cur_surf) {
+        g_cur_surf = new_id(T_CURSURF);
+        req(g_compositor, 0, "n", g_cur_surf);
+    }
+    uint32_t ptr = 0;
+    for (uint32_t i = 1; i < MAXID && i < g_next; i++) if (g_type[i] == T_POINTER) ptr = i;
+    req(ptr, 0, "u?oii", serial, g_cur_surf, 0, 0);
+    uint32_t b = solid_buffer(16, 16, 0xFF00FF00, 0xFF00FF00);
+    req(g_cur_surf, 1, "oii", b, 0, 0);
+    req(g_cur_surf, 9, "iiii", 0, 0, 16, 16);
+    req(g_cur_surf, 6, "");
+    say("cursor set");
+}
+
 static void handle(uint32_t obj, int op, const unsigned char *p, size_t len, int *fds, int *nfds) {
     int t = obj < MAXID ? g_type[obj] : T_NONE;
     uint32_t u[8] = { 0 };
     for (size_t i = 0; i < 8 && i * 4 + 4 <= len; i++) memcpy(&u[i], p + i * 4, 4);
+    if (obj >= 0xff000000u) {                                    /* a wl_data_offer the compositor made */
+        if (op == 0 && obj == g_new_offer && len > 4 && !strcmp((const char *)p + 4, "text/plain;charset=utf-8")) g_new_offer_text = true;
+        return;
+    }
     switch (t) {
+    case T_DEVICE:
+        if (op == 0) { g_new_offer = u[0]; g_new_offer_text = false; }   /* data_offer */
+        else if (op == 5) {                                      /* selection */
+            if (g_sel_offer && g_sel_offer != u[0]) req(g_sel_offer, 2, "");     /* the old offer is done with */
+            g_sel_offer = u[0];
+            g_sel_text = u[0] && u[0] == g_new_offer && g_new_offer_text;
+            say(u[0] ? "selection offered%s" : "selection cleared%s", g_sel_text ? " (text)" : "");
+        }
+        break;
+    case T_SOURCE:
+        if (op == 1) {                                           /* send(mime, fd) */
+            int fd = *nfds > 0 ? fds[0] : -1;
+            if (*nfds > 0) { memmove(fds, fds + 1, (size_t)(*nfds - 1) * sizeof(int)); (*nfds)--; }
+            if (fd >= 0) {
+                ssize_t w = write(fd, g_copy_text, strlen(g_copy_text));
+                close(fd);
+                say("sent %zd bytes as %s", w, (const char *)p + 4);
+            }
+        } else if (op == 2) say("selection cancelled");
+        break;
+    case T_PXSURF: {
+        int k = popup_of(obj);
+        if (op == 0 && k >= 0) {
+            RawPopup *pp = &g_pp[k];
+            req(pp->xsurf, 4, "u", u[0]);                        /* ack_configure */
+            static const uint32_t colour[3] = { 0xFF30C030, 0xFF3080E0, 0xFFF0E060 };
+            uint32_t b = solid_buffer(pp->w, pp->h, colour[k], 0xFF101010);
+            req(pp->surf, 1, "oii", b, 0, 0);
+            req(pp->surf, 9, "iiii", 0, 0, pp->w, pp->h);
+            req(pp->surf, 6, "");
+            say("%s shown", pp->name);
+        }
+        break;
+    }
+    case T_POPUP: {
+        int k = popup_of(obj);
+        if (k < 0) break;
+        if (op == 0) { g_pp[k].w = (int)u[2]; g_pp[k].h = (int)u[3]; say("%s configure %d,%d %dx%d", g_pp[k].name, (int)u[0], (int)u[1], g_pp[k].w, g_pp[k].h); }
+        else if (op == 1) { say("%s done", g_pp[k].name); popup_gone_k(k); }
+        break;
+    }
     case T_DISPLAY:
         if (op == 0) {
             const char *msg = len > 12 ? (const char *)p + 12 : "";
@@ -300,6 +509,9 @@ static void handle(uint32_t obj, int op, const unsigned char *p, size_t len, int
             else if (!strcmp(name, "xdg_wm_base")) g_name_wm = u[0];
             else if (!strcmp(name, "zxdg_decoration_manager_v1")) g_name_deco = u[0];
             else if (!strcmp(name, "wl_output")) g_name_out = u[0];
+            else if (!strcmp(name, "wl_subcompositor")) g_name_subcomp = u[0];
+            else if (!strcmp(name, "wl_data_device_manager")) g_name_ddm = u[0];
+            else if (!strcmp(name, "wp_cursor_shape_manager_v1")) g_name_shape = u[0];
         }
         break;
     case T_CALLBACK:
@@ -346,6 +558,7 @@ static void handle(uint32_t obj, int op, const unsigned char *p, size_t len, int
             if (!g_first_frame) {
                 g_first_frame = true;
                 say("window %dx%d shown, buffers %dx%d", g_w, g_h, g_bw, g_bh);
+                if (g_opt_sub && g_subcomp) sub_open();
                 if (g_bad) misbehave();
             }
         }
@@ -362,11 +575,26 @@ static void handle(uint32_t obj, int op, const unsigned char *p, size_t len, int
             say("keymap format %u, %u bytes%s", u[0], u[1], ok ? ", an XKB keymap" : ", unreadable");
             if (km != MAP_FAILED) munmap((void *)km, u[1]);
             if (fd >= 0) close(fd);
-        } else if (op == 1) say("keyboard enter");
-        else if (op == 2) say("keyboard leave");
+        } else if (op == 1) {
+            int k = popup_of(u[1]);
+            say(k < 0 ? "keyboard enter" : k == 0 ? "keyboard enter popup" : k == 1 ? "keyboard enter submenu" : "keyboard enter tooltip");
+            g_key_serial = u[0];
+        } else if (op == 2) {
+            int k = popup_of(u[1]);
+            say(k < 0 ? "keyboard leave" : k == 0 ? "keyboard leave popup" : k == 1 ? "keyboard leave submenu" : "keyboard leave tooltip");
+        }
         else if (op == 3) {
             say("key %u %s", u[2], u[3] ? "down" : "up");
-            if (u[3] == 1) {
+            g_key_serial = u[0];
+            if (u[3] == 1 && u[2] == 31 && g_pp[0].popup) {                         /* s: a submenu at the right of the menu's first row */
+                popup_open_k(1, g_pp[0].xsurf, g_pp[0].w - 10, 4, 10, 20, 7u, 8u, u[0], true);
+                say("submenu asked");
+            } else if (u[3] == 1 && u[2] == 20 && g_opt_popup) {                    /* t: a tooltip under the top-left corner, no grab */
+                popup_open_k(2, g_xsurf, 10, 10, 20, 20, 2u, 2u, 0, false);
+                say("tooltip asked");
+            } else if (u[3] == 1 && u[2] == 21) copy_now();                         /* y */
+            else if (u[3] == 1 && u[2] == 25) paste_now();                          /* p */
+            else if (u[3] == 1) {
                 if (u[2] == 46) { g_scheme ^= 1; draw_and_commit(); }               /* c */
                 else if (u[2] == 34) {                                              /* g: grow on its own */
                     g_want_w = g_w + 40; g_want_h = g_h + 30;
@@ -380,11 +608,22 @@ static void handle(uint32_t obj, int op, const unsigned char *p, size_t len, int
         else if (op == 5) say("repeat rate %d delay %d", (int)u[0], (int)u[1]);
         break;
     case T_POINTER:
-        if (op == 0) { g_ptr_x = (int32_t)u[2] / 256; g_ptr_y = (int32_t)u[3] / 256; say("pointer enter at %d,%d", g_ptr_x, g_ptr_y); }
+        if (op == 0) {
+            g_ptr_x = (int32_t)u[2] / 256; g_ptr_y = (int32_t)u[3] / 256;
+            g_ptr_surface = u[1];
+            g_enter_serial = u[0];
+            const char *where = u[1] == g_pp_surf && g_pp_surf ? " popup" : u[1] == g_sub_surf && g_sub_surf ? " subsurface" : "";
+            say("pointer enter%s at %d,%d", where, g_ptr_x, g_ptr_y);
+            if (g_opt_cursor && u[1] == g_surface) cursor_set(u[0]);
+        }
         else if (op == 1) say("pointer leave");
         else if (op == 2) { g_ptr_x = (int32_t)u[1] / 256; g_ptr_y = (int32_t)u[2] / 256; }
         else if (op == 3) {
+            g_press_serial = u[0];
+            if (g_ptr_surface == g_pp_surf && g_pp_surf) { say("popup clicked at %d,%d (button 0x%x %s)", g_ptr_x, g_ptr_y, u[2], u[3] ? "down" : "up"); break; }
             say("button 0x%x %s at %d,%d", u[2], u[3] ? "down" : "up", g_ptr_x, g_ptr_y);
+            if (u[3] == 1 && u[2] == 0x111 && g_opt_popup) { popup_open(g_ptr_x, g_ptr_y, u[0]); break; }
+            if (u[3] == 1 && u[2] == 0x110 && g_opt_csd && g_ptr_y < 24) { req(g_toplevel, 5, "ou", g_seat, u[0]); say("move asked"); break; }
             if (u[3] == 1 && g_nclicks < 32) { g_clicks[g_nclicks][0] = g_ptr_x - g_shadow; g_clicks[g_nclicks][1] = g_ptr_y - g_shadow; g_nclicks++; draw_and_commit(); }
         } else if (op == 4) say("axis %u value %d", u[1], (int32_t)u[2] / 256);
         else if (op == 8) say("axis_discrete %u %d", u[0], (int32_t)u[1]);
@@ -462,7 +701,12 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--scale") && i + 1 < argc) g_scale = atoi(argv[++i]) > 0 ? atoi(argv[i]) : 1;
         else if (!strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--bad") && i + 1 < argc) g_bad = argv[++i];
-        else { fprintf(stderr, "usage: wl_raw [--title T] [--size WxH] [--no-deco] [--shadow N] [--scale N] [--seconds S] [--bad KIND]\n"); return 2; }
+        else if (!strcmp(argv[i], "--popup")) g_opt_popup = true;
+        else if (!strcmp(argv[i], "--sub")) g_opt_sub = true;
+        else if (!strcmp(argv[i], "--cursor")) g_opt_cursor = true;
+        else if (!strcmp(argv[i], "--csd")) { g_opt_csd = true; g_deco = 0; }
+        else if (!strcmp(argv[i], "--copy") && i + 1 < argc) g_copy_text = argv[++i];
+        else { fprintf(stderr, "usage: wl_raw [--title T] [--size WxH] [--no-deco] [--shadow N] [--scale N] [--seconds S] [--bad KIND] [--popup] [--sub] [--copy TEXT] [--cursor] [--csd]\n"); return 2; }
     }
     const char *rt = getenv("XDG_RUNTIME_DIR"), *dpy = getenv("WAYLAND_DISPLAY");
     if (!dpy || !*dpy) dpy = "wayland-0";
@@ -490,6 +734,13 @@ int main(int argc, char **argv) {
         req(g_seat, 1, "n", new_id(T_KEYBOARD));
     }
     if (g_deco && g_name_deco) g_decomgr = bind_global(g_name_deco, "zxdg_decoration_manager_v1", 1, T_DECOMGR);
+    if (g_name_subcomp) g_subcomp = bind_global(g_name_subcomp, "wl_subcompositor", 1, T_SUBCOMP);
+    if (g_name_shape) g_shapemgr = bind_global(g_name_shape, "wp_cursor_shape_manager_v1", 1, T_SHAPEMGR);
+    if (g_name_ddm && g_seat) {
+        g_ddm = bind_global(g_name_ddm, "wl_data_device_manager", 3, T_DDM);
+        g_device = new_id(T_DEVICE);
+        req(g_ddm, 1, "no", g_device, g_seat);
+    }
     g_surface = new_id(T_SURFACE);
     req(g_compositor, 0, "n", g_surface);
     if (g_scale > 1) req(g_surface, 8, "i", g_scale);

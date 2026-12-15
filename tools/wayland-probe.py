@@ -1483,7 +1483,11 @@ def compiled_client(name, source, compiler, pkg):
     os.makedirs(out, exist_ok=True)
     src = os.path.join(out, name + (".cpp" if compiler == "g++" else ".c"))
     exe = os.path.join(out, name)
-    if not (os.path.exists(exe) and os.path.exists(src) and open(src).read() == source):
+    same = False
+    if os.path.exists(exe) and os.path.exists(src):
+        with open(src) as f:
+            same = f.read() == source
+    if not same:
         with open(src, "w") as f:
             f.write(source)
         flags = subprocess.run(["pkg-config", "--cflags", "--libs", pkg], capture_output=True, text=True, check=True).stdout.split()

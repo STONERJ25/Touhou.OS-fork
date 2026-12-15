@@ -125,3 +125,31 @@ IFACE(if_org_kde_kwin_server_decoration_manager, "org_kde_kwin_server_decoration
 static const WlMsg kde_req[] = { R("release", ""), R("request_mode", "u") };
 static const WlMsg kde_ev[] = { R("mode", "u") };
 IFACE(if_org_kde_kwin_server_decoration, "org_kde_kwin_server_decoration", 1, kde_req, kde_ev);
+
+static const WlMsg subcompositor_req[] = { R("destroy", ""), RN("get_subsurface", "noo", if_wl_subsurface) };
+IFACE_NOEV(if_wl_subcompositor, "wl_subcompositor", 1, subcompositor_req);
+
+static const WlMsg subsurface_req[] = { R("destroy", ""), R("set_position", "ii"), R("place_above", "o"), R("place_below", "o"), R("set_sync", ""),
+                                        R("set_desync", "") };
+IFACE_NOEV(if_wl_subsurface, "wl_subsurface", 1, subsurface_req);
+
+static const WlMsg cursor_shape_mgr_req[] = { R("destroy", ""), RN("get_pointer", "no", if_wp_cursor_shape_device_v1),
+                                              RN("get_tablet_tool_v2", "no", if_wp_cursor_shape_device_v1) };
+IFACE_NOEV(if_wp_cursor_shape_manager_v1, "wp_cursor_shape_manager_v1", 1, cursor_shape_mgr_req);
+
+static const WlMsg cursor_shape_dev_req[] = { R("destroy", ""), R("set_shape", "uu") };
+IFACE_NOEV(if_wp_cursor_shape_device_v1, "wp_cursor_shape_device_v1", 1, cursor_shape_dev_req);
+
+static const WlMsg xdg_output_mgr_req[] = { R("destroy", ""), RN("get_xdg_output", "no", if_zxdg_output_v1) };
+IFACE_NOEV(if_zxdg_output_manager_v1, "zxdg_output_manager_v1", 3, xdg_output_mgr_req);
+
+static const WlMsg xdg_output_req[] = { R("destroy", "") };
+static const WlMsg xdg_output_ev[] = { R("logical_position", "ii"), R("logical_size", "ii"), R("done", ""), R("name", "s"), R("description", "s") };
+IFACE(if_zxdg_output_v1, "zxdg_output_v1", 3, xdg_output_req, xdg_output_ev);
+
+static const WlMsg activation_req[] = { R("destroy", ""), RN("get_activation_token", "n", if_xdg_activation_token_v1), R("activate", "so") };
+IFACE_NOEV(if_xdg_activation_v1, "xdg_activation_v1", 1, activation_req);
+
+static const WlMsg activation_token_req[] = { R("set_serial", "uo"), R("set_app_id", "s"), R("set_surface", "o"), R("commit", ""), R("destroy", "") };
+static const WlMsg activation_token_ev[] = { R("done", "s") };
+IFACE(if_xdg_activation_token_v1, "xdg_activation_token_v1", 1, activation_token_req, activation_token_ev);

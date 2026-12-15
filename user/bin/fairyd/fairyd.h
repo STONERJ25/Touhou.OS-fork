@@ -7,6 +7,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdio.h>
+#include <sys/types.h>
 
 #define MAX_WINS 128
 #define BORDER   4
@@ -28,6 +30,8 @@ typedef struct Client {
     uint8_t in[FAIRY_MSG_MAX * 2];
     size_t in_len;
     bool subscribed, is_shell, dead;
+    bool clip_subscribed;                   /* FM_SUBSCRIBE_CLIPBOARD: told of every change (FE_CLIPBOARD_CHANGED) */
+    uint32_t clip_files;                    /* FM_CLIPBOARD_GET_FILE answers so far (names their files) */
     struct Client *next;
 } Client;
 
@@ -50,12 +54,16 @@ typedef struct Win {
     bool visible;
     int strut_edge, strut_size;
     uint64_t last_pointer_ms;
-    char shm_path[64];
+    char shm_path[64];                      /* the buffer's name in FAIRY_SHM_DIR (fairyd's working directory), no '/' in it */
+    unsigned long shm_dev, shm_ino;         /* the file it named when mapped: it is deleted only if the name still leads there */
     bool maximized_before_min;
     uint32_t commits;                       /* new pixels from the client (COMMIT, ATTACH): the frame service's move hints look at it */
     bool pub_known, pub_clear;              /* as of the last published frame: was the window there, and unobscured */
     int pub_x, pub_y;                       /* its outer position then */
     uint32_t pub_sig;                       /* and what it looked like (framepub.c: size, state, focus, title, commits) */
+    uint32_t *cimg;                         /* FM_SET_CURSOR_IMAGE: the pointer over this window, premultiplied ARGB in physical pixels */
+    int cimg_w, cimg_h, cimg_hx, cimg_hy;
+    uint32_t cimg_id;                       /* tells one image from the next (S.cursor_img_id) */
 } Win;
 
 typedef KRect Rect;
@@ -102,10 +110,12 @@ typedef struct Server {
     Win *switch_list[MAX_WINS];
     int switch_n;
     /* clipboard */
-    char clip[1025];
+    char *clip;                             /* the clipboard: up to FAIRY_CLIP_MAX bytes and a zero (NULL: empty) */
     size_t cliplen;
     uint32_t clip_serial;                   /* counts FM_CLIPBOARD_SET (the frame service tells its subscriber) */
     uint32_t cursor_serial;                 /* counts changes of the pointer's shape */
+    uint32_t cursor_img_id;                 /* which window image (Win.cimg_id) the pointer shows when its shape is FC_IMAGE */
+    uint32_t next_cimg_id;
     int fb_w, fb_h;                         /* the whole framebuffer: the most FM_SET_MODE can ask for */
     bool quit;
     int input_fd, fb_fd, listen_fd;
@@ -148,6 +158,7 @@ void wm_focus_fallback(void);                               /* give the focus to
 void wm_close_popups(Win *except);
 void wm_place_new(Win *w, int req_x, int req_y);
 void wm_request_close(Win *w);
+void wm_begin_drag(Win *w, bool resize, unsigned edges);   /* FM_BEGIN_MOVE/RESIZE: a drag as the frame starts one, while a button is held */
 void wm_switcher_cycle(bool backwards);
 void wm_switcher_commit(void);
 Win *win_by_id(uint32_t id);
@@ -159,6 +170,8 @@ void comp_damage(Rect r);
 void comp_damage_win(const Win *w);
 void comp_flush(void);
 void comp_screenshot(const char *path);
+FILE *own_file_begin(const char *path, mode_t mode, char *tmp, size_t cap);   /* fairyd's own file in /tmp, written whole: a new file under a */
+void own_file_end(FILE *f, const char *tmp, const char *path);                 /* temporary name, renamed over path (no link at path followed) */
 bool comp_set_mode(int w, int h);           /* a new logical screen size inside the framebuffer (FM_SET_MODE); false: unchanged */
 void damage_list_add(Rect *list, int *n, int max, Rect r);   /* a short list of rectangles, merged where that wastes little */
 int  comp_cursor_sprite(uint32_t *argb, int stride, int max, int *w, int *h, int *hotx, int *hoty);   /* the pointer as ARGB; 0 when hidden */
@@ -169,6 +182,7 @@ void cursor_move_to(int x, int y);          /* logical position */
 void cursor_move_by(int dx, int dy);        /* relative motion in physical pixels (the mouse) */
 void cursor_move_phys(int x, int y);        /* an absolute position in physical pixels (a tablet, the VNC server) */
 void cursor_set_shape(unsigned shape);
+void cursor_set_for(unsigned shape, const Win *w);   /* the same, FC_IMAGE taken from w's image (the arrow when it has none) */
 
 /* framepub.c: the frame service for the VNC server (framepub.h) */
 void framepub_subscribe(Client *c, uint32_t serial, const void *payload, size_t plen);

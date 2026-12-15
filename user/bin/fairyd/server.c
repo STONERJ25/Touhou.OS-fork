@@ -1,6 +1,7 @@
 /* Clients, the wire protocol, window creation and destruction, task-list updates. */
 #include "fairyd.h"
 #include "framepub.h"
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -13,8 +14,21 @@
 #include <sys/un.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <gensokyo.h>
 
 Server S;
+
+/* A line for both stderr and the kernel log: what fairyd refused, and why (the log is where the owner and the tests look). */
+static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void say(const char *fmt, ...) {
+    char line[200];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    fprintf(stderr, "fairyd: %s\n", line);
+    gap_log(line);
+}
 
 /* ---------------------------------------------------------------- output */
 
@@ -90,14 +104,50 @@ void server_flush_list(void) {
 /* ---------------------------------------------------------------- windows */
 
 /* bw, bh: the content size in logical pixels; the buffer holds w->bscale times as many in each direction. */
-static int map_buffer(Win *w, const char *path, int bw, int bh) {
+/* ---------------------------------------------------------------- files clients name in FAIRY_SHM_DIR
+ *
+ * fairyd's working directory is FAIRY_SHM_DIR itself (server_init checks it and goes there), and a client may name only an entry of it: one name,
+ * no '/' (a directory component could be swapped for a link after the checks), opened with O_NOFOLLOW (a link at the name is refused), a regular
+ * file of the client's own user. A file is deleted by name only while the name still leads to the file that was checked (lstat: no link, same
+ * device and inode). At the login screen fairyd runs as root, /tmp/fairy is root's and sticky, and only root's clients are served (server_accept),
+ * so nobody else can put or swap a name there that root would follow. */
+
+/* The entry a client's path names: what follows FAIRY_SHM_DIR "/", or NULL when that is not one plain name. */
+static const char *shm_name(const char *path) {
+    size_t k = strlen(FAIRY_SHM_DIR);
+    if (strncmp(path, FAIRY_SHM_DIR "/", k + 1)) return NULL;
+    const char *name = path + k + 1;
+    if (!name[0] || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, "..") || strlen(name) > 60) return NULL;
+    return name;
+}
+
+/* Opens the entry for a client: a regular file of the client's own user, through no link; -1 otherwise. */
+static int open_client_file(Client *c, const char *name, int flags, struct stat *st) {
+    struct gpeercred cr;
+    if (getpeercred(c->fd, &cr) < 0) return -1;
+    int fd = open(name, flags | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    if (fstat(fd, st) < 0 || !S_ISREG(st->st_mode) || st->st_uid != cr.uid) { close(fd); return -1; }
+    return fd;
+}
+
+/* Deletes the entry if it is still the file that was opened. */
+static void unlink_if_same(const char *name, unsigned long dev, unsigned long ino) {
+    struct stat st;
+    if (!name[0] || lstat(name, &st) < 0 || !S_ISREG(st.st_mode) || (unsigned long)st.st_dev != dev || (unsigned long)st.st_ino != ino) return;
+    unlink(name);
+}
+
+static int map_buffer(Client *c, Win *w, const char *path, int bw, int bh) {
     if (bw > 8192 || bh > 8192) return -1;
     bw *= w->bscale;
     bh *= w->bscale;
-    int fd = open(path, O_RDWR);
-    if (fd < 0) return -1;
+    const char *name = shm_name(path);
+    if (!name) return -1;
     struct stat st;
-    if (fstat(fd, &st) < 0 || (size_t)st.st_size < (size_t)bw * (size_t)bh * 4 || bw < 1 || bh < 1 || bw > 8192 || bh > 8192) { close(fd); return -1; }
+    int fd = open_client_file(c, name, O_RDWR, &st);
+    if (fd < 0) return -1;
+    if ((size_t)st.st_size < (size_t)bw * (size_t)bh * 4 || bw < 1 || bh < 1 || bw > 8192 || bh > 8192) { close(fd); return -1; }
     void *m = mmap(NULL, (size_t)st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (m == MAP_FAILED) return -1;
@@ -105,6 +155,10 @@ static int map_buffer(Win *w, const char *path, int bw, int bh) {
     w->buf = m;
     w->map_len = (size_t)st.st_size;
     w->bw = bw; w->bh = bh; w->bstride = bw;
+    strncpy(w->shm_path, name, sizeof w->shm_path - 1);
+    w->shm_path[sizeof w->shm_path - 1] = 0;
+    w->shm_dev = (unsigned long)st.st_dev;
+    w->shm_ino = (unsigned long)st.st_ino;
     return 0;
 }
 
@@ -123,7 +177,8 @@ void win_destroy(Win *w) {
     if (S.drag_win == w) { S.drag_win = NULL; S.drag_mode = 0; }
     if (S.last_title_win == w) S.last_title_win = NULL;
     if (w->buf) munmap(w->buf, w->map_len);
-    if (w->shm_path[0]) unlink(w->shm_path);
+    if (w->shm_path[0]) unlink_if_same(w->shm_path, w->shm_dev, w->shm_ino);
+    free(w->cimg);
     bool was_panel = (w->flags & FW_PANEL) != 0;
     free(w);
     if (was_panel) work_area_recompute();
@@ -179,13 +234,12 @@ static void handle_create(Client *c, const FairyHdr *h, const FmCreate *m) {
     char path[64];
     strncpy(path, m->shm, sizeof path - 1);
     path[sizeof path - 1] = 0;
-    if (strncmp(path, FAIRY_SHM_DIR "/", strlen(FAIRY_SHM_DIR) + 1) || strstr(path, "..") || map_buffer(w, path, m->w, m->h) < 0) {
+    if (map_buffer(c, w, path, m->w, m->h) < 0) {
         FeError e = { 2, "cannot map the window buffer" };
         send_msg(c, FE_ERROR, 0, h->serial, &e, sizeof e);
         free(w);
         return;
     }
-    strncpy(w->shm_path, path, sizeof w->shm_path - 1);
     wm_place_new(w, m->x, m->y);
     win_insert(w);
     if (w->flags & FW_LOCK) S.lock = w;
@@ -197,6 +251,102 @@ static void handle_create(Client *c, const FairyHdr *h, const FmCreate *m) {
     comp_damage_win(w);
     if (!(w->flags & (FW_NO_FOCUS | FW_POPUP | FW_PANEL))) { win_raise(w); win_focus(w); }
     server_mark_list_dirty();
+}
+
+/* ---------------------------------------------------------------- the clipboard and the files clients hand over */
+
+/* A new clipboard text; the subscribers hear who set it, so a client tells its own change from another's (the Wayland bridge). */
+static void clip_store(Client *setter, const char *data, size_t n) {
+    if (n > FAIRY_CLIP_MAX) n = FAIRY_CLIP_MAX;
+    char *nc = malloc(n + 1);
+    if (!nc) return;
+    memcpy(nc, data, n);
+    nc[n] = 0;
+    free(S.clip);
+    S.clip = nc;
+    S.cliplen = n;
+    S.clip_serial++;
+    FeClipChanged ch = { (uint32_t)n, setter ? setter->id : 0 };
+    for (Client *k = S.clients; k; k = k->next) if (k->clip_subscribed) send_msg(k, FE_CLIPBOARD_CHANGED, 0, 0, &ch, sizeof ch);
+}
+
+/* Reads up to max bytes of a file client c left in FAIRY_SHM_DIR (the larger clipboard, cursor images) and deletes it. Only a regular file of the
+ * client's own user (or anybody's for root) is taken: a client cannot have the server read and delete another user's file. -1 when refused. */
+static ssize_t take_shared_file(Client *c, const char *field, size_t fieldlen, void *buf, size_t max) {
+    char path[64];
+    size_t n = fieldlen < sizeof path ? fieldlen : sizeof path;
+    memcpy(path, field, n);
+    path[n - 1] = 0;
+    const char *name = shm_name(path);
+    if (!name) return -1;
+    struct stat st;
+    int fd = open_client_file(c, name, O_RDONLY, &st);
+    if (fd < 0) return -1;
+    size_t got = 0;
+    while (got < max) {
+        ssize_t r = read(fd, (char *)buf + got, max - got);
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    unlink_if_same(name, (unsigned long)st.st_dev, (unsigned long)st.st_ino);
+    return (ssize_t)got;
+}
+
+/* FM_CLIPBOARD_GET_FILE: the whole clipboard in a new file of FAIRY_SHM_DIR (created, never followed or reused: O_EXCL, O_NOFOLLOW) that the client
+ * reads and deletes. It is fairyd's own, mode 0600: the client is the same user, or root (a root fairyd serves nobody else), so no owner changes. */
+static void clip_send_file(Client *c, uint32_t serial) {
+    FeClipFile f;
+    memset(&f, 0, sizeof f);
+    char name[48];
+    int fd = -1;
+    for (int tries = 0; tries < 8 && fd < 0; tries++) {         /* a name somebody put there first is skipped, not opened */
+        snprintf(name, sizeof name, "clip-%u-%u-%lu.txt", c->id, ++c->clip_files, (unsigned long)S.now_ms);
+        fd = open(name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    }
+    if (fd < 0) return;
+    size_t off = 0;
+    while (off < S.cliplen) {
+        ssize_t w = write(fd, S.clip + off, S.cliplen - off);
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+    close(fd);
+    snprintf(f.path, sizeof f.path, "%s/%s", FAIRY_SHM_DIR, name);
+    f.len = (uint32_t)off;
+    send_msg(c, FE_CLIPBOARD_FILE, 0, serial, &f, sizeof f);
+}
+
+/* FM_SET_CURSOR_IMAGE: the image in physical pixels (enlarged or reduced, nearest neighbour, from its own scale to the screen's), kept by the window. */
+static void set_cursor_image(Client *c, Win *w, const FmCursorImage *m) {
+    if (m->w < 1 || m->h < 1 || m->w > FAIRY_CURSOR_MAX || m->h > FAIRY_CURSOR_MAX || m->scale < 1 || m->scale > 8) return;
+    size_t bytes = (size_t)m->w * (size_t)m->h * 4;
+    uint32_t *img = malloc(bytes);
+    if (!img) return;
+    ssize_t got = take_shared_file(c, m->path, sizeof m->path, img, bytes);
+    if (got != (ssize_t)bytes) { free(img); return; }
+    int pw = m->w * S.scale / m->scale, ph = m->h * S.scale / m->scale;
+    if (pw < 1) pw = 1;
+    if (ph < 1) ph = 1;
+    if (pw > 256) pw = 256;
+    if (ph > 256) ph = 256;
+    uint32_t *phys = malloc((size_t)pw * (size_t)ph * 4);
+    if (!phys) { free(img); return; }
+    for (int y = 0; y < ph; y++)
+        for (int x = 0; x < pw; x++) {
+            int sx = x * m->scale / S.scale, sy = y * m->scale / S.scale;
+            phys[(size_t)y * pw + x] = img[(size_t)(sy < m->h ? sy : m->h - 1) * m->w + (sx < m->w ? sx : m->w - 1)];
+        }
+    free(img);
+    free(w->cimg);
+    w->cimg = phys;
+    w->cimg_w = pw;
+    w->cimg_h = ph;
+    w->cimg_hx = m->hotx * S.scale / m->scale;
+    w->cimg_hy = m->hoty * S.scale / m->scale;
+    w->cimg_id = ++S.next_cimg_id;
+    w->cursor = FC_IMAGE;
+    if (S.hover == w || S.grab == w) cursor_set_for(FC_IMAGE, w);
 }
 
 /* ---------------------------------------------------------------- protocol */
@@ -227,11 +377,12 @@ static void handle_msg(Client *c, const FairyHdr *h, const uint8_t *p) {
         char path[64];
         strncpy(path, m->shm, sizeof path - 1);
         path[sizeof path - 1] = 0;
-        if (strncmp(path, FAIRY_SHM_DIR "/", strlen(FAIRY_SHM_DIR) + 1) || strstr(path, "..")) break;
         char old[64];
         strncpy(old, w->shm_path, sizeof old);
-        if (map_buffer(w, path, m->w, m->h) == 0) {
-            if (strcmp(old, path)) { unlink(old); strncpy(w->shm_path, path, sizeof w->shm_path - 1); }
+        old[sizeof old - 1] = 0;
+        unsigned long odev = w->shm_dev, oino = w->shm_ino;
+        if (map_buffer(c, w, path, m->w, m->h) == 0) {
+            if (strcmp(old, w->shm_path)) unlink_if_same(old, odev, oino);
             w->commits++;
             comp_damage(win_content(w));
         }
@@ -259,9 +410,19 @@ static void handle_msg(Client *c, const FairyHdr *h, const uint8_t *p) {
         break;
     case FM_SET_CURSOR:
         if (w && plen >= sizeof(FmCursor)) {
-            w->cursor = ((const FmCursor *)p)->shape;
-            if (S.hover == w || S.grab == w) cursor_set_shape(w->cursor);
+            unsigned shape = ((const FmCursor *)p)->shape;
+            w->cursor = shape > FC_IMAGE || (shape == FC_IMAGE && !w->cimg) ? FC_ARROW : shape;
+            if (S.hover == w || S.grab == w) cursor_set_for(w->cursor, w);
         }
+        break;
+    case FM_SET_CURSOR_IMAGE:
+        if (w && plen >= sizeof(FmCursorImage)) set_cursor_image(c, w, (const FmCursorImage *)p);
+        break;
+    case FM_BEGIN_MOVE:
+        if (w) wm_begin_drag(w, false, 0);
+        break;
+    case FM_BEGIN_RESIZE:
+        if (w && plen >= sizeof(FmResize)) wm_begin_drag(w, true, ((const FmResize *)p)->edges);
         break;
     case FM_MOVE:
         if (w && plen >= sizeof(FmMove)) {
@@ -307,21 +468,36 @@ static void handle_msg(Client *c, const FairyHdr *h, const uint8_t *p) {
     case FM_CLIPBOARD_SET:
         if (plen >= sizeof(uint32_t)) {
             uint32_t n = ((const FmClipboard *)p)->len;
-            if (n > sizeof S.clip - 1) n = sizeof S.clip - 1;
+            if (n > sizeof(((FmClipboard *)0)->data)) n = sizeof(((FmClipboard *)0)->data);
             if (n > plen - sizeof(uint32_t)) n = (uint32_t)(plen - sizeof(uint32_t));
-            memcpy(S.clip, ((const FmClipboard *)p)->data, n);
-            S.clip[n] = 0;
-            S.cliplen = n;
-            S.clip_serial++;
+            clip_store(c, ((const FmClipboard *)p)->data, n);
         }
         break;
-    case FM_CLIPBOARD_GET: {
+    case FM_CLIPBOARD_SET_FILE:
+        if (plen >= sizeof(FmClipFile)) {
+            const FmClipFile *f = (const FmClipFile *)p;
+            size_t want = f->len < FAIRY_CLIP_MAX ? f->len : FAIRY_CLIP_MAX;
+            char *buf = malloc(want + 1);
+            ssize_t got = buf ? take_shared_file(c, f->path, sizeof f->path, buf, want) : -1;
+            if (got >= 0) clip_store(c, buf, (size_t)got);
+            free(buf);
+        }
+        break;
+    case FM_CLIPBOARD_GET: {                                /* the first 1024 bytes, cut at a character: the whole text is FM_CLIPBOARD_GET_FILE's */
         FeClipboard cb;
-        cb.len = (uint32_t)S.cliplen;
-        memcpy(cb.data, S.clip, S.cliplen);
-        send_msg(c, FE_CLIPBOARD, 0, h->serial, &cb, sizeof cb.len + S.cliplen);
+        size_t n = S.cliplen < sizeof cb.data ? S.cliplen : sizeof cb.data;
+        if (n < S.cliplen) while (n > 0 && ((unsigned char)S.clip[n] & 0xC0) == 0x80) n--;
+        cb.len = (uint32_t)n;
+        if (n) memcpy(cb.data, S.clip, n);
+        send_msg(c, FE_CLIPBOARD, 0, h->serial, &cb, sizeof cb.len + n);
         break;
     }
+    case FM_CLIPBOARD_GET_FILE:
+        clip_send_file(c, h->serial);
+        break;
+    case FM_SUBSCRIBE_CLIPBOARD:
+        c->clip_subscribed = true;
+        break;
     case FM_SCREENSHOT:
         if (plen >= sizeof(FmPath)) {
             char path[sizeof(((FmPath *)0)->path)];
@@ -379,6 +555,20 @@ void server_read_client(Client *c) {
 void server_accept(void) {
     int fd = accept(S.listen_fd, NULL, NULL);
     if (fd < 0) return;
+    /* A fairyd serves its own user and root, nobody else (as the sockets of X and Wayland servers are their user's): the login screen's, which
+     * runs as root, serves root only (the greeter; the VNC server), and a resident's desktop is not shown, read (its clipboard) or drawn on by
+     * another resident. The kernel tells who connected; a stranger is closed before a word is read. */
+    struct gpeercred cr;
+    memset(&cr, 0, sizeof cr);
+    bool known = getpeercred(fd, &cr) == 0;
+    if (!known || (cr.uid != 0 && cr.uid != (uint32_t)geteuid())) {
+        if (geteuid() == 0) say("refused a client of user %d (pid %d): this server runs as root and serves root only", known ? (int)cr.uid : -1,
+                                known ? (int)cr.pid : -1);
+        else say("refused a client of user %d (pid %d): this server serves user %d and root only", known ? (int)cr.uid : -1,
+                 known ? (int)cr.pid : -1, (int)geteuid());
+        close(fd);
+        return;
+    }
     fcntl(fd, F_SETFL, O_NONBLOCK);
     Client *c = calloc(1, sizeof *c);
     if (!c) { close(fd); return; }
@@ -388,18 +578,52 @@ void server_accept(void) {
     S.clients = c;
 }
 
+/* FAIRY_SHM_DIR: a real directory, sticky (everybody makes entries, only an entry's owner removes or renames it), and fairyd's working
+ * directory from here on, so that the names clients give are looked up in it and not through the path again. A root fairyd (the login screen)
+ * wants it root's own: anything else there (a link, a file, a directory of another user, made before the login screen started) is moved aside.
+ * A resident's fairyd takes root's directory or its own, never a link or another resident's. */
+static bool shm_dir_ok(const struct stat *st, bool root) {
+    return S_ISDIR(st->st_mode) && (st->st_uid == 0 || (!root && st->st_uid == geteuid()));
+}
+
+static void shm_dir_prepare(void) {
+    bool root = geteuid() == 0;
+    struct stat st;
+    for (int attempt = 0;; attempt++) {                     /* a resident racing to put something there again only costs another round */
+        if (lstat(FAIRY_SHM_DIR, &st) == 0 && !shm_dir_ok(&st, root)) {
+            if (!root) {
+                say("%s is not a directory of root's or ours (a link, or user %d's): refusing it", FAIRY_SHM_DIR, (int)st.st_uid);
+                exit(1);
+            }
+            char aside[64];                                 /* a new name: what is moved aside replaces nothing */
+            struct stat other;
+            int k = 0;
+            do snprintf(aside, sizeof aside, "%s.moved-%d-%d", FAIRY_SHM_DIR, (int)getpid(), k++);
+            while (lstat(aside, &other) == 0 && k < 100);
+            if (rename(FAIRY_SHM_DIR, aside) < 0) { say("cannot move %s aside: %s", FAIRY_SHM_DIR, strerror(errno)); exit(1); }
+            say("%s was a %s of user %d: moved aside to %s", FAIRY_SHM_DIR, S_ISLNK(st.st_mode) ? "link" : S_ISDIR(st.st_mode) ? "directory" : "file",
+                (int)st.st_uid, aside);
+        }
+        if (mkdir(FAIRY_SHM_DIR, 01777) < 0 && errno != EEXIST) { say("cannot make %s: %s", FAIRY_SHM_DIR, strerror(errno)); exit(1); }
+        if (lstat(FAIRY_SHM_DIR, &st) == 0 && shm_dir_ok(&st, root)) break;
+        if (!root || attempt >= 4) { say("%s is not a safe directory", FAIRY_SHM_DIR); exit(1); }
+    }
+    if (chdir(FAIRY_SHM_DIR) < 0) { say("cannot enter %s: %s", FAIRY_SHM_DIR, strerror(errno)); exit(1); }
+    struct stat here;                                       /* the directory checked is the one entered (nobody swapped it in between) */
+    if (stat(".", &here) < 0 || here.st_dev != st.st_dev || here.st_ino != st.st_ino) { say("%s changed under us", FAIRY_SHM_DIR); exit(1); }
+    if (here.st_uid == geteuid() && (here.st_mode & 07777) != 01777) chmod(".", 01777);   /* ours: sticky and open to all (mkdir may drop the bit) */
+}
+
 void server_init(void) {
     S.next_win = 1;
     umask(0);                                               /* the login screen runs as root, the desktop as a resident: both must reach the directory */
-    mkdir(FAIRY_SHM_DIR, 0777);
-    DIR *d = opendir(FAIRY_SHM_DIR);                        /* clean up after a crashed server */
+    shm_dir_prepare();
+    DIR *d = opendir(".");                                  /* clean up after a crashed server (in a sticky directory: what is ours, or all as root) */
     if (d) {
         struct dirent *e;
         while ((e = readdir(d))) {
             if (e->d_name[0] == '.') continue;
-            char path[128];
-            snprintf(path, sizeof path, "%s/%s", FAIRY_SHM_DIR, e->d_name);
-            unlink(path);
+            unlink(e->d_name);
         }
         closedir(d);
     }
@@ -408,7 +632,7 @@ void server_init(void) {
     memset(&sa, 0, sizeof sa);
     sa.sun_family = AF_UNIX;
     strcpy(sa.sun_path, FAIRY_SOCKET);
-    unlink(FAIRY_SOCKET);
+    unlink("fairyd.sock");
     if (bind(fd, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(fd, 16) < 0) {
         fprintf(stderr, "fairyd: cannot listen on %s: %s\n", FAIRY_SOCKET, strerror(errno));
         exit(1);

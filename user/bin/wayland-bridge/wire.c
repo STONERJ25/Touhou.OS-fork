@@ -17,7 +17,38 @@
 
 static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 
-Obj *obj_get(Client *c, uint32_t id) { return id && id < c->cap ? c->objs[id] : NULL; }
+Obj *obj_get(Client *c, uint32_t id) {
+    if (id >= SERVER_ID0) return id - SERVER_ID0 < c->scap ? c->sobjs[id - SERVER_ID0] : NULL;
+    return id && id < c->cap ? c->objs[id] : NULL;
+}
+
+/* An object the bridge makes (wl_data_device.data_offer): ids from SERVER_ID0, a free one used again once the client destroyed the last holder.
+ * No delete_id is sent for these: the client's destructor request is the end of them. */
+Obj *obj_new_server(Client *c, const Iface *iface, uint32_t version, Handler h, void *data, void (*destroy)(Client *, Obj *)) {
+    uint32_t i = 0;
+    while (i < c->scap && c->sobjs[i]) i++;
+    if (i == c->scap) {
+        if (c->scap >= 4096) { post_error(c, 1, WL_DISPLAY_NO_MEMORY, "too many objects of the compositor's"); return NULL; }
+        uint32_t ncap = c->scap ? c->scap * 2 : 16;
+        Obj **n = realloc(c->sobjs, ncap * sizeof *n);
+        if (!n) { post_error(c, 1, WL_DISPLAY_NO_MEMORY, "out of memory"); return NULL; }
+        memset(n + c->scap, 0, (ncap - c->scap) * sizeof *n);
+        c->sobjs = n;
+        c->scap = ncap;
+    }
+    Obj *o = calloc(1, sizeof *o);
+    if (!o) { post_error(c, 1, WL_DISPLAY_NO_MEMORY, "out of memory"); return NULL; }
+    o->id = SERVER_ID0 + i;
+    o->version = version;
+    o->iface = iface;
+    o->handle = h;
+    o->data = data;
+    o->destroy = destroy;
+    o->serial = ++B.obj_serial;
+    c->sobjs[i] = o;
+    c->nobjs++;
+    return o;
+}
 
 static bool new_id_ok(Client *c, uint32_t id) {
     if (id == 0 || id >= SERVER_ID0 || id >= OBJ_ID_MAX) return false;
@@ -53,7 +84,8 @@ Obj *obj_new(Client *c, uint32_t id, const Iface *iface, uint32_t version, Handl
 void obj_destroy(Client *c, Obj *o) {
     uint32_t id = o->id;
     if (o->destroy) o->destroy(c, o);
-    if (id < c->cap && c->objs[id] == o) c->objs[id] = NULL;
+    if (id >= SERVER_ID0) { if (id - SERVER_ID0 < c->scap && c->sobjs[id - SERVER_ID0] == o) c->sobjs[id - SERVER_ID0] = NULL; }
+    else if (id < c->cap && c->objs[id] == o) c->objs[id] = NULL;
     free(o);
     c->nobjs--;
     if (!c->dead && id < SERVER_ID0) wl_send(c, 1, 1, "u", id);   /* wl_display.delete_id: the client may use the id again */
@@ -387,6 +419,7 @@ void client_free(Client *c) {
     c->dead = true;
     /* Roles before surfaces before buffers before pools: the order of the ids is mostly that already, and every destroy function copes with
      * the others being gone. Higher ids were made later, so going down undoes children before parents. */
+    for (uint32_t i = c->scap; i-- > 0;) if (c->sobjs[i]) obj_destroy(c, c->sobjs[i]);
     for (uint32_t id = c->cap; id-- > 1;) {
         Obj *o = c->objs[id];
         if (o) obj_destroy(c, o);
@@ -395,6 +428,7 @@ void client_free(Client *c) {
     for (int i = 0; i < c->nofds; i++) close(c->ofds[i]);
     if (c->fd >= 0) close(c->fd);
     free(c->objs);
+    free(c->sobjs);
     free(c->out);
     free(c);
 }

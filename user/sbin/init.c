@@ -111,8 +111,18 @@ static void base_environment(const char *user, const char *home, const char *she
     setenv("TERM", "xterm", 1);
 }
 
+/* A desktop's window server listens on /tmp/fairy/fairyd.sock. The directory is sticky (docs/DESKTOP.md, "Who may talk to fairyd"), so a resident's server
+ * cannot remove a name another user left there: the socket of a login screen whose server was killed, or one a resident planted between sessions, and the
+ * next desktop would not start. init, as root, removes it before a session or the login screen starts, and only inside root's own directory (a resident
+ * cannot rename root's entry in the sticky /tmp, so the check holds until the unlink). */
+static void clear_fairy_socket(void) {
+    struct stat st;
+    if (lstat("/tmp/fairy", &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == 0) unlink("/tmp/fairy/fairyd.sock");
+}
+
 /* Starts the shell, or the desktop session, as the resident on the console. */
 static pid_t spawn_session(const Account *a, bool desktop) {
+    if (desktop) clear_fairy_socket();
     pid_t pid = fork();
     if (pid != 0) return pid;
     setpgid(0, 0);
@@ -153,6 +163,7 @@ static pid_t spawn_text_login(void) {
 static pid_t spawn_greeter(int *read_end) {
     int fds[2];
     if (pipe(fds) < 0) return -1;
+    clear_fairy_socket();
     pid_t pid = fork();
     if (pid == 0) {
         close(fds[0]);

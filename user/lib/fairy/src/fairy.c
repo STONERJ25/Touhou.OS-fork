@@ -11,6 +11,7 @@
 #include <sys/un.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <pwd.h>
 
 #define QUEUE_LEN 256
 
@@ -22,6 +23,7 @@ struct FairyWindow {
     uint32_t *px;
     size_t map_len;
     int ox, oy, ow, oh;                     /* outer geometry as last reported */
+    int decor_l, decor_t, decor_r, decor_b; /* the frame around the content (FeCreated) */
     unsigned state;
     unsigned flags;
     void *user;
@@ -44,6 +46,9 @@ struct FairyDisplay {
     int q_head, q_tail;
     bool dead;
     int pid;
+    bool clipfile_ready;                    /* FE_CLIPBOARD_FILE arrived (fairy_clipboard_fetch waits for it) */
+    uint32_t clipfile_len;
+    char clipfile_path[64];
 };
 
 /* ---------------------------------------------------------------- low level */
@@ -100,6 +105,7 @@ static int dispatch(FairyDisplay *d, const FairyHdr *h, const uint8_t *payload, 
             w->id = h->win;                                 /* the server's real window id replaces the provisional one */
             w->created = true;
             w->ox = m->outer_x; w->oy = m->outer_y; w->ow = m->outer_w; w->oh = m->outer_h;
+            w->decor_l = (int)m->decor_l; w->decor_t = (int)m->decor_t; w->decor_r = (int)m->decor_r; w->decor_b = (int)m->decor_b;
             if ((m->content_w != w->w || m->content_h != w->h) && m->content_w > 0 && m->content_h > 0) {
                 ev.type = FEV_CONFIGURE; ev.window = w;
                 ev.u.configure = (FeConfigure){ m->content_w, m->content_h, w->state, 1 };
@@ -153,6 +159,23 @@ static int dispatch(FairyDisplay *d, const FairyHdr *h, const uint8_t *payload, 
         ev.type = FEV_HOTKEY; ev.u.hotkey = *(const FeHotkey *)payload;
         push_event(d, &ev);
         break;
+    case FE_CLIPBOARD_FILE:
+        if (h->size - sizeof *h >= sizeof(FeClipFile)) {
+            const FeClipFile *m = (const FeClipFile *)payload;
+            d->clipfile_len = m->len;
+            memcpy(d->clipfile_path, m->path, sizeof d->clipfile_path);
+            d->clipfile_path[sizeof d->clipfile_path - 1] = 0;
+            d->clipfile_ready = true;
+        }
+        break;
+    case FE_CLIPBOARD_CHANGED:
+        if (h->size - sizeof *h >= sizeof(FeClipChanged)) {
+            const FeClipChanged *m = (const FeClipChanged *)payload;
+            ev.type = FEV_CLIPBOARD_CHANGED;
+            ev.u.clipchange = (FairyClipChange){ m->len, m->setter == d->client_id };
+            push_event(d, &ev);
+        }
+        break;
     default:
         break;
     }
@@ -196,14 +219,49 @@ static int pump(FairyDisplay *d, int timeout_ms, FairyWindow **created_out) {
 
 /* ---------------------------------------------------------------- connection */
 
+/* The server at the other end of fd (the process that listens: the kernel tells a client before the server accepted): root's, our own user's or,
+ * for a root program started with sudo from a resident's desktop, that resident's. Anybody else's is a server some user made to catch other
+ * users' programs: a socket left in /tmp/fairy before the real server started (the login screen's programs start when a name is there). */
+static bool server_trusted(int fd, uint32_t *uid) {
+    struct gpeercred cr;
+    if (getpeercred(fd, &cr) < 0) return false;
+    *uid = cr.uid;
+    if (cr.uid == 0 || cr.uid == (uint32_t)geteuid()) return true;
+    const char *by = geteuid() == 0 ? getenv("SUDO_USER") : NULL;
+    struct passwd *pw = by && by[0] ? getpwnam(by) : NULL;
+    return pw && (uint32_t)pw->pw_uid == cr.uid;
+}
+
 FairyDisplay *fairy_connect(const char *app_name) {
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return NULL;
     struct sockaddr_un sa;
     memset(&sa, 0, sizeof sa);
     sa.sun_family = AF_UNIX;
     strcpy(sa.sun_path, FAIRY_SOCKET);
-    if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0) { close(fd); return NULL; }
+    int fd = -1;
+    bool seen = false;                                          /* something was at the name */
+    uint32_t stranger = (uint32_t)-1;
+    for (int attempt = 0;; attempt++) {
+        fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) return NULL;
+        uint32_t uid = (uint32_t)-1;
+        if (connect(fd, (struct sockaddr *)&sa, sizeof sa) == 0) {
+            if (server_trusted(fd, &uid)) break;
+            seen = true;                                        /* not a word to it (not even HELLO): close and see whether the real one comes */
+            stranger = uid;
+        } else {
+            struct stat st;
+            if (lstat(FAIRY_SOCKET, &st) == 0) seen = true;
+        }
+        close(fd);
+        /* Nothing at the name: no server, as before. Something that does not answer, or a server that is not ours: the real one may be starting
+         * (it first moves aside what another user left in /tmp/fairy, and a session that saw a name there starts its programs early): 3 s. */
+        if (!seen || attempt >= 60) {
+            if (stranger != (uint32_t)-1)
+                fprintf(stderr, "libfairy: the window server at %s belongs to user %u, not to us: not using it\n", FAIRY_SOCKET, (unsigned)stranger);
+            return NULL;
+        }
+        usleep(50000);
+    }
     FairyDisplay *d = calloc(1, sizeof *d);
     if (!d) { close(fd); return NULL; }
     d->fd = fd;
@@ -242,9 +300,13 @@ static int map_buffer(FairyDisplay *d, FairyWindow *win, int w, int h, char *pat
     size_t bytes = (size_t)w * (size_t)h * 4;
     size_t maplen = (bytes + 4095) & ~(size_t)4095;
     if (!maplen) maplen = 4096;
-    mkdir(FAIRY_SHM_DIR, 0777);
-    snprintf(path_out, path_cap, "%s/%d-%d.buf", FAIRY_SHM_DIR, d->pid, d->shm_counter++);
-    int fd = open(path_out, O_RDWR | O_CREAT | O_TRUNC, 0666);
+    mkdir(FAIRY_SHM_DIR, 01777);
+    int fd = -1;
+    for (int tries = 0; tries < 16 && fd < 0; tries++) {         /* a new file, never one somebody put at the name first (a link, in a shared directory) */
+        snprintf(path_out, path_cap, "%s/%d-%d.buf", FAIRY_SHM_DIR, d->pid, d->shm_counter++);
+        fd = open(path_out, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);   /* the window's pixels: for the server (ours or root's) only */
+        if (fd < 0 && errno != EEXIST) return -1;
+    }
     if (fd < 0) return -1;
     if (ftruncate(fd, (off_t)maplen) < 0) { close(fd); unlink(path_out); return -1; }
     void *m = mmap(NULL, maplen, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -361,12 +423,89 @@ void fairy_subscribe_windows(FairyDisplay *d) { send_msg(d, FM_SUBSCRIBE, 0, NUL
 void fairy_register_shell(FairyDisplay *d) { send_msg(d, FM_REGISTER_SHELL, 0, NULL, 0); }
 void fairy_set_strut(FairyWindow *win, int edge, int size) { FmStrut s = { (uint32_t)edge, size }; send_msg(win->d, FM_SET_STRUT, win->id, &s, sizeof s); }
 
+/* A file in FAIRY_SHM_DIR with these bytes, for the server to read and delete (the larger clipboard, cursor images). 0 or -1. */
+static int write_shared_file(FairyDisplay *d, const char *ext, const void *data, size_t len, char *path, size_t cap) {
+    mkdir(FAIRY_SHM_DIR, 01777);
+    int fd = -1;
+    for (int tries = 0; tries < 16 && fd < 0; tries++) {         /* a new file of ours, never one somebody put at the name first */
+        snprintf(path, cap, "%s/%d-%d.%s", FAIRY_SHM_DIR, d->pid, d->shm_counter++, ext);
+        fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (fd < 0 && errno != EEXIST) return -1;
+    }
+    if (fd < 0) return -1;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, (const char *)data + off, len - off);
+        if (n <= 0) { close(fd); unlink(path); return -1; }
+        off += (size_t)n;
+    }
+    close(fd);
+    return 0;
+}
+
 void fairy_clipboard_set(FairyDisplay *d, const char *text, size_t len) {
+    if (len > FAIRY_CLIP_MAX) len = FAIRY_CLIP_MAX;
+    if (len > sizeof(((FmClipboard *)0)->data)) {             /* the larger clipboard: through a file, as window buffers travel */
+        FmClipFile f;
+        memset(&f, 0, sizeof f);
+        f.len = (uint32_t)len;
+        if (write_shared_file(d, "clip", text, len, f.path, sizeof f.path) == 0) { send_msg(d, FM_CLIPBOARD_SET_FILE, 0, &f, sizeof f); return; }
+        len = sizeof(((FmClipboard *)0)->data);               /* no file: what fits in a message */
+    }
     FmClipboard c;
-    if (len > sizeof c.data) len = sizeof c.data;
     c.len = (uint32_t)len;
     memcpy(c.data, text, len);
     send_msg(d, FM_CLIPBOARD_SET, 0, &c, sizeof c.len + len);
+}
+
+void fairy_clipboard_subscribe(FairyDisplay *d) { send_msg(d, FM_SUBSCRIBE_CLIPBOARD, 0, NULL, 0); }
+
+char *fairy_clipboard_fetch(FairyDisplay *d, size_t *len) {
+    if (len) *len = 0;
+    if (!d || d->dead) return NULL;
+    d->clipfile_ready = false;
+    if (!send_msg(d, FM_CLIPBOARD_GET_FILE, 0, NULL, 0)) return NULL;
+    for (int tries = 0; tries < 80 && !d->clipfile_ready; tries++)  /* up to 2 s; the events that arrive meanwhile stay queued */
+        if (pump(d, 25, NULL) < 0) return NULL;
+    if (!d->clipfile_ready) return NULL;
+    d->clipfile_ready = false;
+    const char *name = d->clipfile_path + strlen(FAIRY_SHM_DIR) + 1;     /* one plain name in the directory, as the server takes ours */
+    if (strncmp(d->clipfile_path, FAIRY_SHM_DIR "/", strlen(FAIRY_SHM_DIR) + 1) || !name[0] || strchr(name, '/') || !strcmp(name, "..")) return NULL;
+    size_t n = d->clipfile_len > FAIRY_CLIP_MAX ? FAIRY_CLIP_MAX : d->clipfile_len;
+    char *text = malloc(n + 1);
+    int fd = open(d->clipfile_path, O_RDONLY | O_NOFOLLOW);
+    struct stat st;
+    if (fd >= 0 && (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode))) { close(fd); fd = -1; }
+    size_t got = 0;
+    if (text && fd >= 0) {
+        while (got < n) {
+            ssize_t r = read(fd, text + got, n - got);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+    }
+    if (fd >= 0) close(fd);
+    unlink(d->clipfile_path);
+    if (!text) return NULL;
+    text[got] = 0;
+    if (len) *len = got;
+    return text;
+}
+
+void fairy_window_begin_move(FairyWindow *win) { send_msg(win->d, FM_BEGIN_MOVE, win->id, NULL, 0); }
+void fairy_window_begin_resize(FairyWindow *win, unsigned edges) { FmResize r = { edges }; send_msg(win->d, FM_BEGIN_RESIZE, win->id, &r, sizeof r); }
+
+int fairy_window_set_cursor_image(FairyWindow *win, const uint32_t *argb, int w, int h, int hotx, int hoty, int scale) {
+    if (w < 1 || h < 1 || w > FAIRY_CURSOR_MAX || h > FAIRY_CURSOR_MAX || scale < 1) return -1;
+    FmCursorImage m;
+    memset(&m, 0, sizeof m);
+    m.w = w; m.h = h; m.hotx = hotx; m.hoty = hoty; m.scale = scale;
+    if (write_shared_file(win->d, "cur", argb, (size_t)w * (size_t)h * 4, m.path, sizeof m.path) < 0) return -1;
+    return send_msg(win->d, FM_SET_CURSOR_IMAGE, win->id, &m, sizeof m) ? 0 : -1;
+}
+
+void fairy_window_decor(FairyWindow *win, int *l, int *t, int *r, int *b) {
+    if (l) *l = win->decor_l; if (t) *t = win->decor_t; if (r) *r = win->decor_r; if (b) *b = win->decor_b;
 }
 void fairy_clipboard_request(FairyDisplay *d) { send_msg(d, FM_CLIPBOARD_GET, 0, NULL, 0); }
 void fairy_screenshot(FairyDisplay *d, const char *path) { FmPath p; memset(&p, 0, sizeof p); strncpy(p.path, path, sizeof p.path - 1); send_msg(d, FM_SCREENSHOT, 0, &p, sizeof p); }

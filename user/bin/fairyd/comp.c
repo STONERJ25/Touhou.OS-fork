@@ -11,6 +11,9 @@
 #include <img.h>
 #include <kappa_media.h>
 #include <gensokyo.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 
 static KCanvas g_cv;
 
@@ -165,8 +168,14 @@ static void build_cursors(int scale) {
     }
 }
 
+/* FC_IMAGE: a copy of the image of the window the pointer is over (FM_SET_CURSOR_IMAGE), premultiplied ARGB in physical pixels. */
+#define CIMG_MAX 256
+static uint32_t g_cimg[CIMG_MAX * CIMG_MAX];
+static int g_cimg_w, g_cimg_h, g_cimg_hx, g_cimg_hy;
+
 /* The pointer sprite in physical pixels. */
 static Rect cursor_rect_phys(void) {
+    if (S.cursor_shape == FC_IMAGE) return (Rect){ S.ptr_x - g_cimg_hx, S.ptr_y - g_cimg_hy, g_cimg_w, g_cimg_h };
     Sprite *sp = &g_spr[S.cursor_shape <= FC_NONE ? S.cursor_shape : FC_ARROW];
     Rect r = { S.ptr_x - sp->hotx, S.ptr_y - sp->hoty, SPR, SPR };
     return r;
@@ -222,15 +231,44 @@ void cursor_set_shape(unsigned shape) {
     comp_damage_pointer(cursor_rect());
 }
 
+void cursor_set_for(unsigned shape, const Win *w) {
+    if (shape != FC_IMAGE) { cursor_set_shape(shape); return; }
+    if (!w || !w->cimg) { cursor_set_shape(FC_ARROW); return; }
+    if (S.cursor_shape == FC_IMAGE && S.cursor_img_id == w->cimg_id) return;
+    comp_damage_pointer(cursor_rect());
+    g_cimg_w = w->cimg_w < CIMG_MAX ? w->cimg_w : CIMG_MAX;
+    g_cimg_h = w->cimg_h < CIMG_MAX ? w->cimg_h : CIMG_MAX;
+    for (int y = 0; y < g_cimg_h; y++) memcpy(g_cimg + (size_t)y * CIMG_MAX, w->cimg + (size_t)y * w->cimg_w, (size_t)g_cimg_w * 4);
+    g_cimg_hx = w->cimg_hx;
+    g_cimg_hy = w->cimg_hy;
+    S.cursor_shape = FC_IMAGE;
+    S.cursor_img_id = w->cimg_id;
+    S.cursor_serial++;
+    comp_damage_pointer(cursor_rect());
+}
+
 static Rect to_phys(Rect r) { return (Rect){ r.x * S.scale, r.y * S.scale, r.w * S.scale, r.h * S.scale }; }
 
 /* Draws the pointer over one row of pixels: `row` holds the screen's pixels x0 .. x0 + w - 1 of row y (physical). */
 static void overlay_cursor_row(uint32_t *row, int y, int x0, int w) {
     if (S.cursor_shape == FC_NONE) return;
-    Sprite *sp = &g_spr[S.cursor_shape];
     Rect cr = cursor_rect_phys();
     if (y < cr.y || y >= cr.y + cr.h) return;
     int a = x0 > cr.x ? x0 : cr.x, b = x0 + w < cr.x + cr.w ? x0 + w : cr.x + cr.w;
+    if (S.cursor_shape == FC_IMAGE) {                       /* premultiplied ARGB over the screen: d = s + d * (255 - a) / 255 */
+        const uint32_t *src = g_cimg + (size_t)(y - cr.y) * CIMG_MAX;
+        for (int x = a; x < b; x++) {
+            uint32_t s = src[x - cr.x], al = s >> 24;
+            if (!al) continue;
+            uint32_t d = row[x - x0];
+            if (al == 255) { row[x - x0] = s & 0xFFFFFF; continue; }
+            uint32_t k = 255 - al;
+            uint32_t r = ((s >> 16) & 255) + ((d >> 16) & 255) * k / 255, g = ((s >> 8) & 255) + ((d >> 8) & 255) * k / 255, bl = (s & 255) + (d & 255) * k / 255;
+            row[x - x0] = (r > 255 ? 255 : r) << 16 | (g > 255 ? 255 : g) << 8 | (bl > 255 ? 255 : bl);
+        }
+        return;
+    }
+    Sprite *sp = &g_spr[S.cursor_shape];
     const uint8_t *m = sp->px + (y - cr.y) * SPR;
     for (int x = a; x < b; x++) {
         uint8_t p = m[x - cr.x];
@@ -246,6 +284,19 @@ static bool cursor_on_row(int y, int x0, int w) {
 
 int comp_cursor_sprite(uint32_t *argb, int stride, int max, int *w, int *h, int *hotx, int *hoty) {
     *w = *h = *hotx = *hoty = 0;
+    if (S.cursor_shape == FC_IMAGE) {                       /* the window's image, cut to max; the frame service's pointer has no partial alpha */
+        int cw = g_cimg_w < max ? g_cimg_w : max, ch = g_cimg_h < max ? g_cimg_h : max;
+        for (int y = 0; y < ch; y++)
+            for (int x = 0; x < cw; x++) {
+                uint32_t p = g_cimg[(size_t)y * CIMG_MAX + x];
+                argb[(size_t)y * stride + x] = (p >> 24) >= 128 ? (0xFF000000u | (p & 0xFFFFFF)) : 0;
+            }
+        *w = cw;
+        *h = ch;
+        *hotx = g_cimg_hx;
+        *hoty = g_cimg_hy;
+        return 1;
+    }
     if (S.cursor_shape >= FC_NONE || SPR > max) return 0;
     Sprite *sp = &g_spr[S.cursor_shape];
     for (int y = 0; y < SPR; y++)
@@ -635,14 +686,15 @@ static void report_stats(void) {
     if (!cy_per_us) return;
     uint64_t compose_us = g_st.compose_cy / cy_per_us, flush_us = g_st.flush_cy / cy_per_us, worst_us = g_st.worst_cy / cy_per_us;
     uint64_t mbps = flush_us ? g_st.pixels * 4 / flush_us : 0;                 /* bytes per microsecond is MB/s */
-    FILE *f = fopen("/tmp/fairyd.stat", "w");
+    char tmp[64];
+    FILE *f = own_file_begin("/tmp/fairyd.stat", 0644, tmp, sizeof tmp);
     if (!f) return;
     fprintf(f, "screen %dx%d, copy: %s, damage: %s, ui scale %d\n", S.phys_w, S.phys_h, g_copy_nt ? "nt" : "rep", g_dmg_bbox_only ? "bbox" : "list", S.scale);
     fprintf(f, "frames %llu, rectangles %llu, %llu kpixels (%llu per frame)\n", (unsigned long long)g_st.frames, (unsigned long long)g_st.rects,
             (unsigned long long)(g_st.pixels / 1000), (unsigned long long)(g_st.pixels / 1000 / g_st.frames));
     fprintf(f, "compose %llu us per frame, flush %llu us per frame (~%llu MB/s), worst frame %llu us\n", (unsigned long long)(compose_us / g_st.frames),
             (unsigned long long)(flush_us / g_st.frames), (unsigned long long)mbps, (unsigned long long)worst_us);
-    fclose(f);
+    own_file_end(f, tmp, "/tmp/fairyd.stat");
 }
 
 void comp_flush(void) {
@@ -672,10 +724,32 @@ void comp_flush(void) {
     }
 }
 
+/* A file of fairyd's own written whole in a directory others may write to (/tmp, sticky). fopen(path, "w") would follow a link a resident left
+ * at the name, or write into a file (or block on a named pipe) put there, as root at the login screen. So the bytes go to a new file of a new name
+ * (O_CREAT|O_EXCL|O_NOFOLLOW: a name that exists, a link included, is skipped), which is then renamed over path: whatever was at path is replaced,
+ * never followed, and a reader never sees half a file. own_file_begin gives the stream and the temporary name; own_file_end closes and renames. */
+FILE *own_file_begin(const char *path, mode_t mode, char *tmp, size_t cap) {
+    for (int i = 0; i < 8; i++) {
+        if ((size_t)snprintf(tmp, cap, "%s.%d-%d.part", path, (int)getpid(), i) >= cap) return NULL;
+        int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode);
+        if (fd >= 0) {
+            FILE *f = fdopen(fd, "w");
+            if (!f) { close(fd); unlink(tmp); }
+            return f;
+        }
+        if (errno != EEXIST) return NULL;
+    }
+    return NULL;
+}
+
+void own_file_end(FILE *f, const char *tmp, const char *path) {
+    if (fclose(f) == 0 && rename(tmp, path) == 0) return;
+    unlink(tmp);                                                    /* our own new file: nobody else may move it in a sticky directory */
+}
+
 static void snapshot_ppm(const char *path) {
-    char tmp[sizeof(((FmPath *)0)->path) + 8];                      /* written under another name and renamed, so the file is never seen half-done */
-    snprintf(tmp, sizeof tmp, "%s.part", path);
-    FILE *f = fopen(tmp, "w");
+    char tmp[sizeof(((FmPath *)0)->path) + 32];                     /* written under another name and renamed, so the file is never seen half-done */
+    FILE *f = own_file_begin(path, 0600, tmp, sizeof tmp);          /* the screen is the desktop's user's business */
     if (!f) return;
     fprintf(f, "P6\n%d %d\n255\n", S.phys_w, S.phys_h);
     uint8_t *row = malloc((size_t)S.phys_w * 3);
@@ -693,8 +767,7 @@ static void snapshot_ppm(const char *path) {
     }
     free(row);
     free(px);
-    if (fclose(f) == 0) rename(tmp, path);
-    else unlink(tmp);
+    own_file_end(f, tmp, path);
 }
 
 /* The screen as a libimg picture, then PNG (kind 0) or BMP. */

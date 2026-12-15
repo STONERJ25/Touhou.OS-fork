@@ -43,7 +43,9 @@ int main(int argc, char **argv) {
     if (server < 0) { perror("hakurei-session: fork"); return 1; }
     struct stat st;
     int waited = 0;
-    while (stat("/tmp/fairy/fairyd.sock", &st) < 0 && waited < 100) {          /* up to 5 s for the window server to listen */
+    /* Up to 5 s for the window server to listen: a socket of this user's at the name, not a link or another user's leftover (a name in the sticky /tmp/fairy
+     * that somebody else planted would otherwise start the shell before the server; docs/DESKTOP.md, "Who may talk to fairyd"). */
+    while (!(lstat("/tmp/fairy/fairyd.sock", &st) == 0 && (st.st_mode & S_IFMT) == S_IFSOCK && st.st_uid == geteuid()) && waited < 100) {
         int status;
         if (waitpid(server, &status, WNOHANG) == server) { fprintf(stderr, "hakurei-session: the window server did not start\n"); return 2; }
         usleep(50000);

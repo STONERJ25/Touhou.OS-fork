@@ -20,6 +20,8 @@
 #define FAIRY_VERSION  1
 #define FAIRY_MSG_MAX  4096
 #define FAIRY_MAX_LIST 24                   /* windows reported to task lists */
+#define FAIRY_CLIP_MAX (1u << 20)           /* the largest clipboard text (FM_CLIPBOARD_SET_FILE); FE_CLIPBOARD carries at most its first 1024 bytes */
+#define FAIRY_CURSOR_MAX 128                /* the largest cursor image, in image pixels a side (FM_SET_CURSOR_IMAGE) */
 
 /* ---- window flags (FM_CREATE) ---- */
 #define FW_RESIZABLE   0x0001
@@ -44,16 +46,25 @@
 #define FS_MINIMIZED   2
 
 /* ---- cursor shapes ---- */
-enum { FC_ARROW = 0, FC_TEXT, FC_HAND, FC_BUSY, FC_RESIZE_H, FC_RESIZE_V, FC_RESIZE_NWSE, FC_RESIZE_NESW, FC_MOVE, FC_CROSS, FC_NONE };
+enum { FC_ARROW = 0, FC_TEXT, FC_HAND, FC_BUSY, FC_RESIZE_H, FC_RESIZE_V, FC_RESIZE_NWSE, FC_RESIZE_NESW, FC_MOVE, FC_CROSS, FC_NONE,
+       FC_IMAGE };                          /* FC_IMAGE: the image the window gave with FM_SET_CURSOR_IMAGE */
+
+/* ---- edges of an interactive resize (FM_BEGIN_RESIZE): xdg-shell's resize_edge values ---- */
+#define FR_TOP    1
+#define FR_BOTTOM 2
+#define FR_LEFT   4
+#define FR_RIGHT  8
 
 /* ---- message types ---- */
 enum {
     FM_HELLO = 1, FM_CREATE, FM_DESTROY, FM_ATTACH, FM_COMMIT, FM_SET_TITLE, FM_SET_STATE, FM_SET_CURSOR, FM_MOVE, FM_RAISE,
     FM_ACTIVATE, FM_SUBSCRIBE, FM_SET_STRUT, FM_CLIPBOARD_SET, FM_CLIPBOARD_GET, FM_REGISTER_SHELL, FM_SET_PARENT, FM_SET_MINSIZE,
     FM_REQUEST_CLOSE, FM_SCREENSHOT, FM_QUIT_SERVER, FM_SET_ICON, FM_WARP_POINTER, FM_SET_MODE,
+    FM_BEGIN_MOVE, FM_BEGIN_RESIZE, FM_CLIPBOARD_SET_FILE, FM_CLIPBOARD_GET_FILE, FM_SUBSCRIBE_CLIPBOARD, FM_SET_CURSOR_IMAGE,
 };
 enum {
     FE_WELCOME = 100, FE_CREATED, FE_CONFIGURE, FE_KEY, FE_POINTER, FE_FOCUS, FE_CLOSE, FE_WINDOWS, FE_CLIPBOARD, FE_HOTKEY, FE_ERROR,
+    FE_CLIPBOARD_FILE, FE_CLIPBOARD_CHANGED,
 };
 
 #pragma pack(push, 1)
@@ -80,6 +91,12 @@ typedef struct { uint32_t len; char data[1024]; } FmClipboard;
 typedef struct { char path[256]; } FmPath;                                  /* FM_SCREENSHOT: write the picture there (.png, .bmp or .ppm; "" = the defaults) */
 typedef struct { int32_t x, y; } FmWarp;
 typedef struct { int32_t w, h; } FmMode;
+typedef struct { uint32_t edges; } FmResize;                                /* FM_BEGIN_RESIZE: FR_* edges; FM_BEGIN_MOVE has no payload. Both only while a
+                                                                               button is held on the window: the server drags it as its frame would */
+typedef struct { uint32_t len; char path[64]; } FmClipFile;                 /* FM_CLIPBOARD_SET_FILE: the text is the file (in FAIRY_SHM_DIR), which the
+                                                                               server reads, at most FAIRY_CLIP_MAX bytes, and deletes */
+typedef struct { int32_t w, h, hotx, hoty, scale; char path[64]; } FmCursorImage;   /* w x h premultiplied 0xAARRGGBB pixels in the file (deleted
+                                                                               by the server), the hot spot in image pixels, scale: image pixels per logical pixel */
 
 /* server -> client */
 typedef struct { uint32_t version; uint32_t client_id; int32_t screen_w, screen_h; int32_t work_x, work_y, work_w, work_h; int32_t scale; } FeWelcome;   /* sizes in logical pixels; scale: physical pixels per logical pixel */
@@ -97,6 +114,9 @@ typedef struct { uint32_t len; char data[1024]; } FeClipboard;
 enum { FH_LAUNCHER = 1, FH_TERMINAL, FH_TASKS, FH_LOCK, FH_SCREENSHOT, FH_DESKTOP, FH_RUN, FH_POWER };
 typedef struct { uint32_t which; } FeHotkey;
 typedef struct { int32_t code; char text[64]; } FeError;
+typedef struct { uint32_t len; char path[64]; } FeClipFile;                 /* FE_CLIPBOARD_FILE: the whole clipboard, answer to FM_CLIPBOARD_GET_FILE (the
+                                                                               client reads and deletes the file) */
+typedef struct { uint32_t len; uint32_t setter; } FeClipChanged;            /* FE_CLIPBOARD_CHANGED, to FM_SUBSCRIBE_CLIPBOARD's clients: who set it */
 #pragma pack(pop)
 
 /* ---------------------------------------------------------------- client library */
@@ -106,7 +126,10 @@ typedef struct FairyWindow FairyWindow;
 
 typedef enum {
     FEV_NONE = 0, FEV_KEY, FEV_POINTER, FEV_FOCUS, FEV_CONFIGURE, FEV_CLOSE, FEV_WINDOWS, FEV_CLIPBOARD, FEV_HOTKEY, FEV_DISCONNECTED,
+    FEV_CLIPBOARD_CHANGED,                  /* u.clipchange: somebody set the clipboard (fairy_clipboard_subscribe); fairy_clipboard_fetch reads it */
 } FairyEventType;
+
+typedef struct { uint32_t len; uint32_t mine; } FairyClipChange;            /* mine: this connection set it */
 
 typedef struct FairyEvent {
     FairyEventType type;
@@ -119,6 +142,7 @@ typedef struct FairyEvent {
         FeWindows windows;
         FeClipboard clipboard;
         FeHotkey hotkey;
+        FairyClipChange clipchange;
     } u;
 } FairyEvent;
 
@@ -159,8 +183,17 @@ FairyWindow  *fairy_window_by_id(FairyDisplay *d, uint32_t id);
 void          fairy_subscribe_windows(FairyDisplay *d);             /* receive FEV_WINDOWS whenever the window list changes */
 void          fairy_register_shell(FairyDisplay *d);                /* receive FEV_HOTKEY for launcher/terminal/lock chords */
 void          fairy_set_strut(FairyWindow *win, int edge, int size);
-void          fairy_clipboard_set(FairyDisplay *d, const char *text, size_t len);
-void          fairy_clipboard_request(FairyDisplay *d);             /* answer arrives as FEV_CLIPBOARD */
+void          fairy_clipboard_set(FairyDisplay *d, const char *text, size_t len);   /* up to FAIRY_CLIP_MAX bytes: more than 1024 travel in a file */
+void          fairy_clipboard_request(FairyDisplay *d);             /* answer arrives as FEV_CLIPBOARD (its first 1024 bytes, cut at a character) */
+void          fairy_clipboard_subscribe(FairyDisplay *d);           /* FEV_CLIPBOARD_CHANGED whenever a client sets the clipboard */
+char         *fairy_clipboard_fetch(FairyDisplay *d, size_t *len);  /* the whole clipboard, malloc'd and zero-terminated (free it); NULL if the
+                                                                       server did not answer. Waits for the answer; other events stay queued */
+void          fairy_window_begin_move(FairyWindow *win);            /* while a button is held on the window: the server moves it with the pointer */
+void          fairy_window_begin_resize(FairyWindow *win, unsigned edges);   /* the same for a resize by the FR_* edges */
+int           fairy_window_set_cursor_image(FairyWindow *win, const uint32_t *argb, int w, int h, int hotx, int hoty, int scale);
+                                                                    /* the pointer over this window: premultiplied ARGB, w, h <= FAIRY_CURSOR_MAX,
+                                                                       scale = image pixels per logical pixel; 0, or -1 if it could not be sent */
+void          fairy_window_decor(FairyWindow *win, int *l, int *t, int *r, int *b);   /* the frame's sizes around the content (0 without one) */
 void          fairy_screenshot(FairyDisplay *d, const char *path);  /* by extension: .png (written in the background), .bmp, else PPM; "" = /tmp/screenshot.ppm plus a PNG in ~/Pictures */
 void          fairy_quit_server(FairyDisplay *d);
 void          fairy_warp_pointer(FairyDisplay *d, int x, int y);

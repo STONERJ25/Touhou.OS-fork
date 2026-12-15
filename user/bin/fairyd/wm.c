@@ -339,17 +339,48 @@ static void drag_update(int px, int py) {
     if (z == Z_W || z == Z_NW || z == Z_SW) { nx += dx; nw -= dx; }
     if (z == Z_S || z == Z_SE || z == Z_SW) nh += dy;
     if (z == Z_N || z == Z_NE || z == Z_NW) { ny += dy; nh -= dy; }
-    int minw = (w->minw > 0 ? w->minw : 120) + 2 * BORDER, minh = (w->minh > 0 ? w->minh : 40) + DECOR_T + BORDER;
+    Rect o0 = win_outer(w);                             /* what the frame adds (nothing for a window without one: FM_BEGIN_RESIZE) */
+    int fw = o0.w - w->cw, fh = o0.h - w->ch;
+    int minw = (w->minw > 0 ? w->minw : 120) + fw, minh = (w->minh > 0 ? w->minh : 40) + fh;
     if (nw < minw) { if (z == Z_W || z == Z_NW || z == Z_SW) nx -= minw - nw; nw = minw; }
     if (nh < minh) { if (z == Z_N || z == Z_NE || z == Z_NW) ny -= minh - nh; nh = minh; }
     if (ny < 0) { nh += ny; ny = 0; }
-    int cw = nw - 2 * BORDER, ch = nh - DECOR_T - BORDER;
+    int cw = nw - fw, ch = nh - fh;
     if (cw != w->cw || ch != w->ch || nx != w->x || ny != w->y) win_set_geometry(w, nx, ny, cw, ch);
 }
 
 static void end_drag(void) {
     S.drag_mode = 0;
     S.drag_win = NULL;
+}
+
+/* FM_BEGIN_MOVE / FM_BEGIN_RESIZE: a client that draws its own title bar (no frame from us) asks for the drag its frame would have started. Only
+ * while the left button is held on that window (its press went to it), only in the normal state; the window hears the pointer leave, and the drag
+ * ends at the release as a frame's does. */
+void wm_begin_drag(Win *w, bool resize, unsigned edges) {
+    if (S.drag_mode || !(S.buttons & 1) || S.grab != w || !w->visible || w->state != FS_NORMAL) return;
+    if (resize && (!(w->flags & FW_RESIZABLE) || (w->flags & FW_DIALOG))) return;
+    static const int zone_of[16] = { [FR_TOP] = Z_N, [FR_BOTTOM] = Z_S, [FR_LEFT] = Z_W, [FR_RIGHT] = Z_E, [FR_TOP | FR_LEFT] = Z_NW,
+                                     [FR_TOP | FR_RIGHT] = Z_NE, [FR_BOTTOM | FR_LEFT] = Z_SW, [FR_BOTTOM | FR_RIGHT] = Z_SE };
+    int zone = resize ? zone_of[edges & 15] : 0;
+    if (resize && !zone) return;
+    send_pointer(w, FP_LEAVE, 0, S.cursor_x, S.cursor_y, 0);
+    S.grab = NULL;
+    S.hover = NULL;
+    S.drag_win = w;
+    if (!resize) {
+        S.drag_mode = 1;
+        S.drag_ox = S.cursor_x - w->x;
+        S.drag_oy = S.cursor_y - w->y;
+        cursor_set_shape(FC_MOVE);
+    } else {
+        S.drag_mode = 2;
+        S.drag_zone = zone;
+        S.drag_start = win_outer(w);
+        S.drag_px = S.cursor_x;
+        S.drag_py = S.cursor_y;
+        cursor_set_shape(cursor_for_zone(zone));
+    }
 }
 
 void wm_pointer_event(int x, int y, uint8_t buttons_now, int changed, bool pressed, int wheel) {
@@ -371,7 +402,7 @@ void wm_pointer_event(int x, int y, uint8_t buttons_now, int changed, bool press
     }
     unsigned shape = target && zone == Z_CONTENT ? target->cursor : cursor_for_zone(zone);
     if (S.grab && target == S.grab) shape = target->cursor;
-    cursor_set_shape(shape);
+    cursor_set_for(shape, target);
 
     if (changed && pressed) {
         wm_close_popups(target);
@@ -481,6 +512,7 @@ static void spawn(const char *path) {
     pid_t pid = fork();
     if (pid == 0) {
         setsid();
+        if (chdir(getenv("HOME") ? getenv("HOME") : "/") < 0 && chdir("/") < 0) _exit(127);   /* not fairyd's own directory, /tmp/fairy */
         execl(path, path, (char *)NULL);
         _exit(127);
     }

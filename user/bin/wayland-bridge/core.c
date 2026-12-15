@@ -20,7 +20,6 @@
 enum { WL_SHM_INVALID_FORMAT = 0, WL_SHM_INVALID_STRIDE = 1, WL_SHM_INVALID_FD = 2 };
 enum { WL_SURFACE_INVALID_SCALE = 0, WL_SURFACE_INVALID_TRANSFORM = 1, WL_SURFACE_INVALID_SIZE = 2, WL_SURFACE_INVALID_OFFSET = 3 };
 
-static void noop_handle(Client *c, Obj *o, int op, Arg *a) { (void)c; (void)o; (void)op; (void)a; }
 
 /* ---------------------------------------------------------------- globals */
 
@@ -38,6 +37,10 @@ static const struct { const Iface *iface; uint32_t version; void (*bind)(Client 
     { &if_xdg_wm_base, 6, xdg_wm_base_bind },
     { &if_zxdg_decoration_manager_v1, 1, decoration_manager_bind },
     { &if_org_kde_kwin_server_decoration_manager, 1, kde_decoration_manager_bind },
+    { &if_wl_subcompositor, 1, subcompositor_bind },
+    { &if_wp_cursor_shape_manager_v1, 1, cursor_shape_manager_bind },
+    { &if_zxdg_output_manager_v1, 3, xdg_output_manager_bind },
+    { &if_xdg_activation_v1, 1, xdg_activation_bind },
 };
 #define NGLOBALS ((uint32_t)(sizeof GLOBALS / sizeof GLOBALS[0]))
 
@@ -192,11 +195,54 @@ void shm_bind(Client *c, Obj *o) {
     wl_send(c, o->id, 0, "u", 1u);                               /* XRGB8888: Fairies' own layout */
 }
 
-/* ---------------------------------------------------------------- wl_region (accepted; W1 does not use input or opaque regions) */
+/* ---------------------------------------------------------------- zxdg_output_v1: the output's place and size in logical pixels */
+
+static void xdg_output_manager_handle(Client *c, Obj *o, int op, Arg *a) {
+    if (op == 0) { obj_destroy(c, o); return; }
+    Obj *out = arg_obj(c, a[1].u, &if_wl_output, false);        /* get_xdg_output(id, output) */
+    if (!out) return;
+    Obj *x = obj_new(c, a[0].u, &if_zxdg_output_v1, o->version, destroy_on_0, NULL, NULL);
+    if (!x) return;
+    wl_send(c, x->id, 0, "ii", 0, 0);                            /* logical_position */
+    wl_send(c, x->id, 1, "ii", B.screen_w, B.screen_h);          /* logical_size */
+    if (x->version >= 2) {
+        wl_send(c, x->id, 3, "s", "FAIRIES-1");
+        wl_send(c, x->id, 4, "s", "the Fairies screen");
+    }
+    if (x->version >= 3) { if (out->version >= 2) wl_send(c, out->id, 2, ""); }   /* from version 3 on, wl_output.done ends the group */
+    else wl_send(c, x->id, 2, "");
+}
+
+void xdg_output_manager_bind(Client *c, Obj *o) { (void)c; o->handle = xdg_output_manager_handle; }
+
+/* ---------------------------------------------------------------- wl_region: the bounding box of the rectangles added (input regions find the
+ * subsurface under the pointer; subtracting is not followed) */
+
+typedef struct { Rect box; bool any; } Region;
 
 static void region_handle(Client *c, Obj *o, int op, Arg *a) {
-    (void)a;
-    if (op == 0) obj_destroy(c, o);
+    Region *r = o->data;
+    if (op == 0) { obj_destroy(c, o); return; }
+    if (op == 1 && a[2].i > 0 && a[3].i > 0) {
+        Rect n = { a[0].i, a[1].i, a[2].i, a[3].i };
+        if (!r->any) r->box = n;
+        else {
+            int x0 = r->box.x < n.x ? r->box.x : n.x, y0 = r->box.y < n.y ? r->box.y : n.y;
+            int x1 = r->box.x + r->box.w > n.x + n.w ? r->box.x + r->box.w : n.x + n.w, y1 = r->box.y + r->box.h > n.y + n.h ? r->box.y + r->box.h : n.y + n.h;
+            r->box = (Rect){ x0, y0, x1 - x0, y1 - y0 };
+        }
+        r->any = true;
+    }
+}
+
+static void region_destroy(Client *c, Obj *o) { (void)c; free(o->data); }
+
+/* ---------------------------------------------------------------- buffers as pixels */
+
+void buffer_read_row(const Buffer *b, int y, int x0, int n, uint32_t *out) {
+    const uint8_t *row = b->pool->map + b->offset + (size_t)y * (size_t)b->stride + (size_t)x0 * 4;
+    memcpy(out, row, (size_t)n * 4);
+    if (b->format == 1) for (int i = 0; i < n; i++) out[i] |= 0xFF000000u;   /* XRGB8888: opaque */
 }
 
 /* ---------------------------------------------------------------- wl_surface */
@@ -248,6 +294,8 @@ static void surface_destroy(Client *c, Obj *o) {
     Surface *s = o->data;
     seat_forget_surface(s);
     if (s->xs) { xdg_surface_orphan(s->xs); s->xs = NULL; }
+    sub_surface_gone(s);
+    free(s->store);
     drop_callbacks(c, s->p_cbs, s->p_ncbs);
     drop_callbacks(c, s->cbs, s->ncbs);
     free(s->p_cbs);
@@ -305,7 +353,14 @@ static void surface_commit(Client *c, Surface *s) {
         if (!push_id(&s->cbs, &s->ncbs, &s->capcbs, s->p_cbs[i])) { post_error(c, 1, WL_DISPLAY_NO_MEMORY, "out of memory"); return; }
     s->p_ncbs = 0;
     if (s->ncbs) B.frames_waiting = true;
-    if (s->xs) xdg_surface_commit(s->xs, attached, b, d, any);
+    if (s->p_input_set) { s->input_set = s->p_input.w >= 0; s->input = s->p_input; s->p_input_set = false; }
+    if (s->nstack > 1) sub_parent_committed(s);                 /* its subsurfaces' positions and their cached pixels apply now */
+    if (s->cursor) { if (attached) seat_cursor_committed(s, b); }
+    else if (s->sub) sub_commit(s, attached ? b : NULL);
+    else if (s->xs) {
+        xdg_surface_commit(s->xs, attached, b, d, any);
+        if (!attached && s->nstack > 1) xdg_show_composite(s->xs);
+    }
     if (bo && !c->dead && obj_get(c, bo->id) == bo) wl_send(c, bo->id, 0, "");   /* wl_buffer.release: its pixels are copied (or not needed) */
 }
 
@@ -334,9 +389,16 @@ static void surface_handle(Client *c, Obj *o, int op, Arg *a) {
         if (cb && !push_id(&s->p_cbs, &s->p_ncbs, &s->p_capcbs, cb->id)) post_error(c, 1, WL_DISPLAY_NO_MEMORY, "out of memory");
         break;
     }
-    case 4: case 5:                                              /* set_opaque_region, set_input_region */
-        if (a[0].u) arg_obj(c, a[0].u, &if_wl_region, false);
+    case 4: case 5: {                                            /* set_opaque_region, set_input_region */
+        Obj *ro = a[0].u ? arg_obj(c, a[0].u, &if_wl_region, false) : NULL;
+        if (a[0].u && !ro) return;
+        if (op == 5) {
+            Region *r = ro ? ro->data : NULL;
+            s->p_input = r && r->any ? r->box : r ? (Rect){ 0, 0, 0, 0 } : (Rect){ 0, 0, -1, -1 };   /* w < 0: the whole surface */
+            s->p_input_set = true;
+        }
         break;
+    }
     case 6: surface_commit(c, s); break;
     case 7:
         if (a[0].i < 0 || a[0].i > 7) post_error(c, o->id, WL_SURFACE_INVALID_TRANSFORM, "transform %d", a[0].i);
@@ -364,6 +426,8 @@ static void compositor_handle(Client *c, Obj *o, int op, Arg *a) {
         s->obj = obj_new(c, a[0].u, &if_wl_surface, o->version, surface_handle, s, surface_destroy);
         if (!s->obj) free(s);
     } else if (op == 1) {
-        obj_new(c, a[0].u, &if_wl_region, 1, region_handle, NULL, NULL);
+        Region *r = calloc(1, sizeof *r);
+        if (!r) { post_error(c, 1, WL_DISPLAY_NO_MEMORY, "out of memory"); return; }
+        if (!obj_new(c, a[0].u, &if_wl_region, 1, region_handle, r, region_destroy)) free(r);
     }
 }

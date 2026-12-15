@@ -19,8 +19,9 @@ sys.path.insert(0, str(REPO / "tools"))
 PROGRAM = re.compile(r'"/(bin|sbin|usr/bin|usr/sbin|usr/lib|usr/share)/')
 OWN_SETTING = re.compile(r'"/etc/(profile|sudoers|timezone|network\.conf|update\.conf|update/|ssh/|ssh_host|ssl/|hakurei/|vnc\.passwd)')
 # Files that name the conventional paths on purpose: the header of system paths (the two fallbacks for scripts), the migration of a passwd kept before
-# the move, and the Linux root (a distribution's /bin, phase 1B's business).
-ALLOWED = {"shared/syspaths.h", "user/libc/src/etcstore.c", "user/bin/kappabox/linux.c"}
+# the move, and the Linux root (a distribution's /bin, phase 1B's business); the desktop session, which looks for the distribution's Wayland library
+# before it starts the bridge (docs/WAYLAND.md, "State: W1": no client to serve without it).
+ALLOWED = {"shared/syspaths.h", "user/libc/src/etcstore.c", "user/bin/kappabox/linux.c", "user/bin/hakurei-session/main.c"}
 ALLOWED_DIRS = ("kernel/linux/", "user/linuxtest/")
 # A string literal that starts with one of TouhouOS's own places. The kernel and libgap take those from shared/syspaths.h (2026-12-01); etcstore.c
 # follows when its owner of that round is done with it, the programs in a later round.

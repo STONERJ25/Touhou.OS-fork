@@ -63,17 +63,24 @@ static void fire_frames(void) {
 
 static void fairy_event(const FairyEvent *ev) {
     if (ev->type == FEV_WINDOWS) { toplevel_window_list(&ev->u.windows); return; }
-    Toplevel *tl = ev->window ? fairy_window_user(ev->window) : NULL;
-    if (!tl) return;
+    if (ev->type == FEV_CLIPBOARD_CHANGED) { if (!ev->u.clipchange.mine) data_native_changed(); return; }
+    XdgSurface *xs = ev->window ? fairy_window_user(ev->window) : NULL;
+    if (!xs) return;
+    Toplevel *tl = xs->role == 1 ? xs->tl : NULL;
+    Popup *pp = xs->role == 2 ? xs->pp : NULL;
     switch (ev->type) {
-    case FEV_CONFIGURE: toplevel_fairy_configure(tl, &ev->u.configure); break;
-    case FEV_CLOSE: toplevel_fairy_close(tl); break;
+    case FEV_CONFIGURE: if (tl) toplevel_fairy_configure(tl, &ev->u.configure); break;
+    case FEV_CLOSE:
+        if (tl) toplevel_fairy_close(tl);
+        else if (pp) popup_fairy_close(pp);
+        break;
     case FEV_FOCUS:
+        if (!tl) break;
         toplevel_fairy_focus(tl, ev->u.focus.gained != 0);
         seat_focus(tl, ev->u.focus.gained != 0);
         break;
-    case FEV_KEY: seat_key(tl, &ev->u.key); break;
-    case FEV_POINTER: seat_pointer(tl, &ev->u.pointer); break;
+    case FEV_KEY: if (tl) seat_key(tl, &ev->u.key); break;
+    case FEV_POINTER: seat_pointer(xs, &ev->u.pointer); break;
     default: break;
     }
 }
@@ -144,6 +151,7 @@ int main(int argc, char **argv) {
     fairy_screen_size(B.fd, &B.screen_w, &B.screen_h);
     fairy_work_area(B.fd, &B.work_x, &B.work_y, &B.work_w, &B.work_h);
     fairy_subscribe_windows(B.fd);                               /* where the windows are, and which are minimized */
+    fairy_clipboard_subscribe(B.fd);                             /* when another client sets the Fairies clipboard (data.c) */
     B.listen_fd = listen_on(B.sock_path);
     if (B.listen_fd < 0) { fairy_disconnect(B.fd); return 1; }
     if (!keymap_init(B.keymap_path)) {
@@ -163,7 +171,7 @@ int main(int argc, char **argv) {
     size_t cap = 0;
     long last_tick = 0;
     while (!g_stop) {
-        size_t n = 2 + (size_t)B.nclients;
+        size_t n = 2 + (size_t)B.nclients + 64;                 /* + the clipboard's pipes */
         if (n > cap) {
             size_t nc = n + 16;
             struct pollfd *npf = realloc(pf, nc * sizeof *npf);
@@ -176,10 +184,12 @@ int main(int argc, char **argv) {
         pf[0] = (struct pollfd){ fairy_fd(B.fd), POLLIN, 0 };
         pf[1] = (struct pollfd){ B.listen_fd, POLLIN, 0 };
         size_t k = 2;
-        for (Client *c = B.clients; c && k < n; c = c->next) {
+        for (Client *c = B.clients; c && k < n - 64; c = c->next) {
             pc[k] = c;
             pf[k++] = (struct pollfd){ c->fd, (short)(POLLIN | (c->out_len ? POLLOUT : 0)), 0 };
         }
+        size_t nclient_fds = k;
+        k += (size_t)data_poll_fill(pf + k, 64);
         int timeout = -1;
         if (B.frames_waiting) {
             long due = last_tick + TICK_MS - gap_time_ms();
@@ -189,7 +199,8 @@ int main(int argc, char **argv) {
         if (r < 0 && errno != EINTR) { plog("poll failed (errno %d)", errno); break; }
         drain_fairy();                                           /* also what window creation queued while it waited */
         if (r > 0 && (pf[1].revents & POLLIN)) accept_clients();
-        for (size_t i = 2; r > 0 && i < k; i++) {
+        if (r > 0) data_poll_done(pf + nclient_fds, (int)(k - nclient_fds));
+        for (size_t i = 2; r > 0 && i < nclient_fds; i++) {
             Client *c = pc[i];
             if (pf[i].revents & (POLLIN | POLLHUP | POLLERR)) {
                 client_read(c);
@@ -206,7 +217,7 @@ int main(int argc, char **argv) {
         for (Client *c = B.clients, *next; c; c = next) {
             next = c->next;
             if (c->out_len && !c->dead) client_flush(c);
-            if (c->dead) client_free(c);
+            if (c->dead) { data_client_gone(c); client_free(c); }
         }
     }
     plog("stopping: %d clients connected", B.nclients);

@@ -7,7 +7,9 @@ static const Iface *const ALL[] = { &if_wl_display, &if_wl_registry, &if_wl_call
                                     &if_wl_shm_pool, &if_wl_buffer, &if_wl_output, &if_wl_seat, &if_wl_pointer, &if_wl_keyboard, &if_wl_touch,
                                     &if_wl_data_device_manager, &if_wl_data_device, &if_wl_data_source, &if_wl_data_offer, &if_xdg_wm_base,
                                     &if_xdg_positioner, &if_xdg_surface, &if_xdg_toplevel, &if_xdg_popup, &if_zxdg_decoration_manager_v1,
-                                    &if_zxdg_toplevel_decoration_v1, &if_org_kde_kwin_server_decoration_manager, &if_org_kde_kwin_server_decoration };
+                                    &if_zxdg_toplevel_decoration_v1, &if_org_kde_kwin_server_decoration_manager, &if_org_kde_kwin_server_decoration,
+                                    &if_wl_subcompositor, &if_wl_subsurface, &if_wp_cursor_shape_manager_v1, &if_wp_cursor_shape_device_v1,
+                                    &if_zxdg_output_manager_v1, &if_zxdg_output_v1, &if_xdg_activation_v1, &if_xdg_activation_token_v1 };
 
 static void one(const Iface *i, const char *kind, const WlMsg *m) {
     char sig[64];
