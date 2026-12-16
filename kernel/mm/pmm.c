@@ -1,7 +1,19 @@
-/* Physical memory manager: buddy allocator over page frames, bootstrapped from the loader's memory map. */
+/* Physical memory manager: buddy allocator over page frames, bootstrapped from the loader's memory map.
+ *
+ * "pagedebug" on the kernel command line: a block that goes back to the allocator is filled with 0x6B (each page is marked PG_POISON), and the fill is
+ * checked when the page is handed out again. Whatever still uses a freed page then fails at once rather than once in a long while: a freed PML4 or page
+ * table that a CPU walks has reserved bits in every entry (0x6B6B6B6B6B6B6B6B sets bits above the physical address width), and a stale mapping or pointer
+ * that writes a free page is reported when the page is given out again ("written while it was free"). Pages freed before the flag was read carry no mark
+ * and are not checked. It costs a fill and a scan of 4 KiB per page, so it is for tests (the fuzzer's, tests/case_review_linuxabi.py), not for use. */
 #include "mm.h"
 #include "kernel.h"
 #include "cpu.h"
+#include "cmdline.h"
+
+#define PAGE_POISON 0x6B
+#define PAGE_POISON64 0x6B6B6B6B6B6B6B6BULL
+static bool g_pagedebug;
+void pmm_init_debug(void) { g_pagedebug = cmdline_flag("pagedebug"); }
 
 #define MAX_REGIONS 512             /* real firmware describes 50-300 regions; the loader merges neighbours of the same type */
 #define NIL 0xFFFFFFFFu
@@ -170,6 +182,32 @@ static u64 (*g_reclaim)(u64 want);
 void pmm_set_reclaim(u64 (*fn)(u64 want)) { g_reclaim = fn; }
 #define RECLAIM_BATCH 32
 
+/* pagedebug: fills a block that is being freed (still the caller's: irq off, before it is on a free list) and marks its pages. */
+static void poison_block(u64 pfn, unsigned order) {
+    memset(phys_to_virt((paddr_t)pfn << PAGE_SHIFT), PAGE_POISON, (size_t)PAGE_SIZE << order);
+    for (u64 i = 0; i < (1UL << order); i++) g_pages[pfn + i].flags |= PG_POISON;
+}
+
+/* pagedebug: a block that is being handed out (irq off): its marks are cleared, and the first marked page whose fill was written to is returned
+ * (0: none), with the offset and the word found there. */
+static paddr_t check_block(u64 pfn, unsigned order, u64 *off, u64 *val) {
+    paddr_t bad = 0;
+    for (u64 i = 0; i < (1UL << order); i++) {
+        Page *pg = &g_pages[pfn + i];
+        if (!(pg->flags & PG_POISON)) continue;
+        pg->flags &= (u8)~PG_POISON;
+        if (bad) continue;
+        const u64 *w = phys_to_virt((paddr_t)(pfn + i) << PAGE_SHIFT);
+        for (u64 j = 0; j < PAGE_SIZE / 8; j++)
+            if (w[j] != PAGE_POISON64) { bad = (paddr_t)(pfn + i) << PAGE_SHIFT; *off = j * 8; *val = w[j]; break; }
+    }
+    return bad;
+}
+
+static void report_written(paddr_t bad, u64 off, u64 val) {
+    KWARN("pmm: page %#lx was written while it was free (word %#lx at offset %#lx): a stale mapping or pointer (pagedebug)", (unsigned long)bad, (unsigned long)val, (unsigned long)off);
+}
+
 /* keep: free pages that must remain after this allocation (0 for the kernel's own). */
 static paddr_t alloc_keep(unsigned order, u64 keep) {
     if (order > PMM_MAX_ORDER) return 0;
@@ -190,7 +228,10 @@ static paddr_t alloc_keep(unsigned order, u64 keep) {
     g_pages[pfn].flags |= PG_USED;
     g_pages[pfn].refcount = 1;
     g_free_pages -= 1UL << order;
+    u64 boff = 0, bval = 0;
+    paddr_t bad = g_pagedebug ? check_block(pfn, order, &boff, &bval) : 0;
     irq_restore(f);
+    if (bad) report_written(bad, boff, bval);
     return (paddr_t)pfn << PAGE_SHIFT;
 }
 
@@ -223,7 +264,10 @@ paddr_t pmm_alloc_below(unsigned order, paddr_t limit) {
             g_pages[pfn].flags |= PG_USED;
             g_pages[pfn].refcount = 1;
             g_free_pages -= 1UL << order;
+            u64 boff = 0, bval = 0;
+            paddr_t bad = g_pagedebug ? check_block(pfn, order, &boff, &bval) : 0;
             irq_restore(f);
+            if (bad) report_written(bad, boff, bval);
             return base;
         }
     }
@@ -248,6 +292,7 @@ void pmm_free(paddr_t p, unsigned order) {
     }
     g_pages[pfn].flags &= (u8)~(PG_USED | PG_SLAB | PG_LARGE);
     g_pages[pfn].refcount = 0;
+    if (g_pagedebug) poison_block(pfn, order);
     g_free_pages += 1UL << order;
     while (order < PMM_MAX_ORDER) {
         u64 buddy = pfn ^ (1UL << order);

@@ -4,7 +4,8 @@
   python tools/qemu.py run  [--cmdline TEXT] [--mem 512M] [--net] [--no-disk] [--smp N]   interactive window + serial on stdio
   python tools/qemu.py boot [--until REGEX] [--keys TEXT] [--shot PNG] ...                 headless boot, print serial, exit
 
-The guest has one processor unless --smp N, Qemu(smp=N) or TOUHOU_SMP=N says otherwise (docs/SMP.md).
+The guest has one processor unless --smp N, Qemu(smp=N) or TOUHOU_SMP=N says otherwise (docs/SMP.md). TOUHOU_SMP_MODE=run (or Qemu(smp_mode="run"))
+adds "smp=run" to the kernel command line of a guest with more than one: the other processors then run user processes (SMP phase C) instead of parking.
 
 As a library (tests/*.py):
   from qemu import Qemu
@@ -195,13 +196,17 @@ def char_to_key(ch):
 class Qemu:
     def __init__(self, cmdline="", mem="512M", display="none", disk=None, net=False, no_reboot=True,
                  trace_int=False, extra=(), esp=None, name="vm", video=None, headless_serial=True,
-                 boot_image=None, boot_bus="usb", audio=None, audio_path=None, sounds=False, hostfwd=(), netdev_opts="", smp=None):
+                 boot_image=None, boot_bus="usb", audio=None, audio_path=None, sounds=False, hostfwd=(), netdev_opts="", smp=None, smp_mode=None):
         # audio: None (no sound hardware), "hda" / "hda-output" (Intel HDA + output-only codec), "hda-duplex", "hda-micro", "hda-nocodec", "ac97".
         # The sound card plays into a WAV file (audio_path, default build/<name>-audio.wav) that is complete once stop() ran.
         # sounds: system sounds (login chime...) are switched off with "nosounds" on the command line unless a test wants them.
         # smp: the guest's processors (QEMU -smp; one host thread each under TCG). None = TOUHOU_SMP from the environment, else 1: TOUHOU_SMP=4 runs any group
         # of tests with three more processors started and parked (docs/SMP.md, "State").
         self.smp = int(smp if smp is not None else (os.environ.get("TOUHOU_SMP") or 1))
+        # smp_mode: "run" (SMP phase C: the others take user processes from the run queue) or "park" (phase B); None = TOUHOU_SMP_MODE, else the kernel's default.
+        # It becomes "smp=<mode>" on the command line when the guest has more than one processor and the test did not choose an smp= word itself:
+        # TOUHOU_SMP=2 TOUHOU_SMP_MODE=run python tests/run_all.py threads_ runs any group of tests with a second processor running them.
+        self.smp_mode = smp_mode if smp_mode is not None else (os.environ.get("TOUHOU_SMP_MODE") or None)
         self.cmdline, self.mem, self.display = cmdline, mem, display
         self.audio, self.sounds = audio, sounds
         self.audio_path = Path(audio_path) if audio_path else BUILD / f"{name_safe(name)}-audio.wav"
@@ -244,6 +249,8 @@ class Qemu:
             cmdline = (cmdline + " nosshd").strip()
         if not any(w == "ntp" or w.startswith("ntp=") for w in cmdline.split()):   # the kernel asks NTP servers by itself (docs/NTP.md): only the tests that name one do (tests/case_ntp.py)
             cmdline = (cmdline + " ntp=off").strip()
+        if self.smp_mode and self.smp > 1 and not any(w.startswith("smp=") or w == "nosmp" for w in cmdline.split()):
+            cmdline = (cmdline + f" smp={self.smp_mode}").strip()
         if self.audio and self.audio_path.exists():
             self.audio_path.unlink()
         if self.video:

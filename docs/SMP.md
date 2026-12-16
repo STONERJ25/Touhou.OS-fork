@@ -470,6 +470,240 @@ make shootdowns of the kernel half necessary), the x2APIC above 255 processors, 
 
 ## State
 
+### Phase C: a second CPU runs user processes (2026-12-15, branch `agent/smp-c`; opt-in with `smp=run`)
+
+**Opt-in until the Dell has passed.** The default is still phase B's: the others start, check themselves and park. `smp=run` on the kernel command line
+makes them run user processes (`maxcpus=N` still limits them, `smp=park` says the default explicitly, `smp=off` starts none); the lead flips the default
+after the Dell check, as the owner decided. The harness: `TOUHOU_SMP=2 TOUHOU_SMP_MODE=run python tests/run_all.py GROUP` (or `Qemu(smp_mode="run")`)
+adds `smp=run` to every command line that has no `smp=` word of its own (`tools/qemu.py`).
+
+* **The start** (`smp.c`): with `smp=run` a processor that passed its TSC check does not park; it waits for the boot processor's go. The boot processor
+  measures the local APIC timer once (10 ms against the TSC, `lapic_timer_count`; every core's timer runs from the same clock), makes each one's idle
+  task record (the context it waits in: `sched_idle_create`), and says go; each loads the kernel's IDT, starts its timer periodic at 1 kHz with that count
+  (`lapic_timer_ap_start`), and idles in `sti; hlt` until the run queue holds a task it may run (`sched_ap_enter`). Boot log: `smp: 3 of 3 other
+  processors run user processes (phase C, smp=run): started in 242 ms; ... a local APIC tick of 63499 counts on each, TLB shootdowns through IPI 0xf1`.
+  (A latent phase B slip went with it: `ap_main` cleared `IA32_GS_BASE` after setting it; harmless while the others only parked.)
+* **The scheduler** (`kernel/sched/task.c`): one FIFO of READY tasks (`rq_next`, `on_rq`) beside the list of all tasks, under Giant; every way to READY
+  goes through `task_make_ready` (the sleeper scan, the wait queues, `task_interrupt`, a new task, and one line in `futex.c`'s wake-up). `schedule()` takes
+  the oldest task this processor may run (`cpu_mask`: kernel threads have CPU 0 only, the kernel halves of user processes every CPU), puts a preempted
+  task at the end, and runs its own idle task when nothing fits. Giant is held across `context_switch` and let go by the task that comes out on the other
+  side (the xv6 way, as phase B built it); `on_cpu` says where a task runs, cleared by the processor that switched away from it (`finish_switch`, also in
+  `task_first_run`); a READY task found in the queue while it still runs elsewhere is reported once (a KWARN) and left there. A task's state is the truth,
+  the queue only the order: a task that is no longer READY is dropped when it is met. Each processor has its own idle task (CPU 0's is on the task list,
+  as before; the others' are records outside it, so `/proc`'s idle time is still CPU 0's) and its own reap list. Not done: preferring the processor a
+  task ran on last (the queue is strict FIFO), the reschedule IPI (phase D: a READY task waits for an idle processor's next tick, at most 1 ms).
+* **The tick on every CPU:** an AP's local APIC tick (`trap.c` sends `LAPIC_TIMER_VECTOR` on an AP to `sched_ap_tick`) charges its own task by the clock
+  (`ap_charge`, as `timer.c`'s `tick_charge` does for CPU 0), counts the slice down and sets `tick_pending`, so `task_on_trap_return` feeds the lockup
+  detector and the process's virtual and profiling timers on every CPU. CPU 0 alone runs `timer.c`'s `tick()`: `g_ticks`, the PM-timer watch, the key
+  repeat, and `sched_tick`'s sleeper scan, alarms and POSIX timers. An idle AP looks at the queue at a tick only when the queue holds something.
+* **TLB shootdowns** (`kernel/arch/x86_64/ipi.c`; the header explains the protocol): each CPU's record has a mailbox (`tlb_pml4`, the range,
+  `tlb_req`/`tlb_ack`) and the PML4 it has loaded (`loaded_pml4`, written in `schedule()` before CR3; exec's window is covered by the running task's own
+  PML4). `tlb_shootdown(pml4, start, end)` holds Giant, writes the request into every other running CPU that has the address space loaded, sends IPI
+  0xF1 (handled before Giant in `trap_handler`), and waits; a target invalidates with `invlpg` (or a CR3 reload past 32 pages, or with `tlb=all`) only
+  when the address space is in its CR3, and answers. Every waiter serves its own mailbox while it spins: the initiator, and every CPU spinning for Giant
+  or a spinlock (`cpu_relax_serving` in `spinlock.c`'s two wait loops). No answer within a second is a panic naming the CPU and where its last tick found
+  it. The shootdown points: `uvm_unmap` and `madvise(MADV_DONTNEED/FREE)` free their pages only after the shootdown (batches of 32), `uvm_protect`, the
+  copy-on-write break to a new page (the old page is freed after it; the break in place only widens the rights, and a stale read-only entry elsewhere
+  just faults once more: `uvm_fault`'s "another thread broke the sharing"), fork (the parent's whole address space once, after its entries became
+  read-only, before fork returns), `mremap`'s old range, and the kernel half: a dead task's stack is shot down on every other running CPU right after
+  `kstack_free` (the design kept the stack slots mapped instead; that needs `vmm.c`, which was not this round's file; Giant keeps `kstack_alloc` out
+  meanwhile). The copy-on-write reference count is read atomically. `/proc/cpus` counts the requests sent and each CPU's served ones.
+* **The stop NMI** (`ipi.c`, `trap.c`, `smp.c`'s `ap_trap` for a parked CPU): `smp_stop_others` sets each other online CPU's `stop_req` and sends it an
+  NMI through the ICR without Giant (`lapic_send_ipi_nolock`); its NMI handler writes where it was and halts with interrupts off inside the handler.
+  **Panic:** the winner of `panic_begin` stops the others (waits up to 10 ms), takes Giant over whoever held it (`giant_panic_take`: a ticket of its
+  own, served at once) and writes the incident; the record gets one line more: `[Akyuu] panic on CPU 2: the other processors: CPU 0 stopped at rip
+  0x...; CPU 1 stopped at rip 0x...; CPU 3 stopped at rip 0x...`. **Power off and restart** (`power.c`'s `stop_others`): the task moves to CPU 0
+  (`sched_move_to_cpu0`; the firmware's reset call and the chipset are expected from the boot processor), takes Giant (no other CPU is then inside a
+  section), stops the others (100 ms) and goes on as before; `efireset.c` runs inside the restart, after the stop.
+* **`/proc/cpus`:** `STATE` is `running` or `idle` for a CPU that takes tasks (CPU 0 included once others run), `phase: C (...)` with the tick count,
+  and a line `queue: N READY; shootdowns: N sent; CPU 0: N ticks, N served; ...`; without `smp=run` it says `phase: B` (it said `phase: A` before).
+  `/proc/acpi` and `/proc/hwinfo` say how many run user processes. **`/proc/thermal`** reads core 0's registers on CPU 0 (`sched_pin_cpu0` for the
+  look), so "core0" stays core 0 whichever CPU the reader runs on.
+* **Small items:** the one-processor texts of `thermal.c`, `fbtune.c`, `hwinfo.c` and `acpi.c`; `KWARN` names its file without the Windows path
+  (`warn.c` strips `\` too).
+
+**Tests** (`tests/case_smp.py`; the program `user/test/smpstress.c`, installed in `/ScarletDevilMansion/lib/kernel-tests/`):
+
+* `smp_c_others_run_user_processes` (-smp 4): the three join, `/proc/cpus` says phase C and counts every CPU's ticks, four busy loops at once take well
+  under four times one alone, `/proc/acpi` and `/proc/hwinfo` say so, no warning.
+* `smp_two_busy_processes` (-smp 2): two 2-second loops end within 3 s with `smp=run`; the same pair with `smp=park` takes about twice as long, so the
+  check can tell (one run: alone 1927 ms, the pair 2320 ms with `smp=run`; alone 2065 ms, the pair 4014 ms parked; by hand earlier: 1880 against 1822
+  and 1837 ms). With four at -smp 4 the four loops took 823 to 1116 ms against 1311 ms for one alone measured a moment earlier (this PC's load moves
+  such numbers by a third).
+* `smp_tlb_shootdown`: `smpstress tlb unmap|protect|write 10`: a thread reads (writes) a page in a loop while the main thread unmaps it or takes the right
+  away; each round in its own process; at least half of the rounds must have had the two threads running at the same moment (the reader moved on
+  while the main thread spun 2 ms without a break). The reader's SIGSEGV came 60 to 2000 us after the call began (the limit is 10 ms).
+* `smp_cow_fork_while_writing`: `smpstress cow 20`: a thread increments a counter page while the main thread forks; the child reads the counter for
+  20 ms and must see one value.
+* `smp_stress` (60 s, `SMP_STRESS_SECONDS` to change it): `smpstress stress`: three threads on a mutex, two handing a turn over through a condition
+  variable, a pipe pump with a checksum (a child writes 128 KiB of a known stream), fork + exec of itself with an exit status the parent can predict,
+  mmap/mprotect/partial munmap with every byte checked, and copy-on-write rounds where parent and child write alternate words of a 128 KiB buffer
+  after the fork and check each other's half is untouched. One run: 338 million mutex increments, 3 569 hand-overs, 535 pipe rounds (67 MiB), 3 614
+  exec, 71 498 mmap rounds, 2 730 copy-on-write rounds, 279 695 shootdowns (served about evenly by the two CPUs), no warning. `/proc/lock_stat` after
+  another run: Giant 12.6 million acquisitions, 1.25 million contended (10 %).
+* `smp_panic_stops_others` (-smp 4, two busy programs and a printing loop running): `echo panic > /proc/panic`: one incident text, the line naming the
+  three others stopped with their RIPs, nothing printed afterwards.
+* `smp_c_power_off_and_restart`: poweroff with programs running on three others; reboot, and the next boot runs them again.
+* `smp_c_selftest`: `selftest smp=run` at -smp 2 (the SMP part sends the running CPU an NMI through the ICR: its own record counts it, it goes on).
+* `smp_c_maxcpus_still_limits` (`smp=run maxcpus=2` at -smp 4: one runs, two stay off, shootdowns and the stop reach only the one) and
+  `smp_c_tlb_all_word` (`tlb=all`: the tlb, cow and stress checks pass with every shootdown flushing everything).
+* The tests of phases A and B now say `smp=park`, so they keep testing the park when the default flips.
+
+**At -smp 4** (`smpstress stress 120` with `smp=run`, by hand): SMPSTRESS PASS; 108 million mutex increments (the three threads now contend for real,
+where at -smp 2 they mostly took turns), 26 328 hand-overs, 4 881 pipe rounds (610 MiB), 10 177 exec, 31 176 mmap rounds, 7 725 copy-on-write rounds,
+287 764 shootdowns served about evenly by the four CPUs, no warning; Giant 18.5 million acquisitions, 6.7 million of them contended (36 %, against
+10 % at -smp 2): the measurement phase D starts from. `tlb unmap 5` and `cow 5` passed after it.
+
+**The shootdown tests fail without the shootdowns** (checked once by hand, with `tlb_shootdown` returning at once for user address spaces): the reader's
+SIGSEGV came after 13 ms, 23 ms, 317 ms and 1.3 s, or not within 2 s at all; the copy-on-write child saw the counter change (455161, then 487351); a
+moment later the guest reset itself (a triple fault): pages freed while another CPU still wrote through its TLB.
+
+**The census after phase C** (`python tools/smp-census.py`): a new category `shootdown`, 8 places in 3 files: `uvm.c`'s `flush_run` (behind `uvm_unmap`
+and `uvm_protect`), the copy-on-write break and fork's, `mem.c`'s two in `madvise` and two in `mremap`, and the reaper's for a dead task's stack
+(`task.c`). Every one of the 8 live-entry changes of item 4 above is followed by one, except the copy-on-write break in place, which only adds a right
+(the comment at `uvm_cow_break` says why). `kthreads` 26 in 20 files, each now on CPU 0 alone (`task_build`'s `cpu_mask`) until phase D reviews them.
+`sched_globals` and `refcount` stay 0, `atomics` 108 (87 after phase B), `stated` 24: the remaining ones are what programs are told (phase D) and the
+"interrupts off" comments, which Giant keeps true.
+
+**Not done in phase C, or only approximated:** kernel threads anywhere and the reschedule IPI (phase D; a woken task waits at most a tick for an idle
+CPU); preferring the CPU a task ran on last; `/proc/stat` and the load average count CPU 0's idle task only (the others' idle records are outside the task
+list), and what programs are told about processors is still one (phase D); a dead task's stack is shot down at every exit instead of the slot staying
+mapped (needs `vmm.c`); the hard-lockup buddy detector and `crash=hardlock` on two CPUs; `reboot acpi` with the APs stopped (the Dell's SMI question
+above) is untried. (The MTRRs are written only before the APs start: the boot's `fb_tune` and the selftest's `fb_tune_selftest` both run earlier.)
+
+**The one-CPU cost** (as phase B measured it: `sigbench` and two shell loops under `-icount shift=0,sleep=off` at `-smp 1`; `main` at `7b8806aa`, the
+branch point, against this branch): no difference at all. `getpid` 169 ns, `kill` + handler + `sigreturn` 1 600 to 1 604, `tgkill` 1 762, `sigaction`
+313, `sigprocmask` 198 on both; 80 MB through a pipe 5.58 s on both; 200 runs of `true` 0.10 s on both. Without another running CPU a shootdown is a load
+and a test, the run queue costs what the walk of the task list did, and the tick, the trap path and the switch gained a few stores.
+
+**For the Dell** (the lead's; the plan's row C says `dell-check.py`, then `smp_stress` for 10 minutes and four Python processes at once): a push on
+trial with `smp=run` added to the command line (a hang falls back to the previous kernel by itself). Then: `/proc/cpus` (phase C, CPUs 1 to 3 at APIC
+ids 2, 4, 6 running or idle, every CPU's tick count growing, no line about ARAT in the boot log: an i5-7500 has the always-running APIC timer, and without
+it an idle core's tick could stop in a deep C-state); `dell-check.py`; `/ScarletDevilMansion/lib/kernel-tests/smpstress stress 600` (SMPSTRESS PASS,
+`/proc/kstats` warnings 0, `/proc/lock_stat`'s Giant line for the contention); `smpstress tlb unmap 20`, `tlb protect 20`, `cow 20`; four Python
+processes at once against one alone (about the same time when all four cores work: `smpstress calibrate 2000` and four `smpstress busy N &` do the same
+without Python); poweroff and Wake on LAN, `reboot`, and `echo panic > /proc/panic` with `panic=5` (the record must name three stopped CPUs).
+
+**The broad groups with two CPUs running them** (`TOUHOU_SMP=2 TOUHOU_SMP_MODE=run`, 2026-12-15 afternoon, while eight more agents started on this PC):
+`selftest`, `utest`, `threads_`, `cow_`, `clock_`, `power_` 23 of 23 (the two `clock_` tests that time the guest against the host failed once during the
+load spike, `clock_without_a_pit_counts_the_tsc` with a guest that stopped printing a second into its boot, before any SMP code had run; both passed
+alone right after); `windows_` 14 of 14; `smp_` 28 of 28 in the end, with two harness effects worth knowing: the last lines of a
+panic (all CPUs halted) reached the harness through QEMU's socket only when QEMU exited, twice in a row, so `smp_panic_stops_others` now restarts the
+machine (`panic=2`) and reads QEMU's own copy of the serial output; and once `smp_stress`'s output stopped after its first line and never came back
+(it passed alone right after). That one was a real bug: with the counts printed every 10 s, a second hang showed the copy-on-write part frozen while
+every other part went on, and both CPUs idle (QMP `info registers -a`): a lost futex wake-up. Fork looked at a page's futex waiters (`uvm_clone` asks
+`futex_page_has_waiters`) and marked the parent's entry copy-on-write a moment later, outside Giant; a sibling thread on the other CPU could join a
+futex wait list in between, keyed by that page (futex keys are physical addresses), and the parent's next write to the page (the lock holder letting
+go) copied the word away to a new page: the wake-up went there, and the waiter slept for good (here the copy-on-write part's own thread, which
+forks, most likely waiting for one of the locks libc's `fork()` takes, its stdio and malloc locks, while a sibling forked). On one CPU the window
+needed a preemption at exactly that point. The look and the mark are now one step under Giant (`uvm.c`), so a waiter joins either before the look
+(the page stays the parent's) or after the mark (`futex_key` then finds the page shared and takes its own copy first).
+`smpstress forklock` (four threads on one mutex while a fifth forks) did not hit the window in 90 s without the fix; `smp_stress` hung in 2 of 6 runs
+before it and in none of 6 after it. `smpstress` now also names a part that stops counting for 20 s and ends with status 3, so a stall fails the test
+at once instead of hanging it. Separately: `serial_putc` (`kernel/drivers/serial.c`) gives the port up for good after 200 000 polls without the
+transmitter getting ready, which a stalled QEMU socket could cause (not seen to happen; the lead's to judge).
+
+`linux_` with two CPUs (after the fix): 60 of 62 in the run, Python 3.12 and gcc from the Linux root among them; `linux_dyn_loader` passed alone (in
+the run its guest stopped printing in the middle of a line during the AHCI start, before any SMP code runs, as the `clock_` one above);
+`linux_privileges_volume_groups_name_no_resident` never booted: its disk image is built in WSL, and that step timed out after 600 s while other
+sessions held both WSL slots. Both passed alone right after the run: 62 of 62.
+
+### Phase E: the I/O APIC and MSI (2026-12-15, branch `agent/smp-e`)
+
+**The rule of phase E holds:** the legacy lines come through the I/O APIC, the PCI devices that have MSI or MSI-X interrupt CPU 0, the drivers keep
+their threads and wait on the interrupt with a 100 ms safety net, and every device without MSI is polled as before. Everything goes to CPU 0
+(phase C's CPUs take no device interrupt yet).
+
+* **The I/O APIC** (`kernel/arch/x86_64/ioapic.c`, new; the 82093AA datasheet's register window and redirection entries, ACPI 6.5 5.2.12.3 and .5):
+  `acpi.c` now keeps each I/O APIC's id and first GSI and the interrupt source overrides (`acpi_ioapic_info`, `acpi_isa_irq`). `irq_route_legacy()`
+  (`irq.c`, one call in `kmain` right after `timer_verify`) gives the PIT (IRQ0, GSI 2 through QEMU's override), the PS/2 keyboard and mouse
+  (IRQ1, IRQ12) and COM1 (IRQ4) a vector each from the device range, polarity and trigger from the override (ISA default: high, edge), fixed
+  delivery to CPU 0 in physical mode; then both 8259s get mask 0xFF and LINT0 is masked (`lapic_lint0_mask`, new in `lapic.c`). When the PIT is
+  the tick, its tick must arrive through the new route within 200 ms, or everything goes back to the PIC (the route is undone, LINT0 is ExtINT
+  again; a log line says so): a lost tick would stop every sleeper. With `pit=off` the local APIC timer ticks and the keyboard and COM1 still
+  come through the I/O APIC. `irq_register`, `irq_mask` and `irq_unmask` work the same before and after; a line a driver unmasks later is routed
+  then. The SCI is not routed (it needs AML).
+* **Vectors** (`irq.c`): 0x50-0xEF are handed out one at a time (`irq_vector_alloc`) to the legacy lines and to MSI/MSI-X; `trap.c` sends them to
+  `irq_vector_dispatch` (two lines), which counts the interrupt for the CPU it came to, sends the end-of-interrupt (before the handler for an
+  edge source, after it for a level one) and calls the handler; a vector nobody owns is acknowledged and counted. `idt.c` needed no change (all
+  256 vectors already had stubs and interrupt gates). The self test: a vector raised by a self IPI arrives and is counted, the allocator, IrqWait,
+  an I/O APIC entry written and read back.
+* **MSI and MSI-X** (`pci.c`, PCI Local Bus 3.0 6.8, Intel SDM vol. 3A 10.11): one vector per function, address 0xFEE00000 with CPU 0's APIC id in
+  bits 19:12, data the vector (fixed, edge); INTx off. MSI-X: the table mapped from its BAR (`pci_map_bar`), the function masked while entry 0 is
+  written, every other entry masked; MSI: one message, the per-vector mask cleared where the capability has it. `pci_irq_enable` prefers MSI-X,
+  `pci_irq_enable_as` lets a driver say which kinds it can use; `pci_irq_mask`, `pci_irq_disable`.
+* **IrqWait** (`irq.h`): an event count. The waiter reads the sequence, looks at its device, and sleeps only if no interrupt came since
+  (`irqwait_sleep(w, seen, 100)`): no lost wake-up between the look and the sleep, any number of waiters, posts do not pile up. A handler that wakes
+  a waiter, or interrupts the idle task, asks for a reschedule on the way out: the driver's thread runs now, not at the next tick (an NVMe read
+  behind a busy checksum loop waited up to 20 ms for that loop's slice before).
+* **The drivers** (in QEMU, TCG, `-smp 1`):
+
+  | device | kind | handler | the waiting side | QEMU, polled | QEMU, by interrupt |
+  |---|---|---|---|---|---|
+  | NVMe (`nvme.c`) | MSI-X | wakes the waiter | the I/O completion queue created with IEN on vector 0 (the admin queue's); `wait_cqe` spins 24 us, then sleeps on the interrupt | a 4 KiB read 227 us on average (273 sleeps of 1 ms in the test); 252 us in a second run, 326 in a third on a busier PC | 122 us; every sleep ended by the interrupt, none by the safety net; 174 and 337 us in the other two runs (the polled and the interrupt run of each pair one after the other) |
+  | xHCI (`xhci.c`, `usb.c`) | MSI-X | wakes the driver's waits and usbd | IMAN.IE, USBCMD.INTE, IMOD 40 us; commands, control and bulk transfers wait on the interrupt; usbd naps up to 100 ms when every controller interrupts and nothing is under way; every pass over the event ring clears ERDP.EHB | usbd 690 (and 989) rounds a second at rest | 10 (and 10) |
+  | e1000e (`e1000.c`, `net.c`) | MSI | reads ICR (acknowledges every cause), kicks Yukari | IMS = RXT0, RXDMT0, RXO, TXDW, LSC; ITR 50 us; re-armed after a MAC reset; Yukari rounds every 10 ms (protocol timers) instead of 1 when every card interrupts | Yukari 564 (614) rounds a second at rest; ping 1 ms | 93 (96); ping 1 ms (whole milliseconds only) |
+  | AHCI (`ahci.c`) | MSI | takes each port's PxIS (kept for the waiter, which reads errors from it), clears IS | PxIE = completions and errors, GHC.IE at the end of the probe; the command wait spins 24 us, then sleeps on the interrupt | | the boot disk and a data disk read right; waits ended by the interrupt |
+  | virtio-blk (`virtio_blk.c`) | MSI-X, modern transport only | wakes the waiter | `queue_msix_vector` 0 (read back), no configuration vector, the avail ring asks for interrupts; a request not done after 256 spins sleeps on the interrupt | | reads right, two readers at once |
+  | virtio-net (`virtio_net.c`) | MSI-X, modern transport only | kicks Yukari | the receive queue on entry 0, the transmit queue without interrupts | Yukari 633 rounds a second at rest (the legacy transport) | 96 |
+  | HDA (`hda.c`) | none: polled | | not done: the audio core's 5 ms mixing period paces the thread, not the device (an IOC per BDL entry would come every 85 ms), and the codec commands are bounded spins of microseconds; nothing would fall | | |
+
+  QEMU's e1000 (82540EM, the harness's default card) has no MSI capability (`/proc/pcicaps`: `msi=no msix=no`) and stays polled, so both paths
+  keep running in the suite; so do the legacy virtio-net (QEMU's default `virtio-net-pci` is driven through the legacy transport, where MSI-X
+  would move the device configuration by four bytes), rtl8139 and r8169.
+* **Switches:** `irq=poll` (everything as before phase E: the PIC, every device polled; the one difference left is that an interrupt which
+  finds the CPU idle switches to the task it woke at once instead of at the next tick), `msi=off` (the I/O APIC, devices polled), `ioapic=off`
+  (the PIC for the legacy lines, MSI for the devices), `msix=off` (MSI where a device has both), `<driver>.irq=poll` for one driver (`nvme`,
+  `xhci`, `e1000`, `ahci`, `virtio-blk`, `virtio-net`).
+* **`/proc/interrupts`**: Linux's layout with a vector column: per line and vector one count per CPU, the controller (`XT-PIC`, `IO-APIC`,
+  `PCI-MSI`, `PCI-MSI-X`), the source (`2-edge`, `01:00.0-0`), the vector and the name; then `LOC` (when the local APIC timer is the tick), the
+  vectors nobody owns, the 8259 interrupts after the move (0 expected), the route and MSI in words, and one line per I/O APIC. `/proc/hwinfo`'s
+  `interrupts.` lines say the same. The counters behind "the polling thread's wake-ups fall": `/proc/usbstat` (`usbd_rounds`, `usbd_naps`,
+  `usbd_interrupts`), `/proc/net/yukari` (rounds, and each card polled or interrupting), the `irq` line of `/proc/nvme` and `/proc/ahci`.
+
+**Tests** (`tests/case_irq.py`): `irq_ioapic_legacy` (the PIT through GSI 2, the PS/2 keyboard typing into the shell, COM1; no 8259 interrupt
+after the move; `sleep` works), `irq_ioapic_legacy_without_pit` (`pit=off`), `irq_poll_keeps_the_old_way` (`irq=poll`; `ioapic=off` with MSI
+on; `msi=off` with the I/O APIC on), `irq_msi_nvme`, `irq_msi_xhci` (a USB keyboard types, a USB stick reads right, the mouse binds; usbd's rounds at rest), `irq_msi_e1000e`
+(lease, ping, a 200 KB download; Yukari's rounds; QEMU's e1000 has no MSI), `irq_msi_ahci`, `irq_msi_virtio`; each against the same work with
+`<driver>.irq=poll`; `irq_interrupts_per_cpu` (-smp 2: a column per CPU, every device interrupt on CPU 0). The kernel self test runs
+`irq_selftest`. **With interrupts on** (the default; `-smp 1`, 2026-12-15, on a PC shared with nine other agents): `irq_` 9 of 9;
+`usb_` and `usbstor_` 64 of 64, one flaky (`usbstor_empty_lun_slots` timed out once: that guest's "boot complete" came at 300 s of uptime
+while each step's own timing in its log was normal; alone it booted in 3 s and passed); `blk_` and `net_` 60 of 60; `storage_`, `smp_`,
+`power_`, `crash_`, `kshell`, `sketchbook_draw_undo` (the PS/2 mouse) 65 of 66: **`smp_lspci_capabilities` fails by design**, it expects
+the e1000e's MSI to be off (`MSI: Enable-`), and the driver now turns it on (the lead: `Enable[+-]` in its regex, `tests/case_smp.py`, which
+phase C's agent owns today); `audio_`, `clock_`, `hwaudit_`, `hardening_`, `utest` 46 of 49 with two flaky (`hwaudit_cmdline_encodings` and
+`hwaudit_missing_cmdline_means_read_only` stalled in the firmware or the loader, before the kernel ran, and passed alone) and one failure,
+`audio_fmt_device` ("880 Hz: the output has a jump in it"), which fails the same way twice on `main` (`830fa7db`, built apart) and with
+`irq=poll`: not phase E's. An earlier `audio_` run while the PC was at its busiest had five failures that passed when run again, and
+`audio_mod_effects` failed twice with `irq=poll` and passed twice by default on the same build (the host's load, not the interrupts).
+Over the 283 boots of these runs the legacy lines moved to the I/O APIC every time (no fallback to the PIC) and the guests took
+their device interrupts by MSI or MSI-X (AHCI in 268 boots, xHCI 82, virtio-blk 40, NVMe 32, e1000e 22, virtio-net 2), with no interrupt on
+a vector nobody owns and no warning but the one `crash=lockorder` asks for. In QEMU the PIT's tick came through the I/O APIC for 83 % of the
+ticks due (3000 of 3613) and through the PIC for 59 % (1127 of 1892) on the same busy PC: TCG loses PIT ticks either way (the uptime counts the TSC), the I/O APIC no more than the PIC.
+
+**What to try on the Dell** (the lead; every device there has MSI, `docs/logs/dell-cpus-lspci-2026-12-08.txt`): the boot log's
+`irq: the legacy lines go through the I/O APIC to CPU 0 (APIC 0): IRQ0->GSI 2 ...; ... the PIT ticks through it` (or the line saying the
+tick did not come and the lines went back to the PIC), and one `interrupts by MSI-X` / `by MSI` line each for `nvme0` (01:00.0, MSI-X with 19
+entries, the table in BAR0 at 0x2000), `xhci0` (00:14.0, MSI), `e1000:eth0` (00:1f.6, MSI) and, if a SATA disk is attached, `ahci0` (00:17.0,
+MSI). Then `cat /proc/interrupts` twice a minute apart (the rows of the USB keyboard's typing, the disk and the network rise; `ERR` and `PIC`
+stay 0), `/proc/usbstat` (`usbd_interrupts: 1`; `usbd_rounds` grows by about 10 a second at rest), `/proc/net/yukari` (`eth0 e1000e(pch)
+interrupts`), the `irq` line of `/proc/nvme` (`safetynet 0`), a download (`fetch` of a large file, the checksum), the NVMe under load (two
+`sha256sum` of a large file at once) and the keyboard. If anything misbehaves: `irq=poll` brings back everything as before, one driver alone
+with `nvme.irq=poll`, `xhci.irq=poll`, `e1000.irq=poll`, `ahci.irq=poll`; `ioapic=off` keeps the PIC for the legacy lines. The update's
+trial start falls back to the previous build by itself.
+
+**Not done, or only approximated:** HDA stays polled (above); the legacy virtio transport stays polled; the 82574L's MSI-X is not used
+(MSI is); one vector per function, all to CPU 0 (spreading them over the CPUs belongs after phase C); `pci_irq_mask` exists but no driver
+masks its vector at run time (each acknowledges its device instead); a USB keypress's latency was not measured (QEMU's input path and the
+serial echo add milliseconds of jitter to a difference of at most one poll period, 1 ms, half of it on average); `ping` prints whole
+milliseconds, and showed no difference (1 ms either way after the first).
+
+**The census** (`python tools/smp-census.py --files sleep_poll|busy_wait`, `main` at `830fa7db` against this branch): it counts text, and the polled
+path stays as the fallback (`irq=poll`, devices without MSI), so the counts do not fall: `sleep_poll` nvme.c 2 -> 3 (the polled branch of
+`wait_cqe` is written out to count its sleeps), xhci.c 10 -> 9, ahci.c 3, hda.c 6, usb.c 2, virtio_blk.c 2; `busy_wait` nvme.c 5 -> 6 and ahci.c
+15 -> 16 (the short spin before the interrupt wait), e1000.c 35, hda.c 7, xhci.c 2, virtio_net.c 3, virtio_blk.c 1, irq.c 2 (the self test and the
+PIT check); in all, `sleep_poll` 56 -> 56 and `busy_wait` 102 -> 106. What fell is what runs: the counters above.
+
 ### Phase B: per-CPU data through GS, Giant, the lock checker (2026-12-08, branch `agent/smp-b`)
 
 **The rule of phase B holds:** one CPU still runs everything; the others start, check themselves and park as in phase A. What changed is the

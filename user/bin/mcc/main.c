@@ -41,8 +41,33 @@ static char *opt_arg(int argc, char **argv, int *i, int prefix_len) {
 
 /* ---- mld */
 
+/* `@FILE` arguments are replaced by the words of FILE (a response file, as GNU ld and lld read them): the kernel's link line names
+ * about 170 objects, and a build script in the guest can write them to a file instead of one long command line. */
+static char **expand_response_files(int *argc, char **argv) {
+    int n = 0, cap = *argc + 1;
+    char **out = xcalloc((size_t)cap * sizeof(char *));
+    for (int i = 0; i < *argc; i++) {
+        if (i == 0 || argv[i][0] != '@' || !argv[i][1]) {
+            if (n + 1 >= cap) out = xrealloc(out, (size_t)(cap *= 2) * sizeof(char *));
+            out[n++] = argv[i];
+            continue;
+        }
+        size_t len;
+        char *text = (char *)read_whole_file(argv[i] + 1, &len);
+        if (!text) fatal("mld: cannot read the response file '%s': %s", argv[i] + 1, strerror(errno));
+        for (char *w = strtok(text, " \t\r\n"); w; w = strtok(NULL, " \t\r\n")) {
+            if (n + 1 >= cap) out = xrealloc(out, (size_t)(cap *= 2) * sizeof(char *));
+            out[n++] = w;
+        }
+    }
+    out[n] = NULL;
+    *argc = n;
+    return out;
+}
+
 static int mld_main(int argc, char **argv) {
-    const char *out = "a.out", *entry = "_start";
+    argv = expand_response_files(&argc, argv);
+    const char *out = "a.out", *entry = NULL, *layout = NULL, *ksyms = NULL;
     bool strip = false, map = false;
     char **files = xcalloc((size_t)(argc + 1) * sizeof(char *));
     int nfiles = 0;
@@ -53,6 +78,8 @@ static int mld_main(int argc, char **argv) {
         if (str_eq(a, "-o") && i + 1 < argc) out = argv[++i];
         else if (str_starts(a, "-o") && a[2]) out = a + 2;
         else if (str_eq(a, "-e") && i + 1 < argc) entry = argv[++i];
+        else if (str_eq(a, "--layout") && i + 1 < argc) layout = argv[++i];   /* the kernel link mode (ld.inc, "the kernel layout") */
+        else if (str_eq(a, "--ksyms") && i + 1 < argc) ksyms = argv[++i];     /* with --layout: the backtrace symbol table blob */
         else if (str_eq(a, "-s") || str_eq(a, "--strip-all")) strip = true;
         else if (str_eq(a, "-M") || str_eq(a, "--map")) map = true;
         else if (str_starts(a, "-L")) ldirs[nldirs++] = opt_arg(argc, argv, &i, 2);
@@ -77,7 +104,8 @@ static int mld_main(int argc, char **argv) {
         }
     }
     if (!nfiles) fatal("mld: no input files");
-    return ld_link_files(files, nfiles, out, strip, map, entry);
+    if (ksyms && !layout) fatal("mld: --ksyms needs --layout");
+    return ld_link_files(files, nfiles, out, strip, map, entry, layout, ksyms);
 }
 
 /* ---- mcc */
@@ -155,6 +183,7 @@ static void usage(void) {
     printf("  -l NAME, -L DIR   link with libNAME.a (libgap is always linked)\n");
     printf("  -nostdinc    no default header directories;  -nostdlib  no crt0.o and no libgap\n");
     printf("  -s           strip the symbol table of the executable;  -M  print a link map\n");
+    printf("  -mgeneral-regs-only  no SSE or x87 in the generated code (the kernel): floating point is an error\n");
     printf("  -fsyntax-only  parse and check, produce nothing;  -v / --version\n");
     printf("mcc compiles a C11 subset (no VLAs, no complex numbers) to static x86-64 TouhouOS programs.\n");
     printf("It is also mld (the linker) and mar (the archiver) when called by those names.\n");
@@ -214,6 +243,10 @@ static int mcc_main(int argc, char **argv) {
             opt_nostartfiles = true;
         } else if (str_eq(a, "-s")) {
             opt_strip = true;
+        } else if (str_eq(a, "-mgeneral-regs-only")) {
+            /* the kernel's switch: no %xmm saves in variadic prologues, floating point refused (x86.inc, need_sse).  -mno-red-zone and
+             * -mcmodel=kernel need nothing: mcc never stores below %rsp, and its RIP-relative references reach the top 2 GiB (MCC.md) */
+            general_regs_only = true;
         } else if (str_eq(a, "-M") || str_eq(a, "-Wl,-M")) {
             opt_map = true;
         } else if (str_eq(a, "-v") || str_eq(a, "--version") || str_eq(a, "-V")) {

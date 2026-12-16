@@ -85,6 +85,7 @@ typedef struct NetDev {
      * whatever was interrupted; no allocation, no sleep, no log line, bounded waits. Returns once the card has taken the frame. NULL: the
      * driver has none. */
     int  (*netpoll_tx)(struct NetDev *d, const void *frame, size_t len);
+    bool irq;                           /* the card interrupts (MSI, SMP phase E) and calls net_kick(): Yukari need not poll it every millisecond */
 } NetDev;
 
 bool    net_cards_disabled(void);                            /* "nonet" on the command line: card drivers must leave their hardware alone */

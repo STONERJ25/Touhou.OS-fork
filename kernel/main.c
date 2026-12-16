@@ -113,6 +113,7 @@ NORETURN void kmain(BootInfo *bi) {
     g_kernel_virt = bi->kernel_virt;
     cmdline_init(bi->cmdline);
     heap_init_debug();                  /* "heapdebug": before the first allocation, so every object is poisoned or none */
+    pmm_init_debug();                   /* "pagedebug": the same for whole pages */
     char hold[8];
     if (cmdline_value("stagehold", hold, sizeof hold)) for (const char *q = hold; *q >= '0' && *q <= '9'; q++) g_stagehold = g_stagehold * 10 + (*q - '0');
     stage(4);
@@ -179,6 +180,7 @@ NORETURN void kmain(BootInfo *bi) {
     sti();
     klog("Sakuya", "interrupts enabled, scheduler running");
     timer_verify();                     /* no tick from the PIT? the local APIC timer takes over (a PC gives no other hint why it froze) */
+    irq_route_legacy();                 /* the legacy lines move to the I/O APIC, the PICs and LINT0 are masked (SMP phase E; "irq=poll", "ioapic=off" keep the PIC) */
     rtc_init();
     random_init();
 

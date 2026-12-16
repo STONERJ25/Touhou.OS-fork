@@ -1,6 +1,6 @@
 /*
  * The local APIC: the legacy interrupt controller's wire, the tick when the PIT is silent, and the interprocessor interrupts that start the
- * other processors.
+ * other processors; with smp=run (SMP phase C) also their own ticks and the IPIs of the shootdown and the stop (ipi.c).
  *
  * This kernel takes its interrupts from the old 8259 PIC (the timer, keyboard, mouse and serial port) and polls
  * everything else, so the first thing the local APIC has to do is let the PIC's wire reach the boot processor: "virtual
@@ -104,9 +104,7 @@ bool lapic_is_x2apic(void) { return g_x2apic; }
 /* An IPI to a single destination (physical mode): in xAPIC mode the destination goes into ICR high and the write of ICR low sends it, after which the delivery status bit
  * says when the APIC has taken it; in x2APIC mode it is one 64-bit write (destination in bits 63:32) and there is no status to wait for. Interrupts are
  * off across the two writes. */
-bool lapic_send_ipi(u32 apic_id, u32 icr_low) {
-    if (!g_present || (!g_x2apic && apic_id > 0xFE)) return false;          /* an xAPIC destination is 8 bits, and 0xFF means everybody */
-    u64 fl = irq_save();
+static bool send_ipi(u32 apic_id, u32 icr_low) {
     bool ok = true;
     if (g_x2apic) {
         wrmsr(0x800 + LAPIC_ICR_LO / 16, ((u64)apic_id << 32) | icr_low);
@@ -118,8 +116,22 @@ bool lapic_send_ipi(u32 apic_id, u32 icr_low) {
         for (; i < 1000 && (g_lapic[LAPIC_ICR_LO / 4] & ICR_BUSY); i++) udelay(1);
         ok = i < 1000;
     }
+    return ok;
+}
+
+bool lapic_send_ipi(u32 apic_id, u32 icr_low) {
+    if (!g_present || (!g_x2apic && apic_id > 0xFE)) return false;          /* an xAPIC destination is 8 bits, and 0xFF means everybody */
+    u64 fl = irq_save();
+    bool ok = send_ipi(apic_id, icr_low);
     irq_restore(fl);
     return ok;
+}
+
+/* The same without Giant, for a caller that has interrupts off and must not wait for it (the stop NMI of a panic: the processor being stopped may hold it).
+ * The ICR is this processor's own register, so nothing but an interrupt on this processor could come between the two writes. */
+bool lapic_send_ipi_nolock(u32 apic_id, u32 icr_low) {
+    if (!g_present || (!g_x2apic && apic_id > 0xFE)) return false;
+    return send_ipi(apic_id, icr_low);
 }
 
 /*
@@ -204,25 +216,60 @@ void lapic_virtual_wire(void) {
     mask_ioapics();
 }
 
+/* SMP phase E (irq.c): once the I/O APIC carries the legacy lines, the PIC's wire is masked; it is ExtINT again if they go back to the PIC. */
+void lapic_lint0_mask(bool masked) {
+    if (g_present) lapic_wr(LAPIC_LINT0, masked ? (LINT_EXTINT | LVT_MASKED) : LINT_EXTINT);
+}
+
 /*
  * Takes over the system tick when the PIT's interrupt never arrives. The timer counts the bus clock / 16; its rate is measured
  * against the TSC (udelay) for 10 ms, then it runs periodic at `hz` on `vector`. False if there is no APIC or the count is
  * implausible.
  */
-bool lapic_timer_start(u32 vector, u32 hz) {
-    if (!g_present || hz == 0 || hz > 10000) return false;
+static u64 g_per_10ms;                       /* timer counts (bus clock / 16) in 10 ms, measured once */
+
+static u64 timer_measure(void) {
+    if (g_per_10ms) return g_per_10ms;
     lapic_wr(LAPIC_TIMER_DIV, 0x3);                                  /* divide by 16 */
-    lapic_wr(LAPIC_LVT_TIMER, LVT_MASKED | vector);                  /* one-shot, masked: only counting */
+    lapic_wr(LAPIC_LVT_TIMER, LVT_MASKED | LAPIC_TIMER_VECTOR);      /* one-shot, masked: only counting */
     lapic_wr(LAPIC_TIMER_INIT, 0xFFFFFFFFu);
     udelay(10000);
     u32 left = lapic_rd(LAPIC_TIMER_CUR);
     lapic_wr(LAPIC_TIMER_INIT, 0);
     u64 per_10ms = 0xFFFFFFFFull - left;
+    if (per_10ms >= 1000) g_per_10ms = per_10ms;
+    return g_per_10ms;
+}
+
+bool lapic_timer_start(u32 vector, u32 hz) {
+    if (!g_present || hz == 0 || hz > 10000) return false;
+    u64 per_10ms = timer_measure();
     u64 count = per_10ms * 100 / hz;                                 /* counts per tick */
     if (per_10ms < 1000 || count == 0 || count > 0xFFFFFFFFull) return false;
+    lapic_wr(LAPIC_TIMER_DIV, 0x3);
     lapic_wr(LAPIC_LVT_TIMER, LVT_PERIODIC | vector);
     lapic_wr(LAPIC_TIMER_INIT, (u32)count);
     klog("Sakuya", "local APIC timer: %lu counts per 10 ms, ticking every %lu counts", (unsigned long)per_10ms, (unsigned long)count);
+    return true;
+}
+
+/* SMP phase C: the count of one tick at TIMER_HZ, measured on the boot processor (once; every processor's APIC timer runs from the same clock), for
+ * the application processors' own ticks. 0 when there is no APIC or the measurement made no sense. */
+u32 lapic_timer_count(void) {
+    if (!g_present) return 0;
+    u64 per_10ms = timer_measure();
+    u64 count = per_10ms * 100 / TIMER_HZ;
+    return per_10ms >= 1000 && count && count <= 0xFFFFFFFFull ? (u32)count : 0;
+}
+
+/* On an application processor that joins the scheduler (interrupts off): its own timer, periodic, divide by 16, the boot processor's count. */
+bool lapic_timer_ap_start(void) {
+    if (!g_present || !g_per_10ms) return false;
+    u64 count = g_per_10ms * 100 / TIMER_HZ;
+    if (!count || count > 0xFFFFFFFFull) return false;
+    lapic_wr(LAPIC_TIMER_DIV, 0x3);
+    lapic_wr(LAPIC_LVT_TIMER, LVT_PERIODIC | LAPIC_TIMER_VECTOR);
+    lapic_wr(LAPIC_TIMER_INIT, (u32)count);
     return true;
 }
 
@@ -232,7 +279,7 @@ bool lapic_timer_start(u32 vector, u32 hz) {
  * mapping g_lapic work for it too (each processor reaches its own APIC through that window). Unlike the boot processor's, LINT0 is masked:
  * the PIC's wire must reach the boot processor alone. LINT1 is the NMI input when the MADT says that pin carries the NMI (Intel SDM vol. 3A 10.5.1:
  * delivery mode NMI, always edge; active low when the MPS INTI flags say so), masked otherwise; the timer and every other local source stay
- * masked (phase A gives the others no tick). An INIT leaves the APIC in its power-up state, so nothing is in service; the loop is the boot
+ * masked (a parked processor has no tick; one that runs tasks starts its timer later: lapic_timer_ap_start). An INIT leaves the APIC in its power-up state, so nothing is in service; the loop is the boot
  * processor's, kept for an APIC a firmware handed over half used. Returns the APIC id the processor reads in its own ID register.
  */
 u32 lapic_ap_setup(int lint1_nmi, u16 nmi_flags) {

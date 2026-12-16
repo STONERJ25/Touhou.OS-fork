@@ -42,7 +42,8 @@ since 2026-11-03; see the project notes.)
 - [x] audio core: Intel HDA / AC97, mixer, `play`, `beep`, `volume`
 - [x] audio rest: generic HDA codec path walk, Jukebox, songs, `.mod` player, system sounds, panel volume (docs/AUDIO.md; the codec walk is verified in QEMU only)
 - [x] sound file formats: a FLAC decoder (RFC 9639), WAV in all its kinds, RF64, AIFF, AIFF-C, Sun .au; tags, seeking, gapless albums in the Jukebox (docs/AUDIO.md "Sound file formats"; FLAC verified against Microsoft's decoder and reference libFLAC)
-- [ ] audio formats, next: MP3 (checkable on a Windows PC against its MP3 encoder and decoder, by RMS error), Ogg Vorbis and Opus (nothing independent to check against yet), Ogg FLAC, S3M/XM/IT modules, recording
+- [x] MP3 (Layer III, VBR, ID3 tags and covers), checked against Windows' own decoder (2026-12-15, [AUDIO](AUDIO.md))
+- [ ] audio formats, next: Ogg Vorbis and Opus (nothing independent to check against yet), Ogg FLAC, S3M/XM/IT modules, recording
 - [x] threads (clone, futex, pthreads)
 - [x] gzip/tar/zip
 - [x] PNG/JPEG/GIF/BMP/PNM/TGA decoders, PNG/BMP/PPM encoders, the Gallery viewer, wallpaper from a picture, PNG screenshots, thumbnails for file browsers (docs/MEDIA.md)
@@ -66,13 +67,14 @@ since 2026-11-03; see the project notes.)
 
 ## Long term
 - [ ] **one tree for every personality**: a Linux distribution's root and Windows' `C:\` are the system's own root and homes, on an ext4 root that TouhouOS writes ([UNIFIED_ROOT](UNIFIED_ROOT.md); planned with the owner on 2026-11-30). Phases 1 to 4 done on 2026-12-01 in QEMU (the layout, the Windows view, ext4 with a journal, the OUTSIDEWORLD volume with bind mounts: `apt-get install` survives a restart); 1A and 1B also on the Dell; the phase-4 review's 12 findings fixed and the distribution's set-id programs reviewed and allowed (2026-12-08); `mkfs.ext4` and `mkoutside` exist; next: phase 5, the Dell's own OUTSIDEWORLD partition (the owner's go: convert p5, or shrink it and add p6)
-- [ ] SMP, IOAPIC/MSI instead of polling ([SMP](SMP.md)): phases A (the cores start and park) and B (per-CPU data through GS, Giant, the lock checker, an NMI-safe trap path) done on 2026-12-08, also on the Dell; next: C, the other cores enter the scheduler
-- [ ] Linux programs with windows ([WAYLAND](WAYLAND.md)): W0 and W1 done on 2026-12-08 (`wayland-bridge`: GTK 3 from Ubuntu in a TouhouOS window); next: popups, clipboard, cursors (W2), Mesa's llvmpipe (W3), Xwayland
+- [ ] SMP, IOAPIC/MSI instead of polling ([SMP](SMP.md)): phases A (the cores start and park) and B (per-CPU data through GS, Giant, the lock checker, an NMI-safe trap path) done on 2026-12-08, also on the Dell; C (user processes on the other cores, behind `smp=run`) and E (the I/O APIC, MSI and MSI-X for five devices) done in QEMU on 2026-12-15; next: C and E on the Dell (then SMP the default, the owner's decision), D (the reschedule IPI, kernel threads anywhere, Giant split)
+- [ ] Linux programs with windows ([WAYLAND](WAYLAND.md)): W0 and W1 done on 2026-12-08 (`wayland-bridge`: GTK 3 from Ubuntu in a TouhouOS window), W2 on 2026-12-15 (popups, the clipboard both ways, subsurfaces, the scale, cursor images; the window server's privilege boundary fixed); next: Mesa's llvmpipe (W3), dialogs and fullscreen (W4), Xwayland
 - [ ] Japanese text (a double-width bitmap font for kana and common kanji)
-- [ ] self-hosting toolchain: userland rebuilt by `make` + `mcc` + `mas` inside the OS is done; the kernel (needs named sections, a no-SSE mode and a kernel layout in `mld`) and the libraries other than libgap are not ([SELFHOST.md](SELFHOST.md))
+- [x] self-hosting milestone M5: the kernel built by `mcc` + `mas` + `mld` boots, and the OS rebuilds it byte for byte (2026-12-15, [SELFHOST.md](SELFHOST.md))
+- [ ] self-hosting, next: `mas` for the two 16/32-bit start-up files, register allocation in `mcc`, the libraries other than libgap
 - [x] PC-98 emulator for the user's own game copies (see ASSETS.md): the five games run on its 386 model, TH01's first stage plays, and it is a desktop application ([PC98](PC98.md), [PC98_APP](PC98_APP.md)); next: the games played through on real hardware
 - [x] dpkg and apt in the Linux root (2026-12-01), real file locks shared with native programs, the owner's PATH rule across personalities
 - [ ] Linux programs, next: a page cache that outlives the last close for disk files, the remaining calls of [COMPAT](COMPAT.md) (done 2026-12-08: setuid for the distribution's programs after the review of the credential calls, `PATH_MAX` 4096)
 - [x] Windows console programs built by others (2026-12-01): twelve real programs from the development PC run with Windows 11's output; C runtime start-up, consolidated unwinds, stack overflow ([WINDOWS](WINDOWS.md))
-- [ ] Windows programs, next: a real C++ runtime's exceptions, then graphical programs (done 2026-12-08: `CreateProcessW` with pipes and jobs, a built-in `msvcrt.dll`: Git for Windows and OpenSSL run)
-- [x] JavaScript in the browser, `fetch`/XHR with CORS, cookies, `localStorage` (2026-12-01, [BROWSER](BROWSER.md)); modules, script navigation, persistent cookies and uploads followed on 2026-12-08 with a review's 21 findings fixed; next: WebSocket
+- [ ] Windows programs, next: graphical programs (user32 windows on the Fairies window server, gdi32) (done 2026-12-15: C++ exceptions and RTTI as MSVC compiles them; 2026-12-08: `CreateProcessW` with pipes and jobs, a built-in `msvcrt.dll`: Git for Windows and OpenSSL run)
+- [x] JavaScript in the browser, `fetch`/XHR with CORS, cookies, `localStorage` (2026-12-01, [BROWSER](BROWSER.md)); modules, script navigation, persistent cookies and uploads followed on 2026-12-08 with a review's 21 findings fixed; WebSocket on 2026-12-15; next: WebSocket compression, `EventSource`

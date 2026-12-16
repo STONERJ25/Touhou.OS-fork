@@ -1154,10 +1154,24 @@ static void one_call(Ctx *c) {
     switch (nr) {
     case 0: case 17: case 217: place_guarded(c, &a[1], a[2], 0); break;
     case 318: place_guarded(c, &a[0], a[1], 0); break;                    /* getrandom(buf, len, flags) */
-    case 45:
+    case 45: {
+        /* Two outputs. The address length is read by the kernel when the call ends (as on Linux), so the guard's length is a private copy here, not a
+         * word another thread's call may rewrite while recvfrom waits. */
+        u64 data0 = a[1], addr0 = a[4], lo = (u64)c->out, hi = lo + 65536;
         place_guarded(c, &a[1], a[2], 0);
-        if (in_scr(a[5])) place_guarded(c, &a[4], *(u32 *)a[5], 1);
+        if (in_scr(a[5])) {
+            u32 *lp = (u32 *)(hi - 64);
+            *lp = *(u32 *)a[5];
+            a[5] = (u64)lp;
+            place_guarded(c, &a[4], *lp, 1);
+        }
+        /* An output that got no guard keeps a pointer that may lie in the guarded region (some_out: the first 4 KiB), and its length may be anything
+         * (a data buffer of 40,000 bytes reaches from the first half over the second half's guard): while this call has a guard, such an output goes to
+         * the read-write zoo instead. Before, the kernel's correct writes there were reported as overruns (seed 3, 2026-12-15). */
+        if (c->nguard && a[1] == data0 && a[1] >= lo && a[1] < hi) a[1] = ZOO_RW + (a[1] & 0x7fff);
+        if (c->nguard && a[4] == addr0 && a[4] >= lo && a[4] < hi) a[4] = ZOO_RW + 0x8000 + (a[4] & 0x7fff);
         break;
+    }
     case 79: place_guarded(c, &a[0], a[1], 0); break;
     case 89: case 194: case 195: case 196: place_guarded(c, &a[1], a[2], 0); break;
     case 267: case 191: case 192: case 193: place_guarded(c, &a[2], a[3], 0); break;

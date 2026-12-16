@@ -4,6 +4,7 @@
  * task owns, and the checker's rules. Atomics are the compiler's __atomic builtins (lock-prefixed instructions on x86-64).
  */
 #include "spinlock.h"
+#include "smp.h"
 #include "kernel.h"
 #include "cpu.h"
 #include "percpu.h"
@@ -66,7 +67,7 @@ static void lock_ticket(Spinlock *l, void *caller) {
         u64 t0 = rdtsc(), second = tsc_per_ms() * 1000;
         bool said = false;
         while (__atomic_load_n(&l->owner, __ATOMIC_ACQUIRE) != me) {
-            pause();
+            cpu_relax_serving(c);                                       /* a shootdown that waits for this CPU is answered meanwhile (ipi.c) */
             if (!said && second && rdtsc() - t0 > second) {
                 said = true;
                 REPORT(c, "lock checker: CPU %u has waited a second for %s, held by CPU %d since it was taken at %p", c->index, l->name, (int)l->holder - 1, l->caller);
@@ -153,7 +154,7 @@ static NOINLINE void giant_wait(Cpu *c, u16 me) {
     u64 t0 = rdtsc(), second = tsc_per_ms() * 1000;
     bool said = false;
     while (__atomic_load_n(&g_giant.owner, __ATOMIC_ACQUIRE) != me) {
-        pause();
+        cpu_relax_serving(c);                                           /* the holder may be waiting for this CPU's answer to a shootdown (ipi.c) */
         if (!said && second && rdtsc() - t0 > second) {
             said = true;
             REPORT(c, "lock checker: CPU %u has waited a second for Giant, held by CPU %d since it was taken at %p", c->index, (int)g_giant.holder - 1, g_giant.caller);
@@ -190,6 +191,18 @@ void giant_underflow(void) {
 }
 
 bool giant_held(void) { return this_cpu()->giant_depth != 0; }
+
+/* The panic, once the other processors are stopped (or did not answer within its wait): Giant becomes this CPU's whoever held it, so that the panic's
+ * log lines (printk takes Giant) cannot wait for a processor that will never let go. A ticket of its own, served at once; the stopped processors'
+ * tickets are skipped for good. Nothing gives it back: the panic never returns. */
+void giant_panic_take(void) {
+    Cpu *c = this_cpu();
+    if (c->giant_depth) return;
+    u16 t = __atomic_fetch_add(&g_giant.next, 1, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&g_giant.owner, t, __ATOMIC_RELEASE);
+    g_giant.holder = (u16)(c->index + 1);
+    c->giant_depth = 1;
+}
 
 u32 giant_release_all(void) {
     Cpu *c = this_cpu();

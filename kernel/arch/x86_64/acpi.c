@@ -56,7 +56,11 @@ static struct {
     u8 reset_value;
     int cpus;
     u32 ioapic[8];                      /* MADT: register window addresses of the I/O APICs */
+    u32 ioapic_gsi[8];                  /* and the first global system interrupt of each (SMP phase E: ioapic.c) */
+    u8  ioapic_id[8];
     int nioapic;
+    struct { u8 bus, src; u16 flags; u32 gsi; } over[24];   /* MADT type 2, interrupt source overrides (ISA IRQ -> GSI, polarity and trigger) */
+    int nover;
     u16 pm_tmr;                         /* PM timer I/O port (3.579545 MHz), 0 = none */
     bool tmr_wide;                      /* the timer counts 32 bits instead of 24 */
     u16 gpe0_blk;                       /* general-purpose event block 0 (I/O): status bytes, then as many enable bytes; 0 = none */
@@ -201,7 +205,13 @@ static void parse_madt(const SdtHeader *t) {
     while (p + 2 <= end && p[1] >= 2 && p + p[1] <= end) {
         if (p[0] == 0 && p[1] >= 8) note_lapic(p[3], p[2], *(const u32 *)(p + 4), 0);                                     /* UID, APIC id, flags */
         else if (p[0] == 9 && p[1] >= 16) note_lapic(*(const u32 *)(p + 4), *(const u32 *)(p + 12), *(const u32 *)(p + 8), 9);   /* x2APIC id, flags, UID */
-        else if (p[0] == 1 && p[1] >= 12 && A.nioapic < 8) A.ioapic[A.nioapic++] = *(const u32 *)(p + 4);     /* I/O APIC: its register window */
+        else if (p[0] == 1 && p[1] >= 12 && A.nioapic < 8) {                                                               /* I/O APIC: id, its register window, GSI base */
+            A.ioapic_id[A.nioapic] = p[2];
+            A.ioapic_gsi[A.nioapic] = *(const u32 *)(p + 8);
+            A.ioapic[A.nioapic++] = *(const u32 *)(p + 4);
+        }
+        else if (p[0] == 2 && p[1] >= 10 && A.nover < 24)                                                                  /* bus, source IRQ, GSI, MPS INTI flags */
+            A.over[A.nover++] = (typeof(A.over[0])){ .bus = p[2], .src = p[3], .gsi = *(const u32 *)(p + 4), .flags = *(const u16 *)(p + 8) };
         else if (p[0] == 4 && p[1] >= 6 && g_nlnmi < MADT_MAX_NMI)                                                          /* UID (0xFF: all), flags, LINT# */
             g_lnmi[g_nlnmi++] = (typeof(g_lnmi[0])){ .uid = p[2] == 0xFF ? 0xFFFFFFFFu : p[2], .flags = *(const u16 *)(p + 3), .lint = p[5] };
         else if (p[0] == 10 && p[1] >= 12 && g_nlnmi < MADT_MAX_NMI)                                                        /* flags, UID (all ones: all), LINT# */
@@ -230,6 +240,24 @@ int acpi_ioapics(u32 *addrs, int max) {
     int n = A.nioapic < max ? A.nioapic : max;
     for (int i = 0; i < n; i++) addrs[i] = A.ioapic[i];
     return n;
+}
+
+/* The I/O APIC `i` of the MADT (ACPI 6.5 5.2.12.3): its id, register window and first GSI; false past the last. */
+bool acpi_ioapic_info(int i, u8 *id, u32 *addr, u32 *gsi_base) {
+    if (i < 0 || i >= A.nioapic) return false;
+    *id = A.ioapic_id[i];
+    *addr = A.ioapic[i];
+    *gsi_base = A.ioapic_gsi[i];
+    return true;
+}
+
+/* Where an ISA IRQ arrives (ACPI 6.5 5.2.12.5, "Interrupt Source Override"): the GSI and the MPS INTI flags (bits 1:0 polarity, 3:2 trigger; 0 = as the bus
+ * says, which for ISA is active high and edge). Without an override an ISA IRQ is the GSI of the same number with the flags 0. */
+void acpi_isa_irq(u8 irq, u32 *gsi, u16 *flags) {
+    *gsi = irq;
+    *flags = 0;
+    for (int i = 0; i < A.nover; i++)
+        if (A.over[i].bus == 0 && A.over[i].src == irq) { *gsi = A.over[i].gsi; *flags = A.over[i].flags; return; }
 }
 
 /* `n` bytes read from I/O ports, as "11 22 33" (the event blocks, for the log). */
@@ -408,7 +436,9 @@ static size_t proc_acpi(char *buf, size_t cap) {
     n += (size_t)snprintf(buf + n, cap - n, "rsdp:        %#lx\n", (unsigned long)A.rsdp);
     n += (size_t)snprintf(buf + n, cap - n, "revision:    %u\n", A.revision);
     n += (size_t)snprintf(buf + n, cap - n, "oem:         %s\n", A.oem);
-    n += (size_t)snprintf(buf + n, cap - n, "processors:  %d (the boot processor runs the kernel, %d parked: /proc/cpus)\n", A.cpus, smp_parked_count());
+    if (smp_running_count()) n += (size_t)snprintf(buf + n, cap - n, "processors:  %d (the boot processor runs the kernel threads, %d run user processes too: /proc/cpus)\n",
+                                                   A.cpus, smp_running_count());
+    else n += (size_t)snprintf(buf + n, cap - n, "processors:  %d (the boot processor runs the kernel, %d parked: /proc/cpus)\n", A.cpus, smp_parked_count());
     n += (size_t)snprintf(buf + n, cap - n, "pm1a_cnt:    %#x\n", A.pm1a_cnt);
     n += (size_t)snprintf(buf + n, cap - n, "pm1b_cnt:    %#x\n", A.pm1b_cnt);
     n += (size_t)snprintf(buf + n, cap - n, "poweroff:    %s\n", A.have_s5 ? "S5 (acpi)" : "legacy ports only");

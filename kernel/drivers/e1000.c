@@ -2,9 +2,13 @@
  * Intel gigabit Ethernet, the legacy-descriptor family: e1000 (82540EM / 82545EM / 82544GC, QEMU's `-device e1000`), e1000e
  * (82574L, QEMU's `-device e1000e`) and the PCH LAN parts of real desktops (I217, I218, I219: the Dell target's I219-LM).
  *
- * Polled from the Yukari thread: 256 receive and 256 transmit descriptors, legacy format, 2 KiB buffers, no interrupts, no
- * offloads. Link changes are noticed by polling STATUS.LU every tick, so an unplugged cable never blocks anything and
- * a cable plugged in later is picked up (the network core then restarts DHCP).
+ * Served by the Yukari thread: 256 receive and 256 transmit descriptors, legacy format, 2 KiB buffers, no offloads. Link changes are
+ * noticed by looking at STATUS.LU every round, so an unplugged cable never blocks anything and a cable plugged in later is picked
+ * up (the network core then restarts DHCP). A card with MSI (the 82574L, the I219; SMP phase E, docs/SMP.md) interrupts on a
+ * received frame (RXT0, RXDMT0, RXO), a written-back transmit descriptor (TXDW) and a link change (LSC), at most one interrupt per
+ * 50 us (ITR); the handler reads ICR, which acknowledges every cause (Intel 8254x SDM 13.4.17, 82574 datasheet 10.2.4.1), and
+ * wakes Yukari, which then needs no 1 ms poll for it. MSI only: the 82574L's MSI-X would need its IVAR routing, and the I219 has
+ * none. QEMU's e1000 (82540EM) has neither and stays polled; "e1000.irq=poll" keeps every card polled.
  *
  * The PCH parts are the risky ones (their PHY is shared with the management engine, "ME"). For them this driver:
  *   - never issues a global reset and never resets the PHY (the firmware left the link working; Linux's reset path needs the
@@ -82,6 +86,13 @@
 #define R_GPTC    0x4080
 #define R_TPT     0x40D4
 #define R_IMS     0x00D0
+#define R_ITR     0x00C4
+#define IMS_TXDW  (1u << 0)
+#define IMS_LSC   (1u << 2)
+#define IMS_RXDMT0 (1u << 4)
+#define IMS_RXO   (1u << 6)
+#define IMS_RXT0  (1u << 7)
+#define IMS_USED  (IMS_TXDW | IMS_LSC | IMS_RXDMT0 | IMS_RXO | IMS_RXT0)
 #define R_LTRV    0x00F8
 #define R_RDFH    0x2410                /* the receive data FIFO: head, tail, saved head and tail, packet count (frames the MAC has taken in and the DMA has not yet moved) */
 #define R_RDFT    0x2418
@@ -216,7 +227,9 @@ typedef struct EDev {
     bool rx_gave_up;                    /* the ladder is exhausted (or pointless: nothing arrives at all) */
     bool rx_kick;                       /* the first frame after a restart: start DHCP again at once */
     u64 rx_poke_at;                     /* when DHCP is started again to provoke an answer after a step (ms), 0 = nothing due: a quiet network would not send a frame by itself */
-    u32 icr_seen;                       /* interrupt causes seen (the ICR is read for the log; nothing is enabled) */
+    u32 icr_seen;                       /* interrupt causes seen (by the handler, and by the log's reads of ICR) */
+    int irq;                            /* PCI_IRQ_MSI: the card interrupts (IMS_USED); 0: polled */
+    u32 irq_rearmed;                    /* times a round found the causes masked (after a MAC reset) and enabled them again */
     u32 fw_rxdctl, fw_rdtr, fw_radv, fw_rfctl, fw_rxcsum;       /* the receive registers as the firmware left them */
     u64 fw_ring_phys;                   /* the firmware driver's receive ring (RDBAL/RDBAH as it left them), a copy of it taken at probe, and where it is mapped: */
     u32 fw_ring_len;                    /* if the card still writes there after this driver's start, its ring registers did not take effect */
@@ -767,6 +780,11 @@ static void rx_watchdog(NetDev *d, EDev *e) {
 static void e_poll(NetDev *d) {
     EDev *e = d->priv;
     if (e->gone) return;
+    if (e->irq && (rr(e, R_IMS) & IMS_USED) != IMS_USED) {          /* a MAC reset (the transmit or receive ladder) masked every cause */
+        wr(e, R_ITR, 196);
+        wr(e, R_IMS, IMS_USED);
+        e->irq_rearmed++;
+    }
     int budget = 64;
     while (budget-- > 0) {
         RxDesc *r = &e->rx[e->rx_next];
@@ -1419,6 +1437,7 @@ static bool e_shutdown(NetDev *d) {
     if (e->gone) return e_shutdown_last(e, name);
     if (wol_disabled()) return false;
     e->gone = true;                                                              /* from here on e_poll and e_tx leave the card alone */
+    if (e->irq) wr(e, R_IMC, 0xFFFFFFFFu);                                       /* and it interrupts no more */
     u32 rctl = rr(e, R_RCTL);
     rctl_off(e);                                                                 /* receive DMA stops: the card has to be quiet before it sleeps */
     tctl_off(e);
@@ -1444,6 +1463,14 @@ static bool e_shutdown(NetDev *d) {
          ok ? "armed" : "armed in part", d->mac[0], d->mac[1], d->mac[2], d->mac[3], d->mac[4], d->mac[5], e->pch ? " in the MAC and the PHY" : "", wufc, wuc, ctrl, status, rctl);
     e->wol_armed = true;
     return true;                                                                 /* tried: the chipset's half (acpi_wake_arm) is worth doing even if a step failed */
+}
+
+/* MSI (SMP phase E): reading ICR acknowledges the causes; Yukari does the work. A card that is asleep for the power-off is left alone. */
+static void e_irq(void *ctx) {
+    EDev *e = ctx;
+    if (e->gone) return;
+    e->icr_seen |= rr(e, R_ICR);
+    net_kick();
 }
 
 /* ---- probing ---- */
@@ -1581,6 +1608,16 @@ static void e_probe(PciDev *p, int kind, bool ulp, const char *name) {
     e->probe_at = net_now();
     if (e->txvar) tx_apply_variant(d, e, e->txvar);                /* an experiment asked to start at a later variant */
     netdev_register("eth", d);
+    char iname[16];
+    snprintf(iname, sizeof iname, "e1000:%s", d->name);
+    e->irq = pci_irq_enable_as(p, iname, e_irq, e, PCI_IRQ_ALLOW_MSI);
+    if (e->irq) {
+        wr(e, R_IMC, 0xFFFFFFFFu);                                  /* only the causes below, whatever the firmware enabled */
+        (void)rr(e, R_ICR);                                         /* causes from before: acknowledged, not delivered */
+        wr(e, R_ITR, 196);                                          /* at least 196 x 256 ns = 50 us between two interrupts */
+        wr(e, R_IMS, IMS_USED);
+        d->irq = true;
+    }
     klog("Yukari", "%s: Intel %s at %02x:%02x:%02x.%x, MAC %02x:%02x:%02x:%02x:%02x:%02x%s", d->name, name, 0, p->bus, p->dev, p->fn,
          mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], (rr(e, R_STATUS) & STATUS_LU) ? "" : " (no carrier yet: the link is polled)");
     return;

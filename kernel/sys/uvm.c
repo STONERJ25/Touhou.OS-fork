@@ -7,6 +7,7 @@
 #include "cmdline.h"
 #include "pagecache.h"
 #include "spinlock.h"
+#include "smp.h"
 
 u64 pte_flags_for(u32 prot, u32 vflags) {
     u64 f = (prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) ? PTE_U : 0;       /* PROT_NONE: a page that is there but that user code may not touch (a guard page that was already in use) */
@@ -121,9 +122,43 @@ int uvm_populate(AddrSpace *as, u64 addr, u64 len) {
     return 0;
 }
 
+/* ---- TLB shootdowns (SMP phase C, kernel/arch/x86_64/ipi.c) ----
+ *
+ * An entry that is removed or narrowed may still be in the TLB of another processor that runs a thread of this address space: the range is shot down
+ * there (tlb_shootdown) before the call returns, and the pages that were taken out are freed only after that, never before: until the other TLBs have
+ * forgotten them, a thread there could still write into a page the allocator has given to somebody else. Without another running processor this is
+ * the free of before plus a test. */
+typedef struct {
+    u64 lo, hi;                         /* the entries changed so far: [lo, hi) */
+    u32 n;
+    paddr_t page[32];                   /* pages to free after the shootdown */
+} Flush;
+
+static void flush_init(Flush *f) { f->lo = ~0ULL; f->hi = 0; f->n = 0; }
+
+static void flush_note(Flush *f, u64 va) {
+    if (va < f->lo) f->lo = va;
+    if (va + PAGE_SIZE > f->hi) f->hi = va + PAGE_SIZE;
+}
+
+static void flush_run(paddr_t pml4, Flush *f) {
+    if (f->hi) tlb_shootdown(pml4, f->lo, f->hi);
+    for (u32 i = 0; i < f->n; i++) pmm_free_page(f->page[i]);
+    flush_init(f);
+}
+
+static void flush_free(paddr_t pml4, Flush *f, u64 va, paddr_t p) {
+    if (f->n == ARRAY_SIZE(f->page)) flush_run(pml4, f);
+    flush_note(f, va);
+    f->page[f->n++] = p;
+}
+
 int uvm_unmap(AddrSpace *as, u64 addr, u64 len) {
     u64 end = addr + len;
     Vma **pp = &as->vmas;
+    Flush fl;
+    flush_init(&fl);
+    int rc = 0;
     while (*pp) {
         Vma *v = *pp;
         if (v->end <= addr || v->start >= end) { pp = &v->next; continue; }
@@ -131,8 +166,9 @@ int uvm_unmap(AddrSpace *as, u64 addr, u64 len) {
         for (u64 va = lo; va < hi; va += PAGE_SIZE) {
             paddr_t p = vmm_unmap(as->pml4, va);
             if (!p) continue;
-            if (!(v->flags & VMA_IO)) pmm_free_page(p);
-            else if (pmm_page_managed(p)) pmm_free_page(p);             /* drop the reference taken when it was mapped */
+            if (!(v->flags & VMA_IO)) flush_free(as->pml4, &fl, va, p);
+            else if (pmm_page_managed(p)) flush_free(as->pml4, &fl, va, p);        /* drop the reference taken when it was mapped */
+            else flush_note(&fl, va);                                   /* (device memory: nothing to free, the entry is gone all the same) */
         }
         if (lo <= v->start && hi >= v->end) { *pp = v->next; vma_free(v); continue; }
         if (lo <= v->start) {
@@ -142,7 +178,7 @@ int uvm_unmap(AddrSpace *as, u64 addr, u64 len) {
             v->end = lo;
         } else {
             Vma *tail = vma_new(hi, v->end, v->prot, v->flags);
-            if (!tail) return -ENOMEM;
+            if (!tail) { rc = -ENOMEM; break; }
             uvm_copy_file(tail, v);
             tail->next = v->next;
             v->next = tail;
@@ -152,7 +188,8 @@ int uvm_unmap(AddrSpace *as, u64 addr, u64 len) {
         }
         pp = &v->next;
     }
-    return 0;
+    flush_run(as->pml4, &fl);
+    return rc;
 }
 
 static int split_at(AddrSpace *as, u64 addr) {
@@ -172,15 +209,20 @@ int uvm_protect(AddrSpace *as, u64 addr, u64 len, u32 prot) {
     int rc = split_at(as, addr);
     if (!rc) rc = split_at(as, end);
     if (rc) return rc;
+    Flush fl;
+    flush_init(&fl);
     for (Vma *v = as->vmas; v; v = v->next) {
         if (v->start < addr || v->end > end) continue;
         v->prot = prot;
         for (u64 va = v->start; va < v->end; va += PAGE_SIZE) {
             u64 ofl = 0;
             paddr_t p = vmm_translate(as->pml4, va, &ofl);
-            if (p) vmm_map(as->pml4, va, p & PTE_ADDR, uvm_keep_cow(pte_flags_for(prot, v->flags), ofl));    /* a page still shared after a fork stays read-only whatever the new rights say (docs/COW.md) */
+            if (!p) continue;
+            vmm_map(as->pml4, va, p & PTE_ADDR, uvm_keep_cow(pte_flags_for(prot, v->flags), ofl));    /* a page still shared after a fork stays read-only whatever the new rights say (docs/COW.md) */
+            flush_note(&fl, va);                                        /* the old rights may be in another processor's TLB */
         }
     }
+    flush_run(as->pml4, &fl);
     return 0;
 }
 
@@ -235,8 +277,8 @@ int uvm_cow_break(AddrSpace *as, u64 va, bool can_sleep) {
         Vma *v = vma_find(as, va);
         u64 nfl = v ? pte_flags_for(v->prot, v->flags) : (fl & ~(PTE_COW | PTE_A | PTE_D | PTE_P));
         Page *pg = pmm_page(old);
-        if (pg && pg->refcount == 1) {                      /* everybody else has let go (exit, exec, munmap, or their own copy) */
-            vmm_map(as->pml4, va, old, nfl);
+        if (pg && __atomic_load_n(&pg->refcount, __ATOMIC_ACQUIRE) == 1) {     /* everybody else has let go (exit, exec, munmap, or their own copy) */
+            vmm_map(as->pml4, va, old, nfl);                /* (rights added, the page the same: a stale read-only entry elsewhere only faults once more, uvm_fault) */
             return 0;
         }
         paddr_t np = oom_alloc_user_page(false, can_sleep);
@@ -249,6 +291,7 @@ int uvm_cow_break(AddrSpace *as, u64 va, bool can_sleep) {
         }
         memcpy(phys_to_virt(np), phys_to_virt(old), PAGE_SIZE);
         if (vmm_map(as->pml4, va, np, nfl)) { pmm_free_page(np); return -ENOMEM; }      /* (the tables are there: cannot fail) */
+        tlb_shootdown(as->pml4, va, va + PAGE_SIZE);        /* another thread's TLB may still read the shared page here: it must see this one from now on */
         pmm_free_page(old);                                 /* one reference less; the page itself lives on in the other address spaces */
         return 0;
     }
@@ -256,7 +299,18 @@ int uvm_cow_break(AddrSpace *as, u64 va, bool can_sleep) {
 
 bool futex_page_has_waiters(paddr_t page);                  /* kernel/sys/futex.c */
 
+static int clone_body(AddrSpace *dst, const AddrSpace *src, bool *parent_changed);
+
+/* The parent's entries that became read-only may still be writable in the TLB of another processor that runs one of its threads (a write there would
+ * reach the page the child now shares): its whole address space is shot down once, before fork returns and before the child can run (SMP phase C). */
 int uvm_clone(AddrSpace *dst, const AddrSpace *src) {
+    bool changed = false;
+    int rc = clone_body(dst, src, &changed);
+    if (changed) tlb_shootdown(src->pml4, 0, 0);
+    return rc;
+}
+
+static int clone_body(AddrSpace *dst, const AddrSpace *src, bool *parent_changed) {
     dst->brk_start = src->brk_start;
     dst->brk = src->brk;
     dst->mmap_next = src->mmap_next;
@@ -287,12 +341,26 @@ int uvm_clone(AddrSpace *dst, const AddrSpace *src) {
              * that page must stay the parent's own (kernel/sys/futex.c); the child gets a copy at once, as every page did before. */
             /* A page that is marked already (a page of the page cache, the zero page, a page an earlier fork shares) is shared with cow=off too: its owners copy it at
              * their first write whatever the switch says (docs/PAGECACHE.md). */
-            if ((cow || (fl & PTE_COW)) && pmm_page_managed(sp) && !futex_page_has_waiters(sp)) {
+            /* The look at the futex waiters and the parent's entry are one step under Giant (SMP phase C): a sibling thread on another CPU that is about to sleep on a
+             * word of this page joins the wait list either before the look (the page stays the parent's) or after the entry is marked (futex_key then finds it shared
+             * and takes its own copy first, futex.c's key_is_stable checks that again). With the look and the mark apart, a waiter could join in between, keyed by the
+             * page that the next write in the parent copies away from: the wake-up went to the new page and the waiter slept for good (smp_stress, 2026-12-15: a
+             * thread that forked, most likely waiting for one of the locks libc's fork takes while a sibling forked). */
+            if ((cow || (fl & PTE_COW)) && pmm_page_managed(sp)) {
                 u64 nfl = (fl & ~(PTE_W | PTE_A | PTE_D)) | PTE_COW;
-                if (vmm_map(dst->pml4, va, sp, nfl)) return -ENOMEM;
-                pmm_get_page(sp);
-                if ((fl & PTE_W) || !(fl & PTE_COW)) vmm_map(src->pml4, va, sp, (fl & ~PTE_W) | PTE_COW);     /* the parent's entry: the TLB entry goes with it (vmm_map) */
-                continue;
+                u64 g = irq_save();
+                bool share = !futex_page_has_waiters(sp);
+                int mrc = 0;
+                if (share && !(mrc = vmm_map(dst->pml4, va, sp, nfl))) {
+                    pmm_get_page(sp);
+                    if ((fl & PTE_W) || !(fl & PTE_COW)) {
+                        vmm_map(src->pml4, va, sp, (fl & ~PTE_W) | PTE_COW);     /* the parent's entry: this processor's TLB entry goes with it (vmm_map), the others' in uvm_clone */
+                        *parent_changed = true;
+                    }
+                }
+                irq_restore(g);
+                if (mrc) return -ENOMEM;
+                if (share) continue;
             }
             paddr_t np = oom_alloc_user_page(false, can_sleep);     /* the eager copy: the reserve and the OOM killer decide when that is too much */
             if (!np) return -ENOMEM;

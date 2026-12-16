@@ -46,6 +46,8 @@ static volatile bool g_usb_expect;          /* something was plugged in when the
 static volatile int  g_usb_busy;            /* usbd is handling port changes or jobs right now */
 static volatile u64  g_usb_last_active;     /* uptime_ms() of the last round in which usbd had anything to do */
 #define SETTLE_QUIET_MS 150                /* how long the bus has to stay idle before it counts as settled */
+static u64 g_rounds, g_naps;                /* usbd's rounds, and those that ended in a nap of up to USBD_NAP_MS (/proc/usbstat) */
+#define USBD_NAP_MS 100                    /* with every controller interrupting and nothing to do, usbd sleeps this long at most (SMP phase E) */
 
 /* ---------------------------------------------------------------- small helpers */
 
@@ -306,7 +308,14 @@ static void proc_update(void) {
     kfree(tmp);
 }
 
-static size_t gen_usbstat(char *buf, size_t cap) { return hid_describe_stats(buf, cap); }
+static bool every_hc_interrupts(void);
+
+static size_t gen_usbstat(char *buf, size_t cap) {
+    size_t n = hid_describe_stats(buf, cap);
+    if (n < cap) n += (size_t)snprintf(buf + n, cap - n, "usbd_rounds: %lu\nusbd_naps: %lu\nusbd_interrupts: %d\n", (unsigned long)g_rounds,
+                                       (unsigned long)g_naps, every_hc_interrupts() ? 1 : 0);
+    return n < cap ? n : cap;
+}
 
 /* ---------------------------------------------------------------- descriptors */
 
@@ -726,7 +735,13 @@ typedef struct UsbJob {
 } UsbJob;
 
 static UsbJob *g_job_head, *g_job_tail;
-static Semaphore g_kick;                                /* posted by usb_call(); usbd's idle sleep (1 ms at most) ends early on it */
+static Semaphore g_kick;                                /* posted by usb_call() and by the controllers' interrupts; usbd's idle sleep ends early on it */
+
+/* A controller interrupted: usbd's nap ends. A post that is still pending is not repeated (the count stays at one), so a burst of interrupts makes
+ * one round and not one each. Called with interrupts off. */
+void usb_irq_kick(void) {
+    if (g_kick.count <= 0) sem_post(&g_kick);
+}
 static Task *g_usbd_task;
 static volatile bool g_usbd_up;
 
@@ -757,6 +772,17 @@ static void run_jobs(bool refuse) {
         j->result = refuse ? -ENODEV : j->fn(j->arg);
         sem_post(&j->done);
     }
+}
+
+/* Every controller that runs interrupts: then nothing needs a poll once a millisecond (a dead or failed one is not looked at). */
+static bool every_hc_interrupts(void) {
+    int live = 0;
+    for (int i = 0; i < g_nhc; i++) {
+        if (g_hcs[i]->failed || g_hcs[i]->dead) continue;
+        if (!g_hcs[i]->irq) return false;
+        live++;
+    }
+    return live > 0;
 }
 
 static bool hubs_have_pending(void) {
@@ -850,7 +876,12 @@ static void usbd_main(void *arg) {
                 }
             }
         }
-        sem_wait_timeout(&g_kick, 1);                       /* the 1 ms poll tick, or sooner when a block request is waiting */
+        /* The 1 ms poll tick, or sooner when a block request is waiting. When every controller interrupts and nothing is under way, a nap of up to
+         * USBD_NAP_MS that an interrupt or a request ends: timed work (a stick's next TEST UNIT READY, the late port scan) is at most that late. */
+        bool nap = every_hc_interrupts() && !work && !msc_busy() && !hubs_have_pending() && !g_job_head;
+        g_rounds++;
+        if (nap) g_naps++;
+        sem_wait_timeout(&g_kick, nap ? USBD_NAP_MS : 1);
     }
 }
 

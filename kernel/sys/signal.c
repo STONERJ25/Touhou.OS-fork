@@ -474,6 +474,11 @@ static bool thrown_away(Process *p, int sig, Task *only) {
     return true;
 }
 
+/* Can task_interrupt get this thread going (it runs, is ready, or waits interruptibly)? irq off. */
+static bool interruptible(const Task *t) {
+    return t->state == TASK_RUNNING || t->state == TASK_READY || ((t->state == TASK_BLOCKED || t->state == TASK_SLEEPING) && t->intr);
+}
+
 static int send_checked(Process *p, int sig, const SigInfo *info) {
     /* SIGCANCEL is thread-directed only (syscalls.c): sent to a native process as a whole it would stay pending for ever and make every wait of the process return at once.
      * Only a program of the Linux personality can aim signal 31 that way (it is SIGSYS to it), so it is dropped here. */
@@ -484,13 +489,23 @@ static int send_checked(Process *p, int sig, const SigInfo *info) {
     int rc = 1;
     if (p->abi == ABI_LINUX) rc = deposit(p, NULL, sig, info);
     else p->sig_pending |= sigbit(sig);                 /* a native process has bits only: the common case, kept short */
-    Task *target = NULL;
+    /* Which thread is told. SIGKILL: every one, as on Linux, whose fatal signals wake the whole group. One thread may be in an uninterruptible wait (a mutex)
+     * for something another holds while that one sleeps interruptibly: telling only the first, as before 2026-12-15, woke nobody, and the process could
+     * not be ended at all (review-linux-abi, finding 25: the holder of the address-space lock asleep in an interruptible wait, the others waiting for the
+     * lock in mmap and in a page fault). Any other signal: a thread that waits for it in sigtimedwait, else the running thread, else the first that does not
+     * block it, preferring one that task_interrupt can reach (running, ready or in an interruptible wait) to one in an uninterruptible wait. */
+    Task *target = NULL, *first = NULL;
     u64 bit = sigbit(sig);
-    for (Task *t = p->threads; t; t = t->thread_next) {
-        if (t->sigwait_set & bit) { target = t; break; }       /* somebody is waiting for exactly this signal */
-        if (t->sig_blocked & bit) continue;
-        if (!target) target = t;
-        if (t == current) target = t;                   /* the running thread picks it up on its way back to user mode */
+    if (sig == SIGKILL) {
+        for (Task *t = p->threads; t; t = t->thread_next) task_interrupt(t);
+    } else {
+        for (Task *t = p->threads; t; t = t->thread_next) {
+            if (t->sigwait_set & bit) { target = t; break; }   /* somebody is waiting for exactly this signal */
+            if (t->sig_blocked & bit) continue;
+            if (t == current) target = t;               /* the running thread picks it up on its way back to user mode */
+            else if (!first || (!interruptible(first) && interruptible(t))) first = t;
+        }
+        if (!target) target = first;
     }
     irq_restore(f);
     if (target) task_interrupt(target);
@@ -502,6 +517,7 @@ void signal_send_thread(Task *t, int sig) { signal_send_thread_info(t, sig, NULL
 int signal_send_thread_info(Task *t, int sig, const SigInfo *info) {
     Process *p = t->proc;
     if (!p || !sendable(p, sig) || p->state == PROC_ZOMBIE) return 1;
+    if (sig == SIGKILL) return signal_send_info(p, sig, info);   /* it ends the whole process whichever thread it names (POSIX, Linux): pending for every thread, and all are woken (send_checked) */
     if (init_shrugs_off(p, sig)) return 1;
     if (job_signal(p, sig, t)) return 1;                /* stop and continue are about the whole process, whoever was aimed at */
     u64 f = irq_save();
@@ -679,7 +695,9 @@ __attribute__((noinline)) static void signal_deliver_slow(TrapFrame *tf) {
             return;
         }
         struct gsigaction *act = &p->sigact[sig];
-        if (act->handler > SIG_IGN && act->handler >= USER_TOP) process_exit(SIGSEGV);       /* cannot happen (sigaction refuses it); no handler address is worth an iretq fault */
+        if (act->handler > SIG_IGN && act->handler >= USER_TOP && p->abi != ABI_LINUX) process_exit(SIGSEGV);   /* cannot happen (sigaction refuses it); no handler address
+                                                             * is worth an iretq fault. A Linux program's rt_sigaction takes any address, as Linux's does: its frame code
+                                                             * makes the jump the SIGSEGV it is on Linux (kernel/linux/signal.c, fault_at_bad_rip) */
 
         if (act->handler == SIG_IGN || (act->handler == SIG_DFL && default_ignored(sig))) continue;
         if (act->handler == SIG_DFL && signal_is_stop(sig)) {      /* a stop signal that was blocked when it arrived */

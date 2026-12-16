@@ -73,6 +73,19 @@ typedef struct Cpu {
     u32 nheld;
     u32 lockcheck_busy;                 /* a report is being written: the checker keeps quiet about the locks that takes */
 
+    /* SMP phase C (docs/SMP.md "The scheduler", "TLB shootdowns", "The panic"): */
+    volatile u32 scheduling;            /* this CPU takes tasks from the run queue (CPU 0 always; the others with smp=run) */
+    struct Task *switch_prev;           /* the task this CPU is switching away from: the one that comes out on the other side clears its on_cpu */
+    u64 tick_last_ns, tick_carry_ns;    /* the CPU time its tick charges (CPU 0 keeps timer.c's; the others these) */
+    volatile u64 last_rip;              /* where its last tick found it (named when it does not answer a shootdown) */
+    volatile u64 loaded_pml4;           /* the PML4 in its CR3 (a shootdown goes to every CPU that has the address space loaded) */
+    volatile u64 tlb_pml4, tlb_start, tlb_end;      /* the shootdown mailbox: the request (tlb_end 0: the whole address space) */
+    volatile u32 tlb_req, tlb_ack;      /* request number written by the initiator, the same number written back once done */
+    u64 tlb_served;                     /* requests served (/proc/cpus) */
+    volatile u32 stop_req, stopped;     /* the stop NMI: asked, and done (the CPU halts with interrupts off) */
+    volatile u64 stop_rip;              /* where the stop found it */
+    u64 ticks;                          /* its own ticks (CPU 0's are timer.c's g_ticks) */
+
     /* Its GDT (gdt.c's layout) and TSS. */
     u64 gdt[7];
     Tss tss;

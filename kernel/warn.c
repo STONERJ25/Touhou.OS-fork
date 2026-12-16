@@ -22,7 +22,9 @@ void kwarn_at(const char *file, int line, const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(msg, sizeof msg, fmt, ap);
     va_end(ap);
-    const char *slash = strrchr(file, '/');
+    const char *slash = strrchr(file, '/');                             /* the name of the file alone: __FILE__ is a whole path, with '\\' in builds on Windows */
+    const char *back = strrchr(file, '\\');
+    if (back && (!slash || back > slash)) slash = back;
     u64 n = __atomic_add_fetch(&g_nwarn, 1, __ATOMIC_RELAXED);
     if (n <= KWARN_LOUD) {
         Process *p = current ? current->proc : NULL;

@@ -238,8 +238,10 @@ struct Obj {
     bool decl_static;    /* declared `static` somewhere */
     bool decl_noninline; /* declared without `inline` (or with `extern`) somewhere */
     bool is_live;
+    bool is_used;   /* __attribute__((used)): kept although nothing refers to it (the kernel's INITCALL table entries) */
     bool is_const_data;
     bool is_string; /* anonymous string literal */
+    char *section;  /* __attribute__((section("name"))), NULL for the usual section */
     char *init_data;
     Relocation *rel;
     /* functions */
@@ -329,6 +331,10 @@ typedef struct {
     char **clobbers;
     int nclob;
 } AsmInfo;
+
+/* -mgeneral-regs-only (the kernel): the code generator may not touch %xmm or x87 (x86.inc, need_sse); constant casts from floating
+ * point are folded instead (type.inc, new_cast) */
+static bool general_regs_only;
 
 /* type.inc */
 extern Type *ty_void, *ty_bool, *ty_char, *ty_short, *ty_int, *ty_long, *ty_uchar, *ty_ushort, *ty_uint, *ty_ulong,

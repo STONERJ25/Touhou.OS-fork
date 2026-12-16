@@ -64,14 +64,7 @@ static size_t gen_mounts(char *b, size_t cap) {
     return n;
 }
 
-static size_t gen_interrupts(char *b, size_t cap) {
-    size_t n = 0;
-    for (int i = 0; i < 16; i++) {
-        u64 c = irq_count(i);
-        if (c) n += (size_t)snprintf(b + n, cap - n, "%2d: %lu\n", i, (unsigned long)c);
-    }
-    return n;
-}
+static size_t gen_interrupts(char *b, size_t cap) { return irq_proc_interrupts(b, cap); }      /* kernel/arch/x86_64/irq.c: per line and vector, per CPU */
 
 typedef struct { char *b; size_t cap, n; } Sink;
 

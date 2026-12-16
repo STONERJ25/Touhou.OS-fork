@@ -702,22 +702,42 @@ static unsigned long proc_ticks(pid_t pid) {                /* CPU time in ticks
     return ticks;
 }
 
+/* The processors that run user processes: the rows of /proc/cpus that say "running" or "idle" (a parked one runs nothing). With SMP phase C's smp=run
+ * there is more than one, and two busy processes would each get a processor of their own. */
+static int user_cpus(void) {
+    FILE *f = fopen("/proc/cpus", "r");
+    if (!f) return 1;
+    char row[256], state[16];
+    int n = 0, cpu, apic;
+    while (fgets(row, sizeof row, f))
+        if (sscanf(row, "%d %d %15s", &cpu, &apic, state) == 3 && (!strcmp(state, "running") || !strcmp(state, "idle"))) n++;
+    fclose(f);
+    return n > 0 ? n : 1;
+}
+
 static void test_nice(void) {
     SECTION("priorities: setpriority, getpriority, nice, renice, inheritance, and a polite process gets less CPU");
     char line[128], cmd[128];
     int st;
 
-    /* the scheduler first, while we are still at nice 0: two busy processes, one of them polite */
-    pid_t hi = fork();
-    if (hi == 0) for (;;) { }
+    /* the scheduler first, while we are still at nice 0: busy processes, one of them polite. The polite one must compete: as many hogs as there are
+     * processors running user processes, so that the processors are never more than the busy processes less one. */
+    pid_t hogs[16];
+    int nhog = user_cpus();
+    if (nhog > 16) nhog = 16;
+    for (int i = 0; i < nhog; i++) {
+        hogs[i] = fork();
+        if (hogs[i] == 0) for (;;) { }
+    }
+    pid_t hi = hogs[0];
     pid_t lo = fork();
     if (lo == 0) { setpriority(PRIO_PROCESS, 0, 19); for (;;) { } }
     long end = now_ms() + 90000;
     while (proc_ticks(hi) < 500 && now_ms() < end) nap(100);
     unsigned long t_hi = proc_ticks(hi), t_lo = proc_ticks(lo);
-    printf("  cpu ticks: nice 0 got %lu, nice 19 got %lu\n", t_hi, t_lo);
+    printf("  cpu ticks: nice 0 got %lu, nice 19 got %lu (%d processor%s running user processes)\n", t_hi, t_lo, nhog, nhog == 1 ? "" : "s");
     CHECK(t_hi >= 500 && t_hi > 3 * t_lo && t_lo > 0);       /* about ten to one: slices of 10 and 1 ticks */
-    kill_and_reap(hi);
+    for (int i = 0; i < nhog; i++) kill_and_reap(hogs[i]);
     kill_and_reap(lo);
 
     errno = 0;

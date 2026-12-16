@@ -16,5 +16,7 @@ void restart_order_text(char *out, size_t n);    /* the default restart order fo
 int  acpi_cpu_count(void);              /* enabled processors listed in the MADT, 0 if unknown */
 bool acpi_pm_timer(u16 *port, bool *wide);   /* the PM timer's I/O port and width, false if the firmware has none */
 int  acpi_ioapics(u32 *addrs, int max);      /* register window addresses of the I/O APICs in the MADT; returns how many */
+bool acpi_ioapic_info(int i, u8 *id, u32 *addr, u32 *gsi_base);   /* the i-th I/O APIC of the MADT (id, window, first GSI); false past the last */
+void acpi_isa_irq(u8 irq, u32 *gsi, u16 *flags);  /* an ISA IRQ's GSI and MPS INTI flags, from the MADT's interrupt source overrides (identity, flags 0, without one) */
 
 #endif

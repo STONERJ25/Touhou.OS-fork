@@ -1,6 +1,16 @@
 /* obj.inc -- data emission and the ELF64 relocatable object writer. */
 
 static int data_section_of(Obj *var) {
+    if (var->section) {
+        /* __attribute__((section("name"))): flags as gcc gives them (const data read-only, the rest writable); an uninitialised variable
+         * in a section whose name starts with ".bss" takes no file space, anywhere else it is written as zeros */
+        if (var->is_tls) {
+            if (var->tok) error_tok(var->tok, "section attribute on a thread-local variable is not supported by mcc");
+            fatal("section attribute on a thread-local variable is not supported by mcc");
+        }
+        u64 flags = var->is_const_data ? SHF_ALLOC : SHF_ALLOC | SHF_WRITE;
+        return named_section(var->section, flags, !var->init_data && !strncmp(var->section, ".bss", 4), var->tok);
+    }
     if (var->is_tls) return var->init_data ? SEC_TDATA : SEC_TBSS;
     if (!var->init_data) return SEC_BSS;
     return var->is_const_data ? SEC_RODATA : SEC_DATA;
@@ -13,14 +23,15 @@ static void emit_data(Obj *var) {
     if (var->ty->kind == TY_ARRAY && var->ty->size >= 16 && align < 16) align = 16;
     int size = var->ty->size > 0 ? var->ty->size : 0;
 
-    if (sec == SEC_BSS || sec == SEC_TBSS) {
+    if (sec_is_nobits(sec)) {
         s->size = (s->size + (u64)align - 1) / (u64)align * (u64)align;
         var->sec_off = (int)s->size;
         s->size += (u64)(size ? size : 1);
     } else {
         buf_align(&s->data, (size_t)align);
         var->sec_off = (int)s->data.len;
-        buf_put(&s->data, var->init_data, (size_t)size);
+        if (var->init_data) buf_put(&s->data, var->init_data, (size_t)size);
+        else buf_zero(&s->data, (size_t)size); /* an uninitialised variable in a named section that has file contents */
         for (Relocation *rel = var->rel; rel; rel = rel->next) add_reloc(sec, (u32)(var->sec_off + rel->offset), R_X86_64_64, rel->target, rel->addend);
         s->size = s->data.len;
     }
@@ -50,13 +61,19 @@ static void codegen_program(Obj *prog) {
 
 static const char *sec_names[SEC_NUM] = {".text", ".data", ".rodata", ".bss", ".tdata", ".tbss"};
 
+static const char *sec_name(int s) {
+    return s < SEC_NUM ? sec_names[s] : osec_name[s];
+}
+
 static bool sec_present(int s) {
     OutSec *o = &osec[s];
-    if (s == SEC_BSS || s == SEC_TBSS) return o->size > 0;
+    if (s >= SEC_NUM) return true; /* a named section is written even when empty: a symbol may be defined in it */
+    if (sec_is_nobits(s)) return o->size > 0;
     return o->data.len > 0 || o->nrel > 0;
 }
 
 static u64 sec_flags(int s) {
+    if (s >= SEC_NUM) return osec_flags[s];
     switch (s) {
     case SEC_TEXT:
         return SHF_ALLOC | SHF_EXECINSTR;
@@ -87,7 +104,7 @@ static void collect_targets(Obj *prog, Obj ***list, int *n) {
     int cap = 0;
     *n = 0;
     *list = NULL;
-    for (int s = 0; s < SEC_NUM; s++) {
+    for (int s = 0; s < nsec; s++) {
         for (int i = 0; i < osec[s].nrel; i++) {
             Obj *t = osec[s].rel[i].target;
             if (t->emitted || t->sym_index) continue;
@@ -106,11 +123,11 @@ static Buf write_object(Obj *prog, const char *srcname) {
     buf_u8(&strtab, 0);
     buf_u8(&shstr, 0);
 
-    int shndx[SEC_NUM];
+    int shndx[SEC_MAX];
     int nsh = 1;
-    for (int s = 0; s < SEC_NUM; s++) shndx[s] = sec_present(s) ? nsh++ : 0;
-    int rela_shndx[SEC_NUM];
-    for (int s = 0; s < SEC_NUM; s++) rela_shndx[s] = (shndx[s] && osec[s].nrel > 0) ? nsh++ : 0;
+    for (int s = 0; s < nsec; s++) shndx[s] = sec_present(s) ? nsh++ : 0;
+    int rela_shndx[SEC_MAX];
+    for (int s = 0; s < nsec; s++) rela_shndx[s] = (shndx[s] && osec[s].nrel > 0) ? nsh++ : 0;
     int symtab_shndx = nsh++;
     int strtab_shndx = nsh++;
     int shstr_shndx = nsh++;
@@ -122,8 +139,8 @@ static Buf write_object(Obj *prog, const char *srcname) {
     buf_put(&symtab, &nullsym, sizeof nullsym);
     int nsyms = 1;
 
-    int secsym[SEC_NUM];
-    for (int s = 0; s < SEC_NUM; s++) {
+    int secsym[SEC_MAX];
+    for (int s = 0; s < nsec; s++) {
         secsym[s] = 0;
         if (!shndx[s]) continue;
         ElfSym e;
@@ -187,9 +204,9 @@ static Buf write_object(Obj *prog, const char *srcname) {
     }
 
     /* relocation tables */
-    Buf rela[SEC_NUM];
+    Buf rela[SEC_MAX];
     memset(rela, 0, sizeof rela);
-    for (int s = 0; s < SEC_NUM; s++) {
+    for (int s = 0; s < nsec; s++) {
         for (int i = 0; i < osec[s].nrel; i++) {
             ObjReloc *r = &osec[s].rel[i];
             Obj *t = r->target;
@@ -211,10 +228,10 @@ static Buf write_object(Obj *prog, const char *srcname) {
     }
 
     /* section header names */
-    u32 name_of[SEC_NUM], rela_name_of[SEC_NUM];
-    for (int s = 0; s < SEC_NUM; s++) {
-        name_of[s] = add_name(&shstr, sec_names[s]);
-        rela_name_of[s] = add_name(&shstr, xformat(".rela%s", sec_names[s]));
+    u32 name_of[SEC_MAX], rela_name_of[SEC_MAX];
+    for (int s = 0; s < nsec; s++) {
+        name_of[s] = add_name(&shstr, sec_name(s));
+        rela_name_of[s] = add_name(&shstr, xformat(".rela%s", sec_name(s)));
     }
     u32 nm_symtab = add_name(&shstr, ".symtab");
     u32 nm_strtab = add_name(&shstr, ".strtab");
@@ -226,13 +243,13 @@ static Buf write_object(Obj *prog, const char *srcname) {
     buf_zero(&out, sizeof(Ehdr));
     Shdr *sh = xcalloc((size_t)nsh * sizeof(Shdr));
 
-    for (int s = 0; s < SEC_NUM; s++) {
+    for (int s = 0; s < nsec; s++) {
         if (!shndx[s]) continue;
         Shdr *h = &sh[shndx[s]];
         h->sh_name = name_of[s];
         h->sh_flags = sec_flags(s);
         h->sh_addralign = osec[s].align ? osec[s].align : 1;
-        if (s == SEC_BSS || s == SEC_TBSS) {
+        if (sec_is_nobits(s)) {
             h->sh_type = SHT_NOBITS;
             h->sh_size = osec[s].size;
             h->sh_offset = out.len;
@@ -246,7 +263,7 @@ static Buf write_object(Obj *prog, const char *srcname) {
     }
 
     buf_align(&out, 8);
-    for (int s = 0; s < SEC_NUM; s++) {
+    for (int s = 0; s < nsec; s++) {
         if (!rela_shndx[s]) continue;
         Shdr *h = &sh[rela_shndx[s]];
         h->sh_name = rela_name_of[s];
@@ -323,9 +340,12 @@ static Buf write_object(Obj *prog, const char *srcname) {
 
 /* Clears the code generator's output between two translation units (for tools that compile several files). */
 static void reset_output(void) {
-    for (int s = 0; s < SEC_NUM; s++) {
+    for (int s = 0; s < nsec; s++) {
         free(osec[s].data.p);
         free(osec[s].rel);
         memset(&osec[s], 0, sizeof osec[s]);
+        if (s >= SEC_NUM) free(osec_name[s]);
     }
+    nsec = SEC_NUM;
+    cur_text = SEC_TEXT;
 }

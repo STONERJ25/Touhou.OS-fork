@@ -1,0 +1,41 @@
+-- rt_sigreturn to an address of the kernel half
+  SIGSEGV, si_code SEGV_MAPERR, si_addr the bad address, the context's rip the bad address
+  the child exited with 0
+-- a handler at an address of the kernel half, and a SIGSEGV handler
+  sigaction: 0
+  SIGSEGV, si_code SEGV_MAPERR, si_addr the bad address, the context's rip the bad address
+  the child exited with 0
+-- a handler at an address of the kernel half, and no SIGSEGV handler
+  sigaction: 0
+  the child was killed by signal 11
+-- rt_sigreturn to the lowest address of the kernel half
+  SIGSEGV, si_code SEGV_MAPERR, si_addr the bad address, the context's rip the bad address
+  the child exited with 0
+-- a handler at the lowest address of the kernel half, and a SIGSEGV handler
+  sigaction: 0
+  SIGSEGV, si_code SEGV_MAPERR, si_addr the bad address, the context's rip the bad address
+  the child exited with 0
+-- a handler at the lowest address of the kernel half, and no SIGSEGV handler
+  sigaction: 0
+  the child was killed by signal 11
+-- rt_sigreturn to the first address past the user half (not canonical)
+  SIGSEGV, si_code SI_KERNEL, si_addr 0, the context's rip the bad address
+  the child exited with 0
+-- a handler at the first address past the user half (not canonical), and a SIGSEGV handler
+  sigaction: 0
+  SIGSEGV, si_code SI_KERNEL, si_addr 0, the context's rip the bad address
+  the child exited with 0
+-- a handler at the first address past the user half (not canonical), and no SIGSEGV handler
+  sigaction: 0
+  the child was killed by signal 11
+-- rt_sigreturn to an address that is not canonical
+  SIGSEGV, si_code SI_KERNEL, si_addr 0, the context's rip the bad address
+  the child exited with 0
+-- a handler at an address that is not canonical, and a SIGSEGV handler
+  sigaction: 0
+  SIGSEGV, si_code SI_KERNEL, si_addr 0, the context's rip the bad address
+  the child exited with 0
+-- a handler at an address that is not canonical, and no SIGSEGV handler
+  sigaction: 0
+  the child was killed by signal 11
+exit status: 0

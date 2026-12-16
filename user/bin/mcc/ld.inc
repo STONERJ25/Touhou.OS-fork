@@ -26,6 +26,7 @@ struct LdSec {
     u64 outoff; /* offset inside the output region of its kind */
     Rela *rela;
     size_t nrela;
+    int out;     /* kernel layout: the output section it went to (-1: not placed yet) */
 };
 
 struct LdSym {
@@ -35,6 +36,8 @@ struct LdSym {
     bool defined, abs, weak, common, tls, referenced;
     u64 size, align;
     LdObj *obj;
+    int type;    /* STT_FUNC, STT_OBJECT ... of the definition */
+    int lay_out; /* kernel layout: defined by the layout (or a COMMON block) in output section lay_out - 1; 0: absolute */
 };
 
 struct LdObj {
@@ -90,6 +93,9 @@ typedef struct {
     bool strip;
     bool show_map;
     const char *entry;
+    bool entry_given;       /* -e: wins over the layout's `entry` */
+    const char *layout;     /* --layout FILE: the kernel link mode (see "the kernel layout" below) */
+    const char *ksyms_out;  /* --ksyms FILE: write the backtrace symbol table blob of the result there */
 } Linker;
 
 static Linker L;
@@ -131,7 +137,7 @@ static int ld_classify(const char *name, u32 type, u64 flags) {
 }
 
 /* Marks a symbol as defined by an object (strong, weak or common) following the usual rules. */
-static void ld_define(LdSym *s, LdObj *obj, LdSec *sec, u64 value, bool abs, bool weak, bool common, u64 size, u64 align, bool tls) {
+static void ld_define(LdSym *s, LdObj *obj, LdSec *sec, u64 value, bool abs, bool weak, bool common, u64 size, u64 align, bool tls, int type) {
     if (common) {
         if (s->defined && !s->common) return;
         if (s->common) {
@@ -143,6 +149,7 @@ static void ld_define(LdSym *s, LdObj *obj, LdSec *sec, u64 value, bool abs, boo
         s->size = size;
         s->align = align ? align : 1;
         s->obj = obj;
+        s->type = type;
         return;
     }
     if (s->defined && !s->common) {
@@ -161,6 +168,7 @@ static void ld_define(LdSym *s, LdObj *obj, LdSec *sec, u64 value, bool abs, boo
     s->tls = tls;
     s->size = size;
     s->obj = obj;
+    s->type = type;
 }
 
 static LdObj *ld_add_object(const char *name, u8 *img, size_t len) {
@@ -208,6 +216,7 @@ static LdObj *ld_add_object(const char *name, u8 *img, size_t len) {
         sec->align = s->sh_addralign ? s->sh_addralign : 1;
         sec->data = s->sh_type == SHT_NOBITS ? NULL : img + s->sh_offset;
         sec->kind = kind;
+        sec->out = -1;
         o->secs[i] = sec;
     }
     for (int i = 1; i < o->nsh; i++) {
@@ -234,17 +243,17 @@ static LdObj *ld_add_object(const char *name, u8 *img, size_t len) {
             continue;
         }
         if (s->st_shndx == SHN_COMMON) {
-            ld_define(g, o, NULL, 0, false, bind == STB_WEAK, true, s->st_size, s->st_value, false);
+            ld_define(g, o, NULL, 0, false, bind == STB_WEAK, true, s->st_size, s->st_value, false, STT_OBJECT);
             continue;
         }
         if (s->st_shndx == SHN_ABS) {
-            ld_define(g, o, NULL, s->st_value, true, bind == STB_WEAK, false, s->st_size, 0, false);
+            ld_define(g, o, NULL, s->st_value, true, bind == STB_WEAK, false, s->st_size, 0, false, type);
             continue;
         }
         if (s->st_shndx >= o->nsh) continue;
         LdSec *sec = o->secs[s->st_shndx];
         if (!sec) continue; /* lives in a discarded section */
-        ld_define(g, o, sec, s->st_value, false, bind == STB_WEAK, false, s->st_size, 0, type == STT_TLS);
+        ld_define(g, o, sec, s->st_value, false, bind == STB_WEAK, false, s->st_size, 0, type == STT_TLS, type);
     }
     if ((L.nobjs & (L.nobjs - 1)) == 0) L.objs = xrealloc(L.objs, (size_t)(L.nobjs ? L.nobjs * 2 : 1) * sizeof(LdObj *));
     L.objs[L.nobjs++] = o;
@@ -815,6 +824,564 @@ static void ld_write(const char *out) {
     }
 }
 
+/* ---- the kernel layout (mld --layout FILE)
+ *
+ * mld lays out user programs like user/user.ld and nothing else; the kernel needs the layout of kernel/linker.ld (higher-half
+ * addresses, the sections in a fixed order, symbols at the section bounds, one PT_LOAD per permission, .ksyms last).  Instead of a
+ * linker-script parser mld reads a small spec of its own: one directive per line, '#' starts a comment.
+ *
+ *   entry SYM               the entry point (default _start)
+ *   base ADDR               the location counter starts at ADDR
+ *   segment NAME FLAGS      a new PT_LOAD segment with the permissions FLAGS (r, w, x: "rx"); it starts on a new page
+ *   section NAME [ALIGN]    a new output section of the current segment, its start aligned to ALIGN and to the alignment of its inputs
+ *   input PATTERN...        every input section not placed yet whose name is PATTERN (or starts with it, when it ends in '*'), object by
+ *                           object in command-line order, each object's sections in their order; COMMON stands for the common symbols
+ *   align N                 pads the current output section to a multiple of N
+ *   symbol NAME             defines NAME at the location counter (a linker script's NAME = .;)
+ *
+ * user/bin/mcc/kernel.layout is kernel/linker.ld written that way.  An allocated input section that no `input` line takes is an error (a
+ * linker script would quietly put an "orphan" somewhere), and so are GOT and thread-local relocations: the kernel has neither.
+ * --ksyms FILE writes the table tools/build.py makes from `llvm-nm -n` of the kernel (kernel/ksyms.c reads it): the defined symbols of
+ * executable sections and the weak non-object ones, by address then name, one per address, as (u32 count, u32 0), count * (u64 address,
+ * u32 name offset, u32 0), the names. */
+
+enum { LO_ENTRY, LO_BASE, LO_SEGMENT, LO_SECTION, LO_INPUT, LO_ALIGN, LO_SYMBOL };
+
+typedef struct {
+    int op;
+    char *name;
+    char **pats;
+    int npats;
+    u64 val;
+    int line;
+} LayOp;
+
+typedef struct {
+    const char *name;
+    u64 addr, size, align;
+    int seg;
+    bool nobits;   /* nothing but NOBITS inputs: no file contents */
+    u64 file_off;
+} KOut;
+
+typedef struct {
+    const char *name;
+    u32 flags;     /* PF_R | PF_W | PF_X */
+    int first, n;  /* its output sections */
+    u64 vaddr, memsz, filesz, offset;
+} KSeg;
+
+static LayOp *lay_ops;
+static int nlay;
+static KOut *kouts;
+static int nkout;
+static KSeg *ksegs;
+static int nkseg;
+
+static bool lay_number(const char *s, u64 *v) {
+    char *end;
+    if (!*s) return false;
+    *v = strtoull(s, &end, 0);
+    return *end == 0;
+}
+
+static bool ld_read_layout(const char *path) {
+    size_t len;
+    char *text = (char *)read_whole_file(path, &len);
+    if (!text) {
+        ld_error("cannot open the layout '%s': %s", path, strerror(errno));
+        return false;
+    }
+    lay_ops = NULL;
+    nlay = 0;
+    int cap = 0, lineno = 0;
+    char *p = text, *end = text + len;
+    while (p < end) {
+        char *eol = memchr(p, '\n', (size_t)(end - p));
+        if (!eol) eol = end;
+        lineno++;
+        char *line = xstrndup(p, (size_t)(eol - p));
+        p = eol + 1;
+        char *hash = strchr(line, '#');
+        if (hash) *hash = 0;
+        char *words[64];
+        int nw = 0;
+        for (char *w = strtok(line, " \t\r"); w && nw < 64; w = strtok(NULL, " \t\r")) words[nw++] = w;
+        if (!nw) continue;
+        if (nlay == cap) {
+            cap = cap ? cap * 2 : 32;
+            lay_ops = xrealloc(lay_ops, (size_t)cap * sizeof(LayOp));
+        }
+        LayOp *op = &lay_ops[nlay];
+        memset(op, 0, sizeof *op);
+        op->line = lineno;
+        bool ok = true;
+        if (str_eq(words[0], "entry") && nw == 2) {
+            op->op = LO_ENTRY;
+            op->name = words[1];
+        } else if (str_eq(words[0], "base") && nw == 2) {
+            op->op = LO_BASE;
+            ok = lay_number(words[1], &op->val);
+        } else if (str_eq(words[0], "segment") && nw == 3) {
+            op->op = LO_SEGMENT;
+            op->name = words[1];
+            for (char *f = words[2]; *f && ok; f++) {
+                if (*f == 'r') op->val |= PF_R;
+                else if (*f == 'w') op->val |= PF_W;
+                else if (*f == 'x') op->val |= PF_X;
+                else ok = false;
+            }
+        } else if (str_eq(words[0], "section") && (nw == 2 || nw == 3)) {
+            op->op = LO_SECTION;
+            op->name = words[1];
+            op->val = 1;
+            if (nw == 3) ok = lay_number(words[2], &op->val) && op->val && !(op->val & (op->val - 1));
+        } else if (str_eq(words[0], "input") && nw >= 2) {
+            op->op = LO_INPUT;
+            op->npats = nw - 1;
+            op->pats = xcalloc((size_t)op->npats * sizeof(char *));
+            for (int i = 1; i < nw; i++) op->pats[i - 1] = words[i];
+        } else if (str_eq(words[0], "align") && nw == 2) {
+            op->op = LO_ALIGN;
+            ok = lay_number(words[1], &op->val) && op->val && !(op->val & (op->val - 1));
+        } else if (str_eq(words[0], "symbol") && nw == 2) {
+            op->op = LO_SYMBOL;
+            op->name = words[1];
+        } else {
+            ok = false;
+        }
+        if (!ok) {
+            ld_error("%s:%d: not a layout directive (entry, base, segment NAME rwx, section NAME [ALIGN], input PATTERN..., align N, symbol NAME)", path, lineno);
+            continue;
+        }
+        nlay++;
+    }
+    return L.errors == 0;
+}
+
+static bool lay_match(const char *name, char **pats, int npats) {
+    for (int i = 0; i < npats; i++) {
+        size_t n = strlen(pats[i]);
+        if (n && pats[i][n - 1] == '*') {
+            if (!strncmp(name, pats[i], n - 1)) return true;
+        } else if (str_eq(name, pats[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The largest alignment among the input sections the `input` lines of the output section starting at lay_ops[k] will take. */
+static u64 lay_input_align(int k) {
+    u64 al = 1;
+    for (int j = k + 1; j < nlay && lay_ops[j].op != LO_SECTION && lay_ops[j].op != LO_SEGMENT; j++) {
+        if (lay_ops[j].op != LO_INPUT) continue;
+        for (int oi = 0; oi < L.nobjs; oi++) {
+            LdObj *o = L.objs[oi];
+            for (int i = 1; i < o->nsh; i++) {
+                LdSec *sec = o->secs[i];
+                if (sec && sec->out < 0 && sec->align > al && lay_match(sec->name, lay_ops[j].pats, lay_ops[j].npats)) al = sec->align;
+            }
+        }
+        if (lay_match("COMMON", lay_ops[j].pats, lay_ops[j].npats))
+            for (int i = 0; i < L.nsymlist; i++)
+                if (L.symlist[i]->common && L.symlist[i]->align > al) al = L.symlist[i]->align;
+    }
+    return al;
+}
+
+static void ld_layout_kernel(void) {
+    kouts = NULL;
+    ksegs = NULL;
+    nkout = nkseg = 0;
+    int capout = 0, capseg = 0;
+    u64 dot = 0;
+    int cur = -1; /* output section being filled */
+    /* a symbol defined between output sections belongs to the next one when it starts right there (`__kernel_start = .;` before .text
+     * is a text symbol for ld.lld too), else it is absolute */
+    LdSym *pending[16];
+    int npending = 0;
+    for (int k = 0; k < nlay; k++) {
+        LayOp *op = &lay_ops[k];
+        switch (op->op) {
+        case LO_ENTRY:
+            if (!L.entry_given) L.entry = op->name;
+            break;
+        case LO_BASE:
+            dot = op->val;
+            break;
+        case LO_SEGMENT:
+            if (cur >= 0) kouts[cur].size = dot - kouts[cur].addr;
+            cur = -1;
+            if (nkseg == capseg) {
+                capseg = capseg ? capseg * 2 : 8;
+                ksegs = xrealloc(ksegs, (size_t)capseg * sizeof(KSeg));
+            }
+            memset(&ksegs[nkseg], 0, sizeof(KSeg));
+            ksegs[nkseg].name = op->name;
+            ksegs[nkseg].flags = (u32)op->val;
+            ksegs[nkseg].first = nkout;
+            nkseg++;
+            dot = align_up_u64(dot, LD_PAGE);
+            break;
+        case LO_SECTION: {
+            if (!nkseg) {
+                ld_error("layout line %d: section %s outside a segment", op->line, op->name);
+                return;
+            }
+            if (cur >= 0) kouts[cur].size = dot - kouts[cur].addr;
+            u64 al = MAX(op->val, lay_input_align(k));
+            if (nkout == capout) {
+                capout = capout ? capout * 2 : 16;
+                kouts = xrealloc(kouts, (size_t)capout * sizeof(KOut));
+            }
+            cur = nkout++;
+            memset(&kouts[cur], 0, sizeof(KOut));
+            kouts[cur].name = op->name;
+            kouts[cur].align = al;
+            kouts[cur].seg = nkseg - 1;
+            kouts[cur].nobits = true;
+            dot = align_up_u64(dot, al);
+            kouts[cur].addr = dot;
+            ksegs[nkseg - 1].n++;
+            for (int i = 0; i < npending; i++)
+                if (pending[i]->value == dot) pending[i]->lay_out = cur + 1;
+            npending = 0;
+            break;
+        }
+        case LO_INPUT:
+            if (cur < 0) {
+                ld_error("layout line %d: input outside a section", op->line);
+                return;
+            }
+            for (int oi = 0; oi < L.nobjs; oi++) {
+                LdObj *o = L.objs[oi];
+                for (int i = 1; i < o->nsh; i++) {
+                    LdSec *sec = o->secs[i];
+                    if (!sec || sec->out >= 0 || !lay_match(sec->name, op->pats, op->npats)) continue;
+                    dot = align_up_u64(dot, sec->align);
+                    sec->addr = dot;
+                    sec->out = cur;
+                    dot += sec->size;
+                    if (sec->type != SHT_NOBITS) kouts[cur].nobits = false;
+                }
+            }
+            if (lay_match("COMMON", op->pats, op->npats)) {
+                for (int i = 0; i < L.nsymlist; i++) {
+                    LdSym *s = L.symlist[i];
+                    if (!s->common) continue;
+                    dot = align_up_u64(dot, s->align);
+                    s->value = dot;
+                    s->abs = true;
+                    s->defined = true;
+                    s->common = false;
+                    s->lay_out = cur + 1;
+                    dot += s->size;
+                }
+            }
+            break;
+        case LO_ALIGN:
+            dot = align_up_u64(dot, op->val);
+            break;
+        case LO_SYMBOL: {
+            LdSym *s = ld_sym(op->name, true);
+            if (s->defined && !s->weak && !s->common) {
+                ld_error("layout line %d: '%s' is defined by the layout and by %s", op->line, op->name, s->obj ? s->obj->name : "?");
+                break;
+            }
+            s->defined = true;
+            s->abs = true;
+            s->weak = s->common = false;
+            s->value = dot;
+            s->sec = NULL;
+            s->obj = NULL;
+            s->type = STT_NOTYPE;
+            s->lay_out = cur + 1;
+            if (cur < 0 && npending < 16) pending[npending++] = s;
+            break;
+        }
+        }
+    }
+    if (cur >= 0) kouts[cur].size = dot - kouts[cur].addr;
+
+    /* whatever the layout did not take */
+    for (int oi = 0; oi < L.nobjs; oi++) {
+        LdObj *o = L.objs[oi];
+        for (int i = 1; i < o->nsh; i++)
+            if (o->secs[i] && o->secs[i]->out < 0)
+                ld_error("%s: section %s is not placed by the layout (add it to an `input` line)", o->name, o->secs[i]->name);
+    }
+    for (int i = 0; i < L.nsymlist; i++)
+        if (L.symlist[i]->common) ld_error("common symbol '%s' is not placed by the layout (input COMMON)", L.symlist[i]->name);
+    for (int oi = 0; oi < L.nobjs; oi++) {
+        LdObj *o = L.objs[oi];
+        for (int i = 1; i < o->nsh; i++)
+            if (o->secs[i] && (o->secs[i]->flags & SHF_TLS)) ld_error("%s: thread-local section %s cannot be linked with a layout", o->name, o->secs[i]->name);
+    }
+    ld_prescan_got();
+    if (L.ngot) ld_error("GOT relocations (code built with -fPIC) cannot be linked with a layout: build the kernel without PIC");
+
+    /* segments: addresses from their sections; the file offsets keep each one congruent to its address modulo the page size */
+    u64 off = LD_HDR_SPACE;
+    for (int g = 0; g < nkseg; g++) {
+        KSeg *sg = &ksegs[g];
+        if (!sg->n) continue;
+        KOut *first = &kouts[sg->first], *last = &kouts[sg->first + sg->n - 1];
+        sg->vaddr = first->addr;
+        sg->memsz = last->addr + last->size - sg->vaddr;
+        sg->filesz = 0;
+        for (int i = sg->first; i < sg->first + sg->n; i++)
+            if (!kouts[i].nobits) sg->filesz = kouts[i].addr + kouts[i].size - sg->vaddr;
+        off = align_up_u64(off, LD_PAGE) + (sg->vaddr & (LD_PAGE - 1));
+        sg->offset = off;
+        for (int i = sg->first; i < sg->first + sg->n; i++) kouts[i].file_off = sg->offset + (kouts[i].addr - sg->vaddr);
+        off += sg->filesz;
+    }
+}
+
+/* the output section a symbol of the final table lives in (-1: absolute) */
+static int ld_sym_out(LdSym *s) {
+    if (s->abs) return s->lay_out - 1;
+    return s->sec ? s->sec->out : -1;
+}
+
+typedef struct {
+    u64 addr;
+    const char *name;
+} KsymEnt;
+
+static int ksym_cmp(const void *a, const void *b) {
+    const KsymEnt *x = a, *y = b;
+    if (x->addr != y->addr) return x->addr < y->addr ? -1 : 1;
+    return strcmp(x->name, y->name);
+}
+
+typedef struct {
+    Buf strtab, symtab;
+    int nsyms;
+    KsymEnt *ks; /* the candidates for the --ksyms table */
+    int nks, capks;
+} KSymTab;
+
+static void ksym_add(KSymTab *t, const char *nm, int bind, int type, int sec_out, u64 value, u64 size) {
+    if (!L.strip) {
+        ElfSym e;
+        memset(&e, 0, sizeof e);
+        e.st_name = (u32)t->strtab.len;
+        buf_str(&t->strtab, nm);
+        buf_u8(&t->strtab, 0);
+        e.st_info = (u8)ELF64_ST_INFO(bind, type);
+        e.st_shndx = sec_out < 0 ? SHN_ABS : (u16)(sec_out + 1);
+        e.st_value = value;
+        e.st_size = size;
+        buf_put(&t->symtab, &e, sizeof e);
+        t->nsyms++;
+    }
+    /* what `llvm-nm` calls T, t, W or w: symbols in code, and weak symbols that are not objects */
+    bool exec = sec_out >= 0 && (ksegs[kouts[sec_out].seg].flags & PF_X);
+    if (exec || (bind == STB_WEAK && type != STT_OBJECT)) {
+        if (t->nks == t->capks) {
+            t->capks = t->capks ? t->capks * 2 : 1024;
+            t->ks = xrealloc(t->ks, (size_t)t->capks * sizeof(KsymEnt));
+        }
+        t->ks[t->nks].addr = value;
+        t->ks[t->nks].name = nm;
+        t->nks++;
+    }
+}
+
+static void ld_write_kernel(const char *out) {
+    u64 file_end = LD_HDR_SPACE;
+    for (int g = 0; g < nkseg; g++)
+        if (ksegs[g].n && ksegs[g].offset + ksegs[g].filesz > file_end) file_end = ksegs[g].offset + ksegs[g].filesz;
+    Buf img = {0};
+    buf_zero(&img, (size_t)file_end);
+    for (int oi = 0; oi < L.nobjs; oi++) {
+        LdObj *o = L.objs[oi];
+        for (int i = 1; i < o->nsh; i++) {
+            LdSec *s = o->secs[i];
+            if (!s || s->out < 0 || !s->data || !s->size) continue;
+            KOut *ko = &kouts[s->out];
+            if (ko->nobits) continue;
+            memcpy(img.p + ko->file_off + (s->addr - ko->addr), s->data, (size_t)s->size);
+        }
+    }
+    for (int oi = 0; oi < L.nobjs; oi++) {
+        LdObj *o = L.objs[oi];
+        for (int i = 1; i < o->nsh; i++) {
+            LdSec *s = o->secs[i];
+            if (!s || s->out < 0 || !s->rela) continue;
+            KOut *ko = &kouts[s->out];
+            if (ko->nobits || s->type == SHT_NOBITS) continue;
+            ld_apply_relocs(s, img.p + ko->file_off + (s->addr - ko->addr), NULL);
+        }
+    }
+    LdSym *entry = ld_sym(L.entry, false);
+    u64 entry_addr = 0;
+    if (!entry || !entry->defined) ld_error("entry point '%s' is not defined", L.entry);
+    else entry_addr = entry->abs ? entry->value : entry->sec->addr + entry->value;
+    if (L.errors) return;
+
+    /* the symbol table: the objects' local symbols, then every defined global; section indexes are output section + 1 */
+    KSymTab t;
+    memset(&t, 0, sizeof t);
+    buf_u8(&t.strtab, 0);
+    buf_zero(&t.symtab, sizeof(ElfSym));
+    t.nsyms = 1;
+    for (int oi = 0; oi < L.nobjs; oi++) {
+        LdObj *o = L.objs[oi];
+        for (size_t i = 1; i < o->nsyms; i++) {
+            ElfSym *s = &o->syms[i];
+            int bind = ELF64_ST_BIND(s->st_info), type = ELF64_ST_TYPE(s->st_info);
+            if (type == STT_SECTION || type == STT_FILE || bind != STB_LOCAL) continue;
+            const char *nm = o->strtab + s->st_name;
+            if (!*nm || s->st_shndx == SHN_UNDEF) continue;
+            if (s->st_shndx == SHN_ABS) {
+                ksym_add(&t, nm, bind, type, -1, s->st_value, s->st_size);
+            } else if (s->st_shndx < o->nsh && o->secs[s->st_shndx]) {
+                LdSec *sec = o->secs[s->st_shndx];
+                ksym_add(&t, nm, bind, type, sec->out, sec->addr + s->st_value, s->st_size);
+            }
+        }
+    }
+    int first_global = t.nsyms;
+    for (int i = 0; i < L.nsymlist; i++) {
+        LdSym *s = L.symlist[i];
+        if (!s->defined) continue;
+        ksym_add(&t, s->name, s->weak ? STB_WEAK : STB_GLOBAL, s->tls ? STT_TLS : s->type, ld_sym_out(s), s->abs ? s->value : s->sec->addr + s->value, s->size);
+    }
+    Buf strtab = t.strtab, symtab = t.symtab;
+    KsymEnt *ks = t.ks;
+    int nks = t.nks;
+
+    /* section headers: the output sections, then .symtab .strtab .shstrtab */
+    Buf shstr = {0};
+    buf_u8(&shstr, 0);
+    int nsh = nkout + 4;
+    Shdr *sh = xcalloc((size_t)nsh * sizeof(Shdr));
+    for (int i = 0; i < nkout; i++) {
+        KOut *ko = &kouts[i];
+        u32 fl = ksegs[ko->seg].flags;
+        Shdr *h = &sh[i + 1];
+        h->sh_name = (u32)shstr.len;
+        buf_str(&shstr, ko->name);
+        buf_u8(&shstr, 0);
+        h->sh_type = ko->nobits ? SHT_NOBITS : SHT_PROGBITS;
+        h->sh_flags = SHF_ALLOC | ((fl & PF_W) ? SHF_WRITE : 0) | ((fl & PF_X) ? SHF_EXECINSTR : 0);
+        h->sh_addr = ko->addr;
+        h->sh_offset = ko->file_off;
+        h->sh_size = ko->size;
+        h->sh_addralign = ko->align;
+    }
+    buf_align(&img, 8);
+    int isym = nkout + 1, istr = nkout + 2, ishstr = nkout + 3;
+    sh[isym].sh_name = (u32)shstr.len;
+    buf_str(&shstr, ".symtab");
+    buf_u8(&shstr, 0);
+    sh[isym].sh_type = SHT_SYMTAB;
+    sh[isym].sh_offset = img.len;
+    sh[isym].sh_size = symtab.len;
+    sh[isym].sh_link = (u32)istr;
+    sh[isym].sh_info = (u32)first_global;
+    sh[isym].sh_addralign = 8;
+    sh[isym].sh_entsize = sizeof(ElfSym);
+    buf_put(&img, symtab.p, symtab.len);
+    sh[istr].sh_name = (u32)shstr.len;
+    buf_str(&shstr, ".strtab");
+    buf_u8(&shstr, 0);
+    sh[istr].sh_type = SHT_STRTAB;
+    sh[istr].sh_offset = img.len;
+    sh[istr].sh_size = strtab.len;
+    sh[istr].sh_addralign = 1;
+    buf_put(&img, strtab.p, strtab.len);
+    sh[ishstr].sh_name = (u32)shstr.len;
+    buf_str(&shstr, ".shstrtab");
+    buf_u8(&shstr, 0);
+    sh[ishstr].sh_type = SHT_STRTAB;
+    sh[ishstr].sh_offset = img.len;
+    sh[ishstr].sh_size = shstr.len;
+    sh[ishstr].sh_addralign = 1;
+    buf_put(&img, shstr.p, shstr.len);
+    buf_align(&img, 8);
+    u64 shoff = img.len;
+    buf_put(&img, sh, (size_t)nsh * sizeof(Shdr));
+
+    /* ELF header and one PT_LOAD per segment */
+    int np = 0;
+    Phdr *ph = xcalloc((size_t)(nkseg + 1) * sizeof(Phdr));
+    for (int g = 0; g < nkseg; g++) {
+        KSeg *sg = &ksegs[g];
+        if (!sg->n || !sg->memsz) continue;
+        ph[np].p_type = PT_LOAD;
+        ph[np].p_flags = sg->flags;
+        ph[np].p_offset = sg->offset;
+        ph[np].p_vaddr = ph[np].p_paddr = sg->vaddr;
+        ph[np].p_filesz = sg->filesz;
+        ph[np].p_memsz = sg->memsz;
+        ph[np].p_align = LD_PAGE;
+        np++;
+    }
+    if (sizeof(Ehdr) + (size_t)np * sizeof(Phdr) > LD_HDR_SPACE) {
+        ld_error("too many segments for the header page");
+        return;
+    }
+    Ehdr eh;
+    memset(&eh, 0, sizeof eh);
+    memcpy(eh.e_ident, "\177ELF", 4);
+    eh.e_ident[4] = 2;
+    eh.e_ident[5] = 1;
+    eh.e_ident[6] = 1;
+    eh.e_type = ET_EXEC;
+    eh.e_machine = 62;
+    eh.e_version = 1;
+    eh.e_entry = entry_addr;
+    eh.e_phoff = sizeof(Ehdr);
+    eh.e_shoff = shoff;
+    eh.e_ehsize = sizeof(Ehdr);
+    eh.e_phentsize = sizeof(Phdr);
+    eh.e_phnum = (u16)np;
+    eh.e_shentsize = sizeof(Shdr);
+    eh.e_shnum = (u16)nsh;
+    eh.e_shstrndx = (u16)ishstr;
+    memcpy(img.p, &eh, sizeof eh);
+    memcpy(img.p + sizeof eh, ph, (size_t)np * sizeof(Phdr));
+    if (write_whole_file(out, img.p, img.len, true) != 0) {
+        ld_error("cannot write '%s': %s", out, strerror(errno));
+        return;
+    }
+
+    if (L.ksyms_out) {
+        qsort(ks, (size_t)nks, sizeof(KsymEnt), ksym_cmp);
+        Buf names = {0}, ents = {0}, blob = {0};
+        u32 count = 0;
+        for (int i = 0; i < nks; i++) {
+            if (i > 0 && ks[i].addr == ks[i - 1].addr) continue;
+            buf_u64(&ents, ks[i].addr);
+            buf_u32(&ents, (u32)names.len);
+            buf_u32(&ents, 0);
+            buf_str(&names, ks[i].name);
+            buf_u8(&names, 0);
+            count++;
+        }
+        buf_u32(&blob, count);
+        buf_u32(&blob, 0);
+        buf_put(&blob, ents.p, ents.len);
+        buf_put(&blob, names.p, names.len);
+        if (write_whole_file(L.ksyms_out, blob.p, blob.len, false) != 0) ld_error("cannot write '%s': %s", L.ksyms_out, strerror(errno));
+    }
+    if (L.show_map) {
+        LdSym **list = xmalloc((size_t)L.nsymlist * sizeof(LdSym *) + 1);
+        int cnt = 0;
+        for (int i = 0; i < L.nsymlist; i++)
+            if (L.symlist[i]->defined) list[cnt++] = L.symlist[i];
+        qsort(list, (size_t)cnt, sizeof(LdSym *), ld_sym_cmp);
+        for (int i = 0; i < cnt; i++) {
+            LdSym *s = list[i];
+            printf("%016llx %s\n", (unsigned long long)(s->abs ? s->value : s->sec->addr + s->value), s->name);
+        }
+    }
+}
+
 /* ---- driver */
 
 typedef struct {
@@ -862,20 +1429,30 @@ static void ld_check_undefined(void) {
     }
 }
 
-/* Links the objects/archives named in `files` (already filtered for -l) into `out`. */
-int ld_link_files(char **files, int nfiles, const char *out, bool strip, bool show_map, const char *entry) {
+/* Links the objects/archives named in `files` (already filtered for -l) into `out`; with a layout (the kernel), as it says. */
+int ld_link_files(char **files, int nfiles, const char *out, bool strip, bool show_map, const char *entry, const char *layout, const char *ksyms) {
     memset(&L, 0, sizeof L);
     L.strip = strip;
     L.show_map = show_map;
     L.entry = entry ? entry : "_start";
+    L.entry_given = entry != NULL;
+    L.layout = layout;
+    L.ksyms_out = ksyms;
+    if (layout && !ld_read_layout(layout)) return 1;
     for (int i = 0; i < nfiles; i++) ld_add_file(files[i]);
     if (L.errors) return 1;
     ld_resolve_archives();
-    ld_layout();
-    ld_define_linker_symbols();
+    if (layout) {
+        ld_layout_kernel();
+        if (L.errors) return 1;
+    } else {
+        ld_layout();
+        ld_define_linker_symbols();
+    }
     ld_check_undefined();
     if (L.errors) return 1;
-    ld_write(out);
+    if (layout) ld_write_kernel(out);
+    else ld_write(out);
     return L.errors ? 1 : 0;
 }
 

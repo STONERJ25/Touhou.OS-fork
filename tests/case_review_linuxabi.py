@@ -50,8 +50,9 @@ def run_cmd(vm, cmd, timeout):
 
 @contextlib.contextmanager
 def guest(name, cmdline="text", mem="512M"):
-    """A guest at the shell's prompt (the user reimu); afterwards its serial log must show no kernel fault."""
-    with Qemu(cmdline=cmdline, name=name, mem=mem) as vm:
+    """A guest at the shell's prompt (the user reimu); afterwards its serial log must show no kernel fault. LNXFUZZ_TRACE_INT=1 has QEMU log every interrupt
+    and exception (-d int, build/NAME-qemu.log: gigabytes in minutes; for finding a triple fault's last exceptions)."""
+    with Qemu(cmdline=cmdline, name=name, mem=mem, trace_int=bool(os.environ.get("LNXFUZZ_TRACE_INT"))) as vm:
         vm.expect(test_shell.PROMPT, timeout=scaled(300))
         yield vm
         bad = faults(vm)
@@ -208,11 +209,10 @@ def review_linuxabi_12_signalfd_read_by_a_native_program():
 
 
 @test
-@xfail(reason="finding 13 stands: kernel/linux/signal.c is the follow-ups agent's file today (linux_signal_frame does not clear its FXSAVE buffer); "
-              "whether bytes 464..511 hold anything depends on what ran before on the kernel stack", strict=False)
 def review_linuxabi_13_signal_frame_fxsave_area():
-    """Finding 13. A handler looks at bytes 464..511 of the FXSAVE area in its frame, which FXSAVE never writes: SHOULD be zero. linux_signal_frame copies a
-    512-byte buffer on the kernel stack that nothing cleared, so those bytes are whatever the stack held."""
+    """Finding 13. A handler looks at bytes 464..511 of the FXSAVE area in its frame, which FXSAVE never writes: SHOULD be zero. linux_signal_frame copied a
+    512-byte buffer on the kernel stack that nothing cleared, so those bytes were whatever the stack held. Fixed (follow-ups, 2026-12-15): the buffer is
+    cleared before the FXSAVE."""
     with guest("t-rla-fxarea") as vm:
         out = case(vm, "fxarea")
         assert "are zero: 1" in out, out
@@ -286,6 +286,47 @@ def review_linuxabi_26_socket_calls_while_the_descriptor_is_replaced():
     with guest("t-rla-sockclose", cmdline="text heapdebug") as vm:
         case(vm, "sockclose 10", timeout=90)
 
+
+@test
+def review_linuxabi_25_fuzzer_under_pagedebug():
+    """Finding 25 (found by the fuzzer: seeds 3, 4 and 5 reset the guest with a triple fault, nothing printed, after one to four minutes, or a panic's own
+    report faulted). The fuzzer, seed 1 for 20 s, under pagedebug (a freed page is filled with 0x6B at once, so page tables used after they were freed fail
+    at once): the kernel SHOULD stay alive and quiet (the shell answers, no panic, exception or warning). Before the fix the last thread of a process
+    (process_finalize) switched CR3 to the kernel's page tables and only then set Task.pml4: the timer's interrupt, which QEMU delivers right after a CR3
+    write, preempted it in between, and schedule() switched it back in on the process's PML4, which it then freed and went on running on. QEMU's -d int
+    showed a reserved-bit #PF in process_finalize with CR3 on the freed PML4, the #PF's delivery failing on the IDT, then #DF and the triple fault. Under
+    pagedebug the old kernel reset within seconds in 6 runs of 6 (seed 1 three times, two of them traced; seeds 3 and 4; seed 5's warm-up run). The kernel objects are not
+    compared here: that is review_linuxabi_fuzz's part (and finding 28's)."""
+    with guest("t-rla-f25", cmdline="text heapdebug pagedebug", mem="2G") as vm:
+        out, rc = run_cmd(vm, f"linux {FUZZ} seed=1 time=20 workers=3 threads=3", 220)
+        assert "lnx_fuzz: done" in out and rc == 0, f"lnx_fuzz seed=1: status {rc}\n{out[-3000:]}"
+        alive, _ = run_cmd(vm, "echo the shell still answers", 60)
+        assert "the shell still answers" in alive, alive
+
+
+@test
+def review_linuxabi_25b_mmap_of_a_signalfd_and_sigkill():
+    """Finding 25, the worker SIGKILL could not end (seed 5, seen with a report of every task that should die and stays: the holder of the address-space
+    lock asleep in a signalfd's read, two siblings waiting for the lock). A child maps a signalfd and a pidfd MAP_PRIVATE while a second thread makes a
+    mapping of its own; the parent sends SIGKILL after 1.5 s: both mappings SHOULD be refused with ENODEV, as on Linux, and the child SHOULD end. Before the
+    fixes the signalfd was read page by page with the lock held (its read waits for a signal), the second thread waited for the lock without being
+    interruptible, and SIGKILL woke only the first thread of the process (that one): the child never ended."""
+    with guest("t-rla-fdmap") as vm:
+        case(vm, "fdmap", timeout=60)
+
+
+@test
+@xfail(reason="finding 28 stands: a unix socket whose own descriptor waits in its receive queue is never freed (nothing collects such cycles)", strict=False)
+def review_linuxabi_28_unix_socket_holding_its_own_descriptor():
+    """Finding 28 (found by the fuzzer: files, pipes and unix sockets that never came back after seeds 3 and 4). Twenty socket pairs, each sends the second
+    end's own descriptor to the second end (SCM_RIGHTS) and both ends are closed: the unix sockets and files counted in /proc/kstats SHOULD come back, as
+    on Linux, whose garbage collector frees descriptors in flight that nothing outside the queues can reach. Here a message holds a reference to each file it
+    carries until it is received or thrown away, and a socket that holds its own descriptor is never thrown away: it is kept for good, with everything in
+    its queue (more sockets, pipes, files). Any user can do it, without limit."""
+    with guest("t-rla-scmcycle") as vm:
+        case(vm, "scmcycle", timeout=60)
+
+
 FUZZ = f"{TESTS}/lnx_fuzz"
 
 
@@ -305,20 +346,34 @@ def kstats(vm):
     return {k: int(v) for k, v in re.findall(r"^(\w+) (\d+)$", out, re.M)}
 
 
+def user_pids(vm):
+    """The process ids /proc/tasks lists for user threads ("pid=N tid=M"), the reader's own `cat` left out."""
+    out, _ = run_cmd(vm, "cat /proc/tasks", 60)
+    return sorted({int(m.group(2)) for m in re.finditer(r"^\s*\d+\s+\S+\s+(\S+).*?\bpid=(\d+)", out, re.M) if m.group(1) != "cat"})
+
+
 def fuzz_run(seed, secs, workers=3, threads=3, name="t-rla-fuzz"):
-    """One run of the fuzzer in a fresh guest (2 GiB, heapdebug: a write to freed kernel memory becomes a warning), as the user reimu; then the shell must
-    still answer, the kernel objects counted in /proc/kstats must come back to what they were before, and the serial log must show no panic, exception,
-    lockup or warning. Returns the fuzzer's output."""
+    """One run of the fuzzer in a fresh guest (2 GiB; heapdebug: a write to freed kernel memory becomes a warning; pagedebug: a freed page is filled with
+    0x6B, so a page table or a page used after it was freed fails at once, and a write to a free page becomes a warning; LNXFUZZ_CMDLINE replaces the
+    command line), as the user reimu; then the shell must still answer, the kernel objects counted in /proc/kstats must come back to what they were before,
+    and the serial log must show no panic, exception, lockup or warning. Returns the fuzzer's output."""
     import time
-    with guest(f"{name}-{seed}", cmdline="text heapdebug", mem="2G") as vm:
+    with guest(f"{name}-{seed}", cmdline=os.environ.get("LNXFUZZ_CMDLINE", "text heapdebug pagedebug"), mem="2G") as vm:
         # a short run first: what the kernel makes once and keeps (a kernel thread started on first use, a directory) belongs to the baseline
         run_cmd(vm, f"linux {FUZZ} seed={seed + 100000} time=4 workers=2 threads=2", 200)
-        before, tasks_before = kstats(vm), task_names(vm)
+        before, tasks_before, pids_before = kstats(vm), task_names(vm), user_pids(vm)
         cmd = f"linux {FUZZ} seed={seed} time={secs} workers={workers} threads={threads}"
         out, rc = run_cmd(vm, cmd, secs + 180)
         assert "lnx_fuzz: done" in out and rc == 0, f"lnx_fuzz seed={seed}: status {rc}\n{out[-3000:]}"
         alive, rc2 = run_cmd(vm, "echo the shell still answers", 60)
         assert "the shell still answers" in alive, alive
+        # The fuzzer's own leftovers are user processes, not the kernel's: a worker's descendant that left the worker's process group (setsid, setpgid), or
+        # one that loops on a fault in its own handler, outlives the supervisor, which ends only its workers. Each is ended here with SIGKILL, so that what is
+        # compared below is the kernel's own objects; a process SIGKILL cannot end stays, and the comparison fails with it.
+        leftovers = [p for p in user_pids(vm) if p not in pids_before]
+        if leftovers:
+            print(f"lnx_fuzz seed={seed}: leftover processes ended with SIGKILL: {leftovers}")
+            run_cmd(vm, "kill -9 " + " ".join(map(str, leftovers)), 60)
         deadline = time.time() + scaled(90)
         while True:
             after = kstats(vm)
@@ -329,13 +384,15 @@ def fuzz_run(seed, secs, workers=3, threads=3, name="t-rla-fuzz"):
         if lost:
             tasks_after = task_names(vm)
             new = [t for t in tasks_after if t not in tasks_before]
-            raise AssertionError(f"lnx_fuzz seed={seed}: kernel objects did not come back (before, after): {lost}; tasks that are new: {new}")
+            raise AssertionError(f"lnx_fuzz seed={seed}: kernel objects did not come back (before, after): {lost}; tasks that are new: {new}; "
+                                 f"leftover processes ended with SIGKILL: {leftovers}")
         return out
 
 
 @test
-@xfail(reason="finding 25 stands (cause not found): long runs of some seeds end in a triple fault, a panic whose report faults, or a task SIGKILL cannot "
-              "end, on 830fa7db as well; the default half minute of seed 1 has always passed", strict=False)
+@xfail(reason="finding 28 stands: long runs of some seeds (3 at 300 s) leave UNIX sockets that hold their own descriptors, with the pipes and files queued "
+              "behind them, and the kernel objects do not come back; finding 25 is fixed (2026-12-15, second round); the default half minute of seed 1 passes",
+       strict=False)
 def review_linuxabi_fuzz():
     """The fuzzer for half a minute (three workers of three threads, seed 1; LNXFUZZ_SEEDS=1,2,3, LNXFUZZ_TIME=SECONDS, LNXFUZZ_WORKERS and LNXFUZZ_THREADS
     run it longer or wider, one fresh guest per seed): SHOULD end with "lnx_fuzz: done" (no worker that SIGKILL cannot end, no call that wrote past its buffer or returned more than it was asked for),

@@ -141,6 +141,8 @@ typedef struct Process {
     struct KTimer *ktimers;         /* POSIX timers (timer_create); dropped at execve and at exit */
     int  ktimer_next_id;
     u64  dead_ticks, dead_utime;    /* cpu_ticks and utime_ticks of the threads that have ended */
+    u64  fault_log_sec;             /* the user faults announced on the console (process_user_fault): the second counted in, */
+    u32  fault_log_n, fault_log_held;   /* the lines in it, and the lines held back since the last one shown */
     u64  child_ticks, child_utime;  /* the same for the children this process has waited for, and their waited-for children (times, getrusage) */
     Rlimits rlim;                   /* getrlimit / setrlimit: set to the defaults by process_alloc, copied by fork (kernel/sys/rlimit.c) */
 } Process;

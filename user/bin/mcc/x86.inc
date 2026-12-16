@@ -1,6 +1,8 @@
 /* x86.inc -- output sections, relocations and the x86-64 instruction encoder used by the code generator. */
 
+/* The six usual output sections come first; __attribute__((section("name"))) adds named ones after them (obj.inc writes them all). */
 enum { SEC_TEXT, SEC_DATA, SEC_RODATA, SEC_BSS, SEC_TDATA, SEC_TBSS, SEC_NUM };
+#define SEC_MAX 64
 
 typedef struct {
     u32 offset;
@@ -17,7 +19,62 @@ typedef struct {
     int nrel, caprel;
 } OutSec;
 
-static OutSec osec[SEC_NUM];
+static OutSec osec[SEC_MAX];
+static int nsec = SEC_NUM;       /* sections in use: the six fixed ones, then the named ones */
+static char *osec_name[SEC_MAX]; /* the named sections: name, flags, NOBITS or not (the fixed ones are described in obj.inc) */
+static u64 osec_flags[SEC_MAX];
+static bool osec_nobits[SEC_MAX];
+static int cur_text = SEC_TEXT;  /* the section the function being generated goes to */
+static Token *gen_tok;           /* the node being generated, for the -mgeneral-regs-only diagnostic */
+
+static bool sec_is_nobits(int s) {
+    return s == SEC_BSS || s == SEC_TBSS || (s >= SEC_NUM && osec_nobits[s]);
+}
+
+/* The section called `name`, made on first use with these flags.  ".text", ".data", ".rodata" and ".bss" are the fixed sections; asking for one
+ * section with two different sets of flags (a function and a variable, or const and writable data) is gcc's "section type conflict". */
+static int named_section(const char *name, u64 flags, bool nobits, Token *tok) {
+    static const char *fixed[] = {".text", ".data", ".rodata", ".bss"};
+    static const u64 fixed_flags[] = {SHF_ALLOC | SHF_EXECINSTR, SHF_ALLOC | SHF_WRITE, SHF_ALLOC, SHF_ALLOC | SHF_WRITE};
+    int found = -1;
+    u64 have = 0;
+    bool have_nobits = false;
+    for (int i = 0; i < 4; i++)
+        if (!strcmp(name, fixed[i])) {
+            found = i == 0 ? SEC_TEXT : i == 1 ? SEC_DATA : i == 2 ? SEC_RODATA : SEC_BSS;
+            have = fixed_flags[i];
+            have_nobits = found == SEC_BSS;
+        }
+    for (int s = SEC_NUM; s < nsec && found < 0; s++)
+        if (!strcmp(osec_name[s], name)) {
+            found = s;
+            have = osec_flags[s];
+            have_nobits = osec_nobits[s];
+        }
+    if (found >= 0) {
+        if (have != flags || have_nobits != nobits) {
+            if (tok) error_tok(tok, "section type conflict: '%s' already holds a different kind of object", name);
+            fatal("section type conflict: '%s'", name);
+        }
+        return found;
+    }
+    if (nsec == SEC_MAX) fatal("too many named sections (at most %d in one file)", SEC_MAX - SEC_NUM);
+    int s = nsec++;
+    memset(&osec[s], 0, sizeof osec[s]);
+    osec_name[s] = xstrdup(name);
+    osec_flags[s] = flags;
+    osec_nobits[s] = nobits;
+    return s;
+}
+
+/* Every instruction the code generator emits for floating point passes here: with -mgeneral-regs-only (the kernel, which never saves the
+ * SSE state of the code it interrupts) that is an error at the expression that wanted it.  Inline assembly is the programmer's own
+ * business (fxsave, ldmxcsr ...) and does not come through here. */
+static void need_sse(void) {
+    if (!general_regs_only) return;
+    if (gen_tok) error_tok(gen_tok, "floating point is not allowed with -mgeneral-regs-only");
+    fatal("floating point is not allowed with -mgeneral-regs-only");
+}
 
 enum { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15 };
 enum { CC_O, CC_NO, CC_B, CC_AE, CC_E, CC_NE, CC_BE, CC_A, CC_S, CC_NS, CC_P, CC_NP, CC_L, CC_GE, CC_LE, CC_G };
@@ -33,11 +90,11 @@ typedef struct {
 } Mem;
 
 static Buf *TB(void) {
-    return &osec[SEC_TEXT].data;
+    return &osec[cur_text].data;
 }
 
 static int cur_pos(void) {
-    return (int)osec[SEC_TEXT].data.len;
+    return (int)osec[cur_text].data.len;
 }
 
 static void e1(int b) {
@@ -113,7 +170,7 @@ static void put_mem(int reg, Mem m, int imm_after) {
         e1((r << 3) | 5);
         int pos = cur_pos();
         e4(0);
-        if (m.sym) add_reloc(SEC_TEXT, (u32)pos, m.reloc, m.sym, (i64)m.disp - 4 - imm_after);
+        if (m.sym) add_reloc(cur_text, (u32)pos, m.reloc, m.sym, (i64)m.disp - 4 - imm_after);
         return;
     }
     int b = m.base & 7;
@@ -373,10 +430,12 @@ static void mov_mi32(Mem m, int size, i32 imm) {
 /* ---- SSE */
 
 static void sse_rr(int pfx, int op, int reg, int rm) {
+    need_sse();
     i_rr(pfx, 0, op, reg, rm, 0);
 }
 
 static void sse_rm(int pfx, int op, int reg, Mem m) {
+    need_sse();
     i_rm(pfx, 0, op, reg, m, 0, 0);
 }
 
@@ -387,6 +446,7 @@ static void movsd_store(Mem m, int x) { sse_rm(0xF2, 0x0F11, x, m); }
 static void movaps_rr(int dst, int src) { sse_rr(0, 0x0F28, dst, src); }
 
 static void movq_xmm_r(int x, int r) { /* movq xmm, r64 */
+    need_sse();
     e1(0x66);
     rex(1, x, 0, r, 0);
     e1(0x0F);
@@ -395,6 +455,7 @@ static void movq_xmm_r(int x, int r) { /* movq xmm, r64 */
 }
 
 static void movq_r_xmm(int r, int x) { /* movq r64, xmm */
+    need_sse();
     e1(0x66);
     rex(1, x, 0, r, 0);
     e1(0x0F);
@@ -403,6 +464,7 @@ static void movq_r_xmm(int r, int x) { /* movq r64, xmm */
 }
 
 static void movd_xmm_r(int x, int r) {
+    need_sse();
     e1(0x66);
     rex(0, x, 0, r, 0);
     e1(0x0F);
@@ -411,6 +473,7 @@ static void movd_xmm_r(int x, int r) {
 }
 
 static void movd_r_xmm(int r, int x) {
+    need_sse();
     e1(0x66);
     rex(0, x, 0, r, 0);
     e1(0x0F);
@@ -419,18 +482,22 @@ static void movd_r_xmm(int r, int x) {
 }
 
 static void cvtsi2fp(bool dbl, int w, int x, int r) { /* cvtsi2ss/sd xmm, r32/r64 */
+    need_sse();
     i_rr(dbl ? 0xF2 : 0xF3, w, 0x0F2A, x, r, 0);
 }
 
 static void cvttfp2si(bool dbl, int w, int r, int x) { /* cvttss2si/cvttsd2si r, xmm */
+    need_sse();
     i_rr(dbl ? 0xF2 : 0xF3, w, 0x0F2C, r, x, 0);
 }
 
 static void ucomi(bool dbl, int a, int b) { /* ucomiss/ucomisd a, b */
+    need_sse();
     i_rr(dbl ? 0x66 : 0, 0, 0x0F2E, a, b, 0);
 }
 
 static void xorp(bool dbl, int a, int b) {
+    need_sse();
     i_rr(dbl ? 0x66 : 0, 0, 0x0F57, a, b, 0);
 }
 
@@ -508,6 +575,6 @@ static void resolve_fixups(void) {
 
 static void call_sym(Obj *fn) {
     e1(0xE8);
-    add_reloc(SEC_TEXT, (u32)cur_pos(), fn->is_definition && fn->is_static ? R_X86_64_PC32 : R_X86_64_PLT32, fn, -4);
+    add_reloc(cur_text, (u32)cur_pos(), fn->is_definition && fn->is_static ? R_X86_64_PC32 : R_X86_64_PLT32, fn, -4);
     e4(0);
 }

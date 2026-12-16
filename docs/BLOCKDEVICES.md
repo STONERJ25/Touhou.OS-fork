@@ -197,8 +197,10 @@ deliberately does not touch a RAID-mode controller (a RAID member driven as a pl
 
 Other things worth knowing:
 
-* The driver is **polled**: it never touches interrupt routing (IOAPIC, `_PRT`, MSI), the most fragile part of real PCs. PCI INTx is disabled
-  for both controllers; the AHCI `GHC.IE` is cleared; NVMe queues are created without interrupts. Idle cost is zero (no background thread).
+* The drivers are polled unless the controller has MSI (AHCI) or MSI-X (NVMe) and the command line allows it (SMP phase E, docs/SMP.md
+  "State: phase E"): then a command's completion interrupts and the waiting thread sleeps on it, 100 ms at most before it looks anyway
+  (`ahci.irq=poll`, `nvme.irq=poll`, `irq=poll` keep them polled). PCI INTx is disabled for both controllers either way (`_PRT` is never
+  used). Idle cost is zero (no background thread).
 * `AHCI` ports and `NVMe` controllers the firmware has already initialised are handled: the engine is stopped before the lists are replaced,
   the NVMe controller is disabled before its queues are replaced. **Known gap, outside these files:** the loader hands the firmware's
   `EfiBootServicesData` memory to the allocator as free RAM (`boot/main.c`), and the drivers only run in `kmain` after `pci_init`; between

@@ -8,8 +8,14 @@
  * own PRP list page), completions are matched by command id and the phase tag. Buffers that are not dword aligned go
  * through a bounce buffer. Waiting is a short spin followed by 1 ms sleeps, so idle costs nothing and SSD-speed
  * transfers still flow. A controller that sets CSTS.CFS or stops answering is disabled and every later request fails fast
- * with -EIO; nothing ever waits forever. No interrupts, no hot-plug, no power-state management, no shutdown
- * notification (see docs/BLOCKDEVICES.md).
+ * with -EIO; nothing ever waits forever. No hot-plug, no power-state management, no shutdown notification (see
+ * docs/BLOCKDEVICES.md).
+ *
+ * Interrupts (SMP phase E, docs/SMP.md): when the controller has MSI-X (or MSI) and the command line allows it, vector 0 of the function is
+ * set up (pci_irq_enable), the I/O completion queue is created with interrupts enabled on that vector (NVMe 1.4, Create I/O Completion Queue:
+ * CDW11 IEN, IV 0; the admin queue always reports to vector 0), and a waiter sleeps on the interrupt (IrqWait) with a 100 ms safety net
+ * instead of a millisecond at a time. The handler only wakes the waiter: the completion entries are read, and the doorbell rung, by the
+ * thread that submitted the commands, as before. "nvme.irq=poll" keeps this driver polled.
  */
 #include "kernel.h"
 #include "blk.h"
@@ -139,6 +145,11 @@ struct NvmeCtrl {
     u32    last_status;                         /* status field of the last failed admin command */
 
     bool   dead;
+    int    irq;                                 /* PCI_IRQ_MSIX / PCI_IRQ_MSI: completions interrupt; 0: polled */
+    IrqWait irqw;
+    u32    n_waits, n_irq_wakes, n_net_wakes, n_poll_sleeps;    /* waits that slept; ended by an interrupt; by the 100 ms safety net; polled 1 ms sleeps */
+    u32    n_small;                             /* reads of at most 4 KiB, and their time in the driver (TSC counts): the latency /proc/nvme shows */
+    u64    small_tsc, small_max;
     NvmeNs *ns[NVME_MAX_NS];
     int    nns;
     u32    n_cmds, n_errors, n_flushes, n_bounced;
@@ -212,10 +223,43 @@ static bool queue_alloc(NvmeCtrl *c, NvmeQueue *q, u16 id, u16 depth) {
     return true;
 }
 
-/* Waits for a completion to appear (true) or for the controller to report a fatal status / the timeout to pass (false). */
+/* Waits for a completion to appear (true) or for the controller to report a fatal status / the timeout to pass (false). Polled: a short spin, then
+ * sleeps of a millisecond (BLK_POLL). With interrupts: a shorter spin, then sleeps that the completion's interrupt ends, each at most 100 ms (the
+ * safety net: a lost interrupt costs that much latency, never the request). The sequence is read before the queue is looked at, so a completion
+ * that arrives between the look and the sleep ends the sleep at once. */
 static bool wait_cqe(NvmeCtrl *c, NvmeQueue *q, u32 timeout_ms) {
-    BLK_POLL(cq_ready(q) || (REG32(c, NVME_CSTS) & CSTS_CFS), timeout_ms);
+    if (!c->irq) {
+        for (int s = 0; s < 32; s++) {                              /* (BLK_POLL's spin, kept here to count the sleeps that follow it) */
+            if (cq_ready(q) || (REG32(c, NVME_CSTS) & CSTS_CFS)) return cq_ready(q);
+            udelay(3);
+        }
+        u64 end = uptime_ms() + (u64)timeout_ms + 1;
+        while (!cq_ready(q) && !(REG32(c, NVME_CSTS) & CSTS_CFS) && uptime_ms() < end) {
+            c->n_poll_sleeps++;
+            task_sleep_ms(1);
+        }
+        return cq_ready(q);
+    }
+    for (int s = 0; s < 8; s++) {
+        if (cq_ready(q) || (REG32(c, NVME_CSTS) & CSTS_CFS)) return cq_ready(q);
+        udelay(3);
+    }
+    u64 end = uptime_ms() + (u64)timeout_ms + 1;
+    for (;;) {
+        u32 seen = irqwait_seq(&c->irqw);
+        if (cq_ready(q) || (REG32(c, NVME_CSTS) & CSTS_CFS)) break;
+        u64 now = uptime_ms();
+        if (now >= end) break;
+        c->n_waits++;
+        if (irqwait_sleep(&c->irqw, seen, MIN(end - now, (u64)100))) c->n_irq_wakes++;
+        else if (cq_ready(q)) c->n_net_wakes++;                     /* the completion was there, its interrupt was not */
+    }
     return cq_ready(q);
+}
+
+static void nvme_irq(void *ctx) {
+    NvmeCtrl *c = ctx;
+    irqwait_post(&c->irqw);
 }
 
 /*
@@ -430,6 +474,7 @@ static int nvme_rw(NvmeNs *ns, u64 lba, u32 count, void *buf, bool write) {
     if (c->dead) { mutex_unlock(&c->io_lock); return -EIO; }
     int rc = 0;
     u32 ss = ns->sector_size;
+    u64 t0 = rdtsc(), count0 = count;
     if (!g_force_bounce && !((u64)buf & 3) && buf_dma_low(buf, (size_t)count * ss, g_data_limit)) {
         rc = rw_direct(ns, lba, count, buf, write);
     } else if (!ensure_bounce(c)) {
@@ -448,6 +493,12 @@ static int nvme_rw(NvmeNs *ns, u64 lba, u32 count, void *buf, bool write) {
             lba += n;
             count -= n;
         }
+    }
+    if (!write && !rc && count0 * ss <= 4096) {
+        u64 dt = rdtsc() - t0;
+        c->n_small++;
+        c->small_tsc += dt;
+        if (dt > c->small_max) c->small_max = dt;
     }
     mutex_unlock(&c->io_lock);
     return rc;
@@ -556,7 +607,8 @@ static bool create_io_queues(NvmeCtrl *c) {
     if (!queue_alloc(c, &c->io, 1, depth)) return false;
     if (c->window >= depth) c->window = depth - 1;
 
-    NvmeCmd cq = { .opc = ADM_CREATE_CQ, .prp1 = c->io.cq_phys, .cdw10 = ((u32)(depth - 1) << 16) | 1u, .cdw11 = 0x1 /* physically contiguous, no interrupts */ };
+    /* CDW11: physically contiguous (bit 0); with interrupts IEN (bit 1) and interrupt vector 0 (bits 31:16), the admin queue's own */
+    NvmeCmd cq = { .opc = ADM_CREATE_CQ, .prp1 = c->io.cq_phys, .cdw10 = ((u32)(depth - 1) << 16) | 1u, .cdw11 = c->irq ? 0x3u : 0x1u };
     if (nvme_admin(c, &cq, NULL, T_ADMIN_MS)) return false;
     NvmeCmd sq = { .opc = ADM_CREATE_SQ, .prp1 = c->io.sq_phys, .cdw10 = ((u32)(depth - 1) << 16) | 1u, .cdw11 = (1u << 16) | 0x1 };
     if (nvme_admin(c, &sq, NULL, T_ADMIN_MS)) return false;
@@ -617,6 +669,7 @@ static void ctrl_probe(PciDev *pci) {
     c->index = g_nctrl;
     mutex_init(&c->admin_lock);
     mutex_init(&c->io_lock);
+    irqwait_init(&c->irqw);
 
     pci_enable(pci, PCI_CMD_MEM | PCI_CMD_MASTER);
     c->regs = pci_map_bar(pci, 0);
@@ -676,6 +729,9 @@ static void ctrl_probe(PciDev *pci) {
         c->dead = true;
         return;
     }
+    char iname[16];
+    snprintf(iname, sizeof iname, "nvme%d", c->index);
+    c->irq = pci_irq_enable(pci, iname, nvme_irq, c);              /* from here the admin queue's completions interrupt (vector 0) */
 
     if (nvme_identify(c, 1, 0)) { klog("Kappa", "nvme%d: identify controller failed; skipped", c->index); return; }
     parse_controller(c);
@@ -729,6 +785,13 @@ static size_t gen_proc_nvme(char *buf, size_t cap) {
         for (int i = 0; i < c->nns && n + 200 < cap; i++)
             n += (size_t)snprintf(buf + n, cap - n, "  nsid %u %s %lu x %u\n", c->ns[i]->nsid, c->ns[i]->bd->name, (unsigned long)c->ns[i]->sectors,
                                   c->ns[i]->sector_size);
+        u64 mhz = timer_tsc_mhz() ? timer_tsc_mhz() : 1;
+        if (c->irq)
+            n += (size_t)snprintf(buf + n, cap - n, "  irq %s vector %#x interrupts %lu waits %u woken %u safetynet %u", pci_irq_name(c->pci), c->pci->irq_vector,
+                                  (unsigned long)irq_vector_count(c->pci->irq_vector), c->n_waits, c->n_irq_wakes, c->n_net_wakes);
+        else n += (size_t)snprintf(buf + n, cap - n, "  irq polled sleeps %u", c->n_poll_sleeps);
+        n += (size_t)snprintf(buf + n, cap - n, " reads4k %u avg_us %lu max_us %lu\n", c->n_small, (unsigned long)(c->n_small ? c->small_tsc / c->n_small / mhz : 0),
+                              (unsigned long)(c->small_max / mhz));
     }
     return n;
 }

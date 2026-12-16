@@ -1,0 +1,45 @@
+# The kernel's layout for mld (mld --layout kernel.layout): kernel/linker.ld written in mld's own words (user/bin/mcc/ld.inc,
+# "the kernel layout"). Higher half, one PT_LOAD per permission (R-X, R--, RW-, R-- for the symbol table), .ksyms last so that
+# its size never moves another symbol (tools/mcc_kernel.py links twice: the second time with the table of the first).
+# Keep it in step with kernel/linker.ld: tests/host/test_mcc_kernel_layout.py compares the two.
+
+entry   _start
+base    0xFFFFFFFF80000000
+symbol  __kernel_start
+
+segment text rx
+section .text 4096
+symbol  __text_start
+input   .text .text.*
+align   4096
+symbol  __text_end
+
+segment rodata r
+section .rodata 4096
+symbol  __rodata_start
+input   .rodata .rodata.*
+align   8
+symbol  __initcall_start
+input   .initcall
+symbol  __initcall_end
+align   4096
+symbol  __rodata_end
+
+segment data rw
+section .data 4096
+symbol  __data_start
+input   .data .data.*
+align   8
+section .bss
+symbol  __bss_start
+input   .bss .bss.* COMMON
+align   4096
+symbol  __bss_end
+
+segment ksyms r
+section .ksyms 4096
+symbol  __ksyms_start
+input   .ksyms
+align   8
+symbol  __ksyms_end
+symbol  __kernel_end

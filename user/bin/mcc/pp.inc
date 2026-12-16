@@ -871,6 +871,15 @@ static Token *time_macro(Token *tmpl) {
 static void make_date_time(void) {
     static const char *mon[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
     long long t = (long long)time(NULL);
+    /* SOURCE_DATE_EPOCH (the reproducible-builds convention gcc and clang follow): __DATE__ and __TIME__ of that moment, so that two builds
+     * of the same sources are the same bytes (the kernel's panic record carries __DATE__ " " __TIME__; tests/case_selfhost_kernel.py
+     * compares the kernel the guest builds with the host's) */
+    const char *sde = getenv("SOURCE_DATE_EPOCH");
+    if (sde && *sde) {
+        char *end;
+        long long v = strtoll(sde, &end, 10);
+        if (!*end && v >= 0) t = v;
+    }
     long long days = t / 86400, secs = t % 86400;
     if (secs < 0) {
         secs += 86400;

@@ -8,7 +8,8 @@
  * Giant is the big lock of phase B: irq_save() and irq_restore() (kernel/include/cpu.h) keep their meaning, "exclusive against everything else
  * that has interrupts off", and take and give back Giant, recursively per CPU. The depth belongs to the running task: schedule() keeps it in the
  * Task across the switch, a new task starts outside every section (task_first_run gives Giant back), and the way back to ring 3 checks that
- * nothing is held. In phase B one CPU runs everything, so Giant is never contended; what it buys now is the bookkeeping that phase C relies on.
+ * nothing is held. With the others parked (phase B, the default) Giant is never contended; with smp=run (phase C) every CPU that runs tasks takes it,
+ * /proc/lock_stat counts how often one had to wait, and every waiter answers TLB shootdowns while it spins (smp.h's cpu_relax_serving).
  *
  * The checker (on everywhere; a report is a KWARN, counted in /proc/kstats): spinlocks are taken in increasing rank (LOCK_RANK_*), never while
  * interrupts are on, never held into schedule(); a spinlock held for more than 10 ms and a wait of more than a second are reported with the
@@ -58,6 +59,7 @@ void spin_unlock_irqrestore(Spinlock *l, u64 flags);
 /* Giant (the inline halves are irq_save and irq_restore in cpu.h) */
 u32  giant_release_all(void);           /* interrupts off: gives the CPU's whole depth back (the page-fault path before it turns interrupts on); returns it */
 void giant_reacquire(u32 depth);        /* interrupts off: takes that depth again */
+void giant_panic_take(void);            /* the panic, the others stopped: Giant is this CPU's from now on, whoever held it (never given back) */
 void giant_check_user_return_slow(void);
 static inline void giant_check_user_return(void) {      /* on the way back to ring 3: nothing may be held */
     Cpu *c = this_cpu();

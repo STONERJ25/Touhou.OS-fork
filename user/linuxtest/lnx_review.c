@@ -829,13 +829,86 @@ static void case_sockclose(int secs) {
     lnx_puts(g_count[0] > 0 && g_count[1] > 0 ? "both threads ran\n" : "a thread did not run\n");
 }
 
+/* finding 25, the worker SIGKILL could not end: mmap of a signalfd (or a pidfd: regular files to look at, with no file system behind them). Linux answers
+ * ENODEV. Before the fix the mapping was "read" page by page with the address-space lock held, and a signalfd's read waits for a signal: the thread slept
+ * there, a sibling that wanted the lock (an mmap of its own, or a page fault) waited for it without being interruptible, and SIGKILL told only that sibling,
+ * the first thread of the process: nobody woke, and the child could not be ended. The child here maps both; the parent ends it after a second and a half
+ * and waits five seconds for it. */
+static void lock_wanter(void *arg) { (void)arg; sleep_ms(300); u8 *m = map_anon(4096); if (m) m[0] = 1; }
+
+static int fd_mapper(void) {
+    u64 mask = 1UL << (10 - 1);                             /* SIGUSR1: never sent */
+    int sfd = (int)lnx_sys4(L_signalfd4, -1, &mask, 8, 0);
+    int pfd = (int)lnx_sys2(L_pidfd_open, lnx_sys0(L_getpid), 0);
+    spawn(lock_wanter, 0);                                  /* (the newest thread is the first of the process) */
+    long a = lnx_sys6(L_mmap, 0, 8192, 1, MAP_PRIVATE_, sfd, 0);                /* PROT_READ */
+    long b = lnx_sys6(L_mmap, 0, 8192, 1, MAP_PRIVATE_, pfd, 0);
+    sleep_ms(500);                                          /* the other thread's mapping is made meanwhile */
+    return (a == -19 ? 0 : 1) | (b == -19 ? 0 : 2);         /* ENODEV both */
+}
+
+static void case_fdmap(void) {
+    long pid = lnx_sys0(L_fork);
+    if (pid == 0) lnx_exit(fd_mapper());
+    if (pid < 0) { fail("fork"); return; }
+    sleep_ms(1500);
+    lnx_sys2(L_kill, pid, 9);
+    int st = 0;
+    long r = 0;
+    for (int i = 0; i < 50 && r == 0; i++) { r = lnx_sys4(L_wait4, pid, &st, 1, 0); if (r == 0) sleep_ms(100); }     /* WNOHANG */
+    if (r != pid) { fail("SIGKILL did not end the child in 5 s"); return; }
+    put_status("the child", st);
+    if (st != 0) fail("mmap of a signalfd or a pidfd was not ENODEV (bit 1: the signalfd, bit 2: the pidfd), or the child was killed while it waited");
+}
+
+/* finding 28: a unix socket whose own descriptor waits in its receive queue (SCM_RIGHTS) once the program has closed both ends. Nothing can ever receive it, so
+ * it holds itself (and whatever else waits in its queue) for good; Linux collects such cycles (the garbage collector of unix(7) descriptors in flight). */
+static long kstat(const char *key) {
+    static char buf[4096];
+    long n = read_file("/proc/kstats", buf, (long)sizeof buf - 1);
+    if (n <= 0) return -1;
+    buf[n] = 0;
+    long kl = 0;
+    while (key[kl]) kl++;
+    for (long i = 0; i + kl < n; i++) {
+        long m = 0;
+        while (m < kl && buf[i + m] == key[m]) m++;
+        if ((i == 0 || buf[i - 1] == '\n') && m == kl && (buf[i + kl] == ' ' || buf[i + kl] == ':')) {      /* "key value" (kernel/warn.c) */
+            long v = 0, j = i + kl + 1;
+            while (buf[j] == ' ') j++;
+            while (buf[j] >= '0' && buf[j] <= '9') v = v * 10 + (buf[j++] - '0');
+            return v;
+        }
+    }
+    return -1;
+}
+
+static void case_scmcycle(void) {
+    long s0 = kstat("unix_sockets"), f0 = kstat("files");
+    for (int i = 0; i < 20; i++) {
+        int sv[2];
+        if (lnx_sys4(53, 1, 1, 0, (long)sv) < 0) { fail("socketpair"); return; }           /* AF_UNIX, SOCK_STREAM */
+        struct { u64 len; int level, type; int fd; int pad; } cm = { 20, 1, 1, sv[1], 0 };   /* SOL_SOCKET, SCM_RIGHTS: the second end's own descriptor */
+        struct { void *base; u64 len; } iov = { (void *)"x", 1 };
+        struct { void *name; u32 namelen, pad; void *iov; u64 iovlen; void *control; u64 controllen; int flags, pad2; } msg = { 0, 0, 0, &iov, 1, &cm, 24, 0, 0 };
+        if (lnx_sys3(46, sv[0], (long)&msg, 0) != 1) fail("sendmsg");                    /* it arrives in sv[1]'s queue */
+        lnx_sys1(L_close, sv[0]);
+        lnx_sys1(L_close, sv[1]);
+    }
+    sleep_ms(200);
+    long s1 = kstat("unix_sockets"), f1 = kstat("files");
+    lnx_puts("unix_sockets "); lnx_putl(s0); lnx_puts(" -> "); lnx_putl(s1); lnx_puts(", files "); lnx_putl(f0); lnx_puts(" -> "); lnx_putl(f1); lnx_puts("\n");
+    if (s0 < 0 || s1 < 0) fail("/proc/kstats has no unix_sockets");
+    else if (s1 > s0 || f1 > f0) fail("sockets that hold their own descriptors were never freed");
+}
+
 /* ---------------------------------------------------------------- main */
 
 void lnx_main(long *sp) {
     int argc = (int)sp[0];
     char **argv = (char **)(sp + 1);
     if (argc < 2) {
-        lnx_puts("usage: lnx_review tls|settid ADDR...|rip|epolldepth|epollcycle S|bigmap|cmdline|procname|unixname|timer S|sigfd|fxarea|lookups S|chdir S|procfd S|sharedwrite|futexwait|mremaplimit|vnodes|bigfork|mmaptrunc S|sockclose S\n");
+        lnx_puts("usage: lnx_review tls|settid ADDR...|rip|epolldepth|epollcycle S|bigmap|cmdline|procname|unixname|timer S|sigfd|fxarea|lookups S|chdir S|procfd S|sharedwrite|futexwait|mremaplimit|vnodes|bigfork|mmaptrunc S|sockclose S|scmcycle|fdmap\n");
         lnx_exit(2);
     }
     g_case = argv[1];
@@ -862,6 +935,8 @@ void lnx_main(long *sp) {
     else if (lnx_streq(g_case, "futexwait")) case_futexwait();
     else if (lnx_streq(g_case, "mremaplimit")) case_mremaplimit();
     else if (lnx_streq(g_case, "vnodes")) case_vnodes();
+    else if (lnx_streq(g_case, "scmcycle")) case_scmcycle();
+    else if (lnx_streq(g_case, "fdmap")) case_fdmap();
     else { put2("unknown case ", g_case); lnx_puts("\n"); lnx_exit(2); }
     verdict();
 }

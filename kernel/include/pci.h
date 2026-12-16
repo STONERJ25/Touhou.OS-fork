@@ -1,9 +1,10 @@
 /*
  * PCI bus: enumeration through the legacy 0xCF8/0xCFC mechanism (enough for every device we drive), BAR decoding,
- * capability lookup, and DMA-safe buffer allocation.
+ * capability lookup, MSI and MSI-X, and DMA-safe buffer allocation.
  *
- * Drivers poll (from a kernel thread) rather than taking interrupts: interrupt routing is the most fragile part of
- * real PC hardware, polling at 1 kHz costs nothing measurable and works everywhere.
+ * Drivers keep their threads. A device with MSI-X or MSI interrupts (SMP phase E, docs/SMP.md): its handler wakes the driver's thread, which
+ * waits with a 100 ms safety net (IrqWait, irq.h) instead of sleeping a millisecond at a time. A device without either, and every device
+ * with "irq=poll" or "msi=off" on the command line, is polled from a kernel thread as before: PCI INTx would need the firmware's AML routing.
  */
 #ifndef K_PCI_H
 #define K_PCI_H
@@ -29,7 +30,16 @@ typedef struct PciDev {
     void *driver_data;
     const char *driver;         /* name of the driver that claimed the device, or NULL */
     struct PciDev *next;
+    /* interrupts (pci_irq_enable): the kind in use, its capability, the vector, the mapped MSI-X table */
+    u8  irq_kind;               /* PCI_IRQ_NONE, PCI_IRQ_MSI, PCI_IRQ_MSIX */
+    u8  irq_cap;
+    int irq_vector;
+    volatile u32 *msix_table;
 } PciDev;
+
+#define PCI_IRQ_NONE 0
+#define PCI_IRQ_MSI  1
+#define PCI_IRQ_MSIX 2
 
 #define PCI_CMD_IO        0x1
 #define PCI_CMD_MEM       0x2
@@ -62,6 +72,19 @@ void  pci_enable(PciDev *d, u16 command_bits);       /* wakes the function (pci_
 bool  pci_display_bar(paddr_t addr, u64 len, paddr_t *base, u64 *size, bool *prefetch);   /* the memory BAR of a display adapter holding [addr, addr+len) */
 u8    pci_find_cap(const PciDev *d, u8 cap_id);      /* config-space offset of the capability, or 0 */
 void *pci_map_bar(PciDev *d, int bar);               /* uncached mapping of a memory BAR (cached in d->bar[bar].virt) */
+
+/* ---- MSI and MSI-X (SMP phase E) ---- */
+/* One interrupt vector for the function, by MSI-X (preferred: maskable per vector) or MSI, to CPU 0, edge triggered; INTx off. fn runs in interrupt
+ * context (irq.h). Returns PCI_IRQ_MSIX or PCI_IRQ_MSI, or PCI_IRQ_NONE when the driver must go on polling: no capability, "irq=poll" or "msi=off",
+ * no vector left, or "msix=off" (MSI only) / "<driver>.irq=poll" (that driver only: the name without its number, "nvme0" -> "nvme", or up to a
+ * colon, "e1000:eth0" -> "e1000"). The name is also the row's name in /proc/interrupts. */
+int   pci_irq_enable(PciDev *d, const char *name, void (*fn)(void *ctx), void *ctx);
+#define PCI_IRQ_ALLOW_MSI  (1u << PCI_IRQ_MSI)
+#define PCI_IRQ_ALLOW_MSIX (1u << PCI_IRQ_MSIX)
+int   pci_irq_enable_as(PciDev *d, const char *name, void (*fn)(void *ctx), void *ctx, unsigned allow);   /* the same, with the kinds a driver can use */
+void  pci_irq_disable(PciDev *d);                    /* the message off, the vector freed: back to polling */
+void  pci_irq_mask(PciDev *d, bool masked);          /* MSI-X: the entry's mask bit; MSI: the per-vector mask when the capability has one */
+const char *pci_irq_name(const PciDev *d);           /* "MSI-X", "MSI" or "polled" */
 
 /* ---- DMA ---- */
 /* Zeroed, physically contiguous, page-aligned memory reachable through the direct map. *phys receives the bus address

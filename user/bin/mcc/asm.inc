@@ -737,8 +737,8 @@ static void asm_instruction(char *text) {
     static const struct {
         const char *name;
         int op, ext;
-    } memext[] = {{"lgdt", 0x0F01, 2}, {"lidt", 0x0F01, 3}, {"invlpg", 0x0F01, 7}, {"clflush", 0x0FAE, 7}, {"fxsave", 0x0FAE, 0}, {"fxrstor", 0x0FAE, 1},
-                  {"ldmxcsr", 0x0FAE, 2}, {"stmxcsr", 0x0FAE, 3}, {"ltr", 0x0F00, 3}, {"lldt", 0x0F00, 2}};
+    } memext[] = {{"lgdt", 0x0F01, 2}, {"lidt", 0x0F01, 3}, {"sgdt", 0x0F01, 0}, {"sidt", 0x0F01, 1}, {"invlpg", 0x0F01, 7}, {"clflush", 0x0FAE, 7},
+                  {"fxsave", 0x0FAE, 0}, {"fxrstor", 0x0FAE, 1}, {"ldmxcsr", 0x0FAE, 2}, {"stmxcsr", 0x0FAE, 3}, {"ltr", 0x0F00, 3}, {"lldt", 0x0F00, 2}};
     for (size_t i = 0; i < sizeof memext / sizeof memext[0]; i++) {
         if (strcmp(mnem, memext[i].name) || nops != 1 || (ops[0].kind != 3 && !(ops[0].kind == 1 && memext[i].op == 0x0F00))) continue;
         asm_rm(0, 0, memext[i].op, memext[i].ext, &ops[0], 0, false);

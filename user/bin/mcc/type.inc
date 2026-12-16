@@ -172,6 +172,9 @@ static bool is_flo_const(Node *n) {
 }
 
 /* A cast of a constant is a constant (the compiler folds what it cheaply can). */
+static bool is_const_expr(Node *node);
+static double eval_double(Node *node);
+
 Node *new_cast(Node *expr, Type *ty) {
     add_type(expr);
     Node *node = xcalloc(sizeof(Node));
@@ -191,6 +194,12 @@ Node *new_cast(Node *expr, Type *ty) {
     } else if (is_flo_const(expr) && is_flonum(ty)) {
         node->kind = ND_NUM;
         node->fval = ty->kind == TY_FLOAT ? (double)(float)expr->fval : expr->fval;
+        node->lhs = NULL;
+    } else if (general_regs_only && is_integer(ty) && is_flonum(expr->ty) && is_const_expr(expr)) {
+        /* -mgeneral-regs-only: (int)(1.5 * 2) is a constant, not code that would need SSE (gcc folds it too) */
+        double d = eval_double(expr);
+        node->kind = ND_NUM;
+        node->val = wrap_int(ty->is_unsigned && ty->size == 8 && d >= 9223372036854775808.0 ? (i64)(u64)d : (i64)d, ty);
         node->lhs = NULL;
     }
     return node;

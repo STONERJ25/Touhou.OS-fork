@@ -429,7 +429,7 @@ static void tls_addr(Obj *var) {
     e1(0x48);
     e1(0x8D);
     e1(0x80);
-    add_reloc(SEC_TEXT, (u32)cur_pos(), R_X86_64_TPOFF32, var, 0);
+    add_reloc(cur_text, (u32)cur_pos(), R_X86_64_TPOFF32, var, 0);
     e4(0);
 }
 
@@ -943,10 +943,11 @@ static void gen_builtin(Node *node) {
         return;
     }
     case BI_FRAME_ADDRESS:
-        mov_rr(RAX, RBP);
-        return;
     case BI_RETURN_ADDRESS:
-        load_mem(RAX, mem_rbp(8), 8, true);
+        /* level N: N saved frame pointers up the chain (until 2026-12-15 the level was ignored: (1) gave level 0's answer) */
+        mov_rr(RAX, RBP);
+        for (i64 k = 0; k < node->val; k++) load_mem(RAX, mem_reg(RAX, 0), 8, true);
+        if (node->op == BI_RETURN_ADDRESS) load_mem(RAX, mem_reg(RAX, 8), 8, true);
         return;
     case BI_FABS:
         gen_expr(node->lhs);
@@ -1247,6 +1248,7 @@ static void gen_assign_bitfield(Node *node) {
 }
 
 static void gen_expr(Node *node) {
+    if (node->tok) gen_tok = node->tok;
     switch (node->kind) {
     case ND_NULL_EXPR:
         return;
@@ -1523,6 +1525,7 @@ static void gen_expr(Node *node) {
 /* ---- statements */
 
 static void gen_stmt(Node *node) {
+    if (node->tok) gen_tok = node->tok;
     switch (node->kind) {
     case ND_IF: {
         int els = next_label(), end = next_label();
@@ -1657,10 +1660,14 @@ static void store_fp(int r, int offset, int sz) {
 
 static void gen_function(Obj *fn) {
     current_fn_gen = fn;
-    OutSec *text = &osec[SEC_TEXT];
+    gen_tok = fn->tok;
+    /* __attribute__((section(".text.boot"))) puts the code into that section; everything else goes to .text */
+    cur_text = fn->section ? named_section(fn->section, SHF_ALLOC | SHF_EXECINSTR, false, fn->tok) : SEC_TEXT;
+    last_jmp_pos = last_label_pos = -1; /* positions of the previous function, perhaps in another section */
+    OutSec *text = &osec[cur_text];
     while (text->data.len % 16) buf_u8(&text->data, 0xCC);
     if (text->align < 16) text->align = 16;
-    fn->sec = SEC_TEXT;
+    fn->sec = cur_text;
     fn->sec_off = cur_pos();
 
     assign_lvar_offsets(fn);
@@ -1672,11 +1679,13 @@ static void gen_function(Obj *fn) {
     mov_rr(RBP, RSP);
     sub_rsp(fn->stack_size);
 
-    /* variadic functions keep their register arguments in a save area (the va_list points into it) */
+    /* variadic functions keep their register arguments in a save area (the va_list points into it); with -mgeneral-regs-only there
+     * are no vector arguments to keep (the kernel must not touch %xmm: the user's registers are not saved on entry) */
     if (fn->va_area) {
         int off = fn->va_area->offset;
         for (int i = 0; i < GP_MAX; i++) store_mem(mem_rbp(off + 8 * i), argreg[i], 8);
-        for (int i = 0; i < FP_MAX; i++) sse_rm(0, 0x0F11, i, mem_rbp(off + 48 + 16 * i)); /* movups */
+        if (!general_regs_only)
+            for (int i = 0; i < FP_MAX; i++) sse_rm(0, 0x0F11, i, mem_rbp(off + 48 + 16 * i)); /* movups */
     }
 
     /* the register arguments of the function go to their slots in the frame */
@@ -1718,4 +1727,5 @@ static void gen_function(Obj *fn) {
     resolve_fixups();
     fn->size_out = cur_pos() - fn->sec_off;
     fn->emitted = true;
+    cur_text = SEC_TEXT;
 }

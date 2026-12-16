@@ -111,7 +111,7 @@ static int wake_locked(u64 key, int n, u64 key2, int requeue) {
         if (woken < n) {
             fw_unlink(w);
             w->woken = true;
-            if (w->task->state == TASK_SLEEPING) w->task->state = TASK_READY;
+            if (w->task->state == TASK_SLEEPING) task_make_ready(w->task);      /* (the run queue, kernel/sched/task.c) */
             woken++;
         } else if (requeue > 0) {
             w->key = key2;

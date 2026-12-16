@@ -7,8 +7,8 @@
  *   IA32_PACKAGE_THERM_STATUS (0x1B1)  the same for the package as a whole
  *   IA32_PERF_STATUS (0x198)           the multiplier the core runs at (times the 100 MHz reference clock on anything since Sandy Bridge)
  *   MSR_RAPL_POWER_UNIT / MSR_PKG_ENERGY_STATUS (0x606, 0x611)   the energy the package has used, from which the power follows
- * Only the boot processor runs this kernel, so "core 0 and the package" is what can be reported; the other cores' sensors are in registers
- * of cores that never run.
+ * The core's registers are those of the processor that reads them, so "core 0 and the package" is what is reported: with smp=run (SMP phase C) a
+ * reader that runs on another processor moves to CPU 0 for the look (sched_pin_cpu0) and back; the other cores' own sensors are for a later phase.
  *
  * Every read goes through read_msr(): CPUID says what to try, and msr_read_safe() (msrsafe.h) turns the #GP of a register that is not there
  * into "no". thermal.fake= replaces the CPU by a table, so that the decoding and the output are tested exactly on a machine (QEMU) that has
@@ -77,6 +77,7 @@ typedef struct {
 static void sample(Sample *s) {
     memset(s, 0, sizeof *s);
     if (!g_th.dts) return;
+    u32 pin = sched_pin_cpu0();                                         /* core 0's registers, whichever processor the reader runs on */
     s->core_ok = read_msr(MSR_IA32_THERM_STATUS, &s->core);
     if (g_th.ptm) s->pkg_ok = read_msr(MSR_IA32_PKG_THERM_STATUS, &s->pkg);
     if (g_th.tt) s->tj_ok = read_msr(MSR_TEMPERATURE_TARGET, &s->target);
@@ -85,6 +86,7 @@ static void sample(Sample *s) {
         s->unit_ok = read_msr(MSR_RAPL_POWER_UNIT, &s->unit);
         s->energy_ok = read_msr(MSR_PKG_ENERGY_STATUS, &s->energy);
     }
+    sched_unpin(pin);
 }
 
 /* Folds a reading of the energy counter into the power window. Called with the sample of every look. */
@@ -176,7 +178,7 @@ static size_t gen_thermal(char *b, size_t cap) {
     outf(&o, "source: %s\n", g_th.fake ? "synthetic (thermal.fake= on the kernel command line)" : g_th.forced ? "cpu, forced (thermal.force on the kernel command line)" : "cpu");
     outf(&o, "vendor: %s\n", g_th.vendor);
     outf(&o, "cpu: family %u model %#x stepping %u\n", g_th.family, g_th.model, g_th.stepping);
-    outf(&o, "cores: core 0 and the package (this kernel runs one core; the others' sensors cannot be read)\n");
+    outf(&o, "cores: core 0 and the package (read on CPU 0; the other cores' own sensors are not read yet)\n");
     outf(&o, "tjmax: %d\n", tjmax);
     outf(&o, "tjmax_source: %s\n", tj_src);
     outf(&o, "tjmax_offset: %d\n", offset);

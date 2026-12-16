@@ -495,8 +495,13 @@ static int fork_common(TrapFrame *tf, u64 settid_addr, u64 cleartid_addr, bool l
         u32 tid = (u32)c->pid;
         uvm_write(&c->as, settid_addr, &tid, sizeof tid);
     }
-    c->task = task_create_thread(c->name, tf, c, &ti);
-    if (!c->task) {                                 /* unwind: the child never ran */
+    /* Once task_create_thread returns, the child is linked (thread_link sets c->task) and runnable: after a preemption here, or on another CPU, it may run, end
+     * and be reaped by a sibling thread of ours (wait4) before the next line runs. So c is not touched after the call; its pid is read first. Before 2026-12-15
+     * the Task was stored in c->task afterwards and c->pid read after that: a write to a freed Process (review-linux-abi, found by the fuzzer under pagedebug,
+     * seed 5: "page ... was written while it was free" at the offset of Process.task, the value a Task's address). */
+    int pid = c->pid;
+    Task *ct = task_create_thread(c->name, tf, c, &ti);
+    if (!ct) {                                      /* unwind: the child never ran */
         u64 g = irq_save();
         par->children = c->sibling;
         irq_restore(g);
@@ -514,7 +519,7 @@ static int fork_common(TrapFrame *tf, u64 settid_addr, u64 cleartid_addr, bool l
         process_free(c);
         return -ENOMEM;
     }
-    return c->pid;
+    return pid;
 }
 
 int process_fork(TrapFrame *tf) { return process_fork_ex(tf, 0, 0); }
@@ -534,9 +539,16 @@ static NORETURN void process_finalize(Process *p, int status) {
     if (p->root) { vnode_put(p->root); p->root = NULL; }
     for (unsigned i = 0; i < ARRAY_SIZE(p->old_cwd); i++) if (p->old_cwd[i]) { vnode_put(p->old_cwd[i]); p->old_cwd[i] = NULL; }
 
-    /* Leave the dying address space before freeing it. */
-    vmm_switch(vmm_kernel_pml4());
+    /* Leave the dying address space before freeing it: the Task's page tables first, then CR3, in one step with interrupts off. schedule() loads CR3 from
+     * Task.pml4 whenever it switches back to a task. In the other order, a preemption between the two lines (the timer's interrupt, which QEMU delivers
+     * right after a CR3 write) switched this task out with Task.pml4 still naming the process's PML4, and switched it back in on that PML4: the
+     * uvm_destroy below then freed the page tables the CPU was walking, and once the frame was given out again (or filled by pagedebug) the next TLB miss
+     * could not be translated, nor could the #PF or the #DF be delivered: a triple fault, nothing printed. From 2026-10-23 to 2026-12-15 (review-linux-abi,
+     * finding 25; caught with pagedebug and QEMU's -d int: a reserved-bit #PF in process_finalize with CR3 on the freed PML4). */
+    u64 sw = irq_save();
     current->pml4 = vmm_kernel_pml4();
+    vmm_switch(vmm_kernel_pml4());
+    irq_restore(sw);
     if (process_vfork_release(p, &p->as)) p->as.pml4 = 0, p->as.vmas = NULL;      /* a vfork child that ends without an execve: the address space goes back to the parent */
     else {
         /* The mappings leave the process under Giant first and are freed afterwards: /proc readers walk p->as under Giant and without its lock, and
@@ -572,6 +584,10 @@ static NORETURN void process_finalize(Process *p, int status) {
     p->exit_status = status;
     p->state = PROC_ZOMBIE;
     p->task = NULL;                                 /* the Task is about to be reaped; zombies keep only their status */
+    /* This thread lets go of the Process too: once the parent is told it may reap it (p is freed), while this thread still runs the lines below with
+     * interrupts on, and the timer's tick charges the running task's process (task_on_trap_return: ktimers_cpu_tick wrote to itimer_prof of the freed
+     * Process; found by the fuzzer under pagedebug, 2026-12-15). From here on it is a kernel thread on its way out (Task.tgid still names the process). */
+    current->proc = NULL;
     Process *parent = p->parent;
     int my_pgid = p->pgid;
     /* The parent is told before Giant is given back: from then on it may reap this process (p is freed), and nothing holds a reference on the parent
@@ -656,10 +672,26 @@ NORETURN void thread_leave(void) {
     thread_unlink(p, t);
     bool last = p->nthreads == 0;
     int status = p->exiting ? p->exit_status : 0;
+    if (!last) {
+        /* Once it is no longer counted, the thread must be done with the process before Giant is given back. From then on the last thread may
+         * finish the process at any moment (process_finalize frees the page tables, the parent reaps and frees the Process), and so may an
+         * execve that waited for the others to go (uvm_destroy of the old address space): on another CPU, or on this one while this thread is
+         * preempted between here and task_exit. So the thread moves to the kernel's page tables now, and the wake-up of a waiting execve is
+         * done now as well. Before 2026-12-15 both came after irq_restore: a thread preempted in that window came back with CR3 set to the
+         * process's freed PML4 (schedule() loads Task.pml4). Its frame, given out again as a page table or as data, had no kernel half: the
+         * next instruction fetch could not be translated, neither could the #PF or #DF be delivered, and the machine reset with a triple
+         * fault and nothing printed. If the frame had become another process's PML4, the thread ran on through wq_wake_all on the freed
+         * Process (review-linux-abi, finding 25; process_finalize had the same fault, see there). Task.pml4 first, then CR3, as everywhere. */
+        t->pml4 = vmm_kernel_pml4();
+        vmm_switch(vmm_kernel_pml4());
+        wq_wake_all(&p->thread_wq);                 /* an execve may be waiting for the others to go */
+        t->proc = NULL;                             /* and the tick must not charge the process from here on (see process_finalize) */
+        irq_restore(f);
+        task_exit(0);                               /* touches only this Task and the CPU */
+    }
     irq_restore(f);
-    wq_wake_all(&p->thread_wq);                     /* an execve may be waiting for the others to go */
-    if (last) process_finalize(p, status);
-    task_exit(0);
+    wq_wake_all(&p->thread_wq);
+    process_finalize(p, status);
 }
 
 /* exit_group: the status is a wait() word. Every other thread is woken and leaves at its next trip toward user mode. */
@@ -866,10 +898,24 @@ static bool process_user_fault(TrapFrame *tf, u64 cr2) {
      * a Windows program that handles an exception is not failing (2026-12-01, docs/WINDOWS.md). Everything else is announced as before. */
     struct gsigaction *act = &p->sigact[sig];
     bool handled = p->abi != ABI_LINUX && (act->flags & SA_NATIVE_FAULTS) && act->handler > SIG_IGN && !(current->sig_blocked & sigbit(sig));
-    if (!handled && tf->vector == 14)
+    /* At most ten lines a second for one process. A program that faults in a loop (a handler that faults again under SA_NODEFER, or on a stack that never
+     * runs out) filled the console otherwise, and every line goes to the serial port while the CPU waits: two such loops slowed the fuzzer's whole guest
+     * until its run ran out of time (2026-12-15). How many were held back is said before the next line that is shown. */
+    bool quiet = handled;
+    if (!quiet) {
+        u64 sec = uptime_ms() / 1000;
+        u32 held = 0;
+        u64 lf = irq_save();
+        if (p->fault_log_sec != sec) { p->fault_log_sec = sec; p->fault_log_n = 0; }
+        if (++p->fault_log_n > 10) { p->fault_log_held++; quiet = true; }
+        else { held = p->fault_log_held; p->fault_log_held = 0; }
+        irq_restore(lf);
+        if (held) klog("Eiki", "'%s' (pid %d): %u more faults were not shown", p->name, p->pid, held);
+    }
+    if (!quiet && tf->vector == 14)
         klog("Eiki", "BOUNDARY VIOLATION: '%s' (pid %d) %s at %#lx (rip %#lx, err %#lx) -- sent to the Netherworld (signal %d)",
              p->name, p->pid, what, (unsigned long)cr2, (unsigned long)tf->rip, (unsigned long)tf->error, sig);
-    else if (!handled)
+    else if (!quiet)
         klog("Eiki", "incident: '%s' (pid %d) %s (vector %lu, rip %#lx) -- signal %d", p->name, p->pid, what,
              (unsigned long)tf->vector, (unsigned long)tf->rip, sig);
     current->fault_addr = tf->vector == 14 ? cr2 : tf->rip;       /* siginfo's si_addr, for a handler of the Linux personality */

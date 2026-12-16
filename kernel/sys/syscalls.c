@@ -787,7 +787,10 @@ static long do_mmap(TrapFrame *tf) {
         if (S_ISREG(v->mode)) uvm_attach_file(as, addr, f, off, addr);  /* the mapping keeps its file (and a writer's write access: execve gives ETXTBSY meanwhile, as on Linux); no page comes from the cache (file_vend = start) */
         return (long)addr;
     }
-    if (!S_ISREG(v->mode)) return -ENODEV;
+    /* A file that only looks regular, with no file system behind it (signalfd, pidfd), has nothing to map: Linux's ENODEV. Before 2026-12-15 it was "read"
+     * page by page below, with the address-space lock held: a signalfd's read waits for a signal, and the process's other threads then waited for the lock
+     * in mmap and in page faults, where nothing woke them (review-linux-abi, finding 25: one way to the worker that SIGKILL did not end). */
+    if (!S_ISREG(v->mode) || !v->mount) return -ENODEV;
     if (pagecache_enabled() && pagecache_lazy_ok(v)) {      /* the page cache (docs/PAGECACHE.md): nothing is read now; each page is the file's shared page until this mapping writes it */
         int rc = uvm_map(as, addr, len, prot, VMA_FILE);
         if (!rc) uvm_set_file(as, addr, len, f->path, false, v->mount ? v->mount->id : 0, v->ino, off);

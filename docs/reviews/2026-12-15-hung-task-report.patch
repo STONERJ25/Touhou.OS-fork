@@ -1,0 +1,120 @@
+diff --git a/kernel/include/task.h b/kernel/include/task.h
+index 23f3f867..ac376bb2 100644
+--- a/kernel/include/task.h
++++ b/kernel/include/task.h
+@@ -67,6 +67,9 @@ typedef struct Task {
+     u64  utime_ticks;           /* the part of cpu_ticks that interrupted user mode (setitimer, CPU clocks: kernel/sched/task.c) */
+     u32  kspin;                 /* ticks that found this task in the kernel since it last slept, yielded, was seen in user mode or was touched: the soft-lockup detector's count (kernel/sched/watchdog.c) */
+     u32  giant_depth;           /* Giant's depth while the task is switched out (schedule() saves the CPU's and gives it back: kernel/include/spinlock.h) */
++    u64  dbg_since;             /* DEBUG finding 25 */
++    bool dbg_reported;
++    void *dbg_mutex;
+ } Task;
+ 
+ /* Start-up state of a user thread, set before the Task can first run. */
+@@ -128,7 +131,7 @@ void  pollq_fire(WaitQueue *wq);                    /* kernel/fs/pollq.c: runs t
+         irq_restore(_f);                                          \
+     } while (0)
+ 
+-typedef struct { volatile int locked; WaitQueue wq; } Mutex;
++typedef struct { volatile int locked; WaitQueue wq; Task *owner; } Mutex;
+ void mutex_init(Mutex *m);
+ void mutex_lock(Mutex *m);
+ void mutex_unlock(Mutex *m);
+diff --git a/kernel/sched/task.c b/kernel/sched/task.c
+index c8c26ff7..3a1a1709 100644
+--- a/kernel/sched/task.c
++++ b/kernel/sched/task.c
+@@ -499,15 +499,18 @@ void mutex_init(Mutex *m) { m->locked = 0; wq_init(&m->wq); }
+ 
+ void mutex_lock(Mutex *m) {
+     u64 f = irq_save();
++    if (current) current->dbg_mutex = m;
+     while (m->locked) wq_block(&m->wq);
++    if (current) current->dbg_mutex = NULL;
+     m->locked = 1;
++    m->owner = current;
+     irq_restore(f);
+ }
+ 
+ bool mutex_trylock(Mutex *m) {
+     u64 f = irq_save();
+     bool ok = !m->locked;
+-    if (ok) m->locked = 1;
++    if (ok) m->locked = 1, m->owner = current;
+     irq_restore(f);
+     return ok;
+ }
+@@ -515,6 +518,7 @@ bool mutex_trylock(Mutex *m) {
+ void mutex_unlock(Mutex *m) {
+     u64 f = irq_save();
+     m->locked = 0;
++    m->owner = NULL;
+     wq_wake_one(&m->wq);
+     irq_restore(f);
+ }
+diff --git a/kernel/sched/watchdog.c b/kernel/sched/watchdog.c
+index 57c656c0..5280cee5 100644
+--- a/kernel/sched/watchdog.c
++++ b/kernel/sched/watchdog.c
+@@ -29,6 +29,8 @@
+ #include "cpu.h"
+ #include "ktime.h"
+ #include "process.h"
++#include "arch.h"
++#include "siginfo.h"
+ 
+ #define LOCKUP_THRESH_DEFAULT 20            /* seconds */
+ 
+@@ -61,7 +63,51 @@ void lockup_arm(void) {
+ }
+ 
+ /* Called from the timer tick's return path (task_on_trap_return) with the frame of what the tick interrupted. */
++/* DEBUG finding 25: a thread whose process should die that stays in the kernel. */
++static const char *dbg_sym(u64 a, u64 *off) { const char *s = ksym_lookup(a, off); return s ? s : "?"; }
++static void dbg_stack(Task *t) {
++    if (t->state == TASK_RUNNING) { printk("    (running)\n"); return; }
++    u64 *sp = (u64 *)t->rsp, rip = 0, rbp = 0, off = 0;
++    if (kprobe_read64(sp + 6, &rip) || kprobe_read64(sp + 5, &rbp)) { printk("    (no stack)\n"); return; }
++    u64 lo = (u64)t->kstack, hi = t->kstack_top;
++    for (int i = 0; i < 24; i++) {
++        const char *s = ksym_lookup(rip, &off);
++        printk("    #%d %016lx %s+%#lx\n", i, (unsigned long)rip, s ? s : "?", (unsigned long)off);
++        if (rbp < lo || rbp + 16 > hi || (rbp & 7)) break;
++        u64 next = 0, ret = 0;
++        if (kprobe_read64((u64 *)rbp, &next) || kprobe_read64((u64 *)rbp + 1, &ret) || !ret) break;
++        rip = ret;
++        if (next <= rbp) { s = ksym_lookup(rip, &off); printk("    #%d %016lx %s+%#lx\n", i + 1, (unsigned long)rip, s ? s : "?", (unsigned long)off); break; }
++        rbp = next;
++    }
++}
++static void hung_cb(Task *t, void *ctx) {
++    u64 now = *(u64 *)ctx;
++    if (t->state == TASK_ZOMBIE) { t->dbg_since = 0; return; }     /* (t->proc may be freed already) */
++    Process *p = t->proc;
++    bool die = p && (p->exiting || (p->sig_pending & sigbit(SIGKILL)) || (t->sig_pending & sigbit(SIGKILL)) || (p->execing && p->execing != t));
++    if (!die || t->state == TASK_ZOMBIE) { t->dbg_since = 0; t->dbg_reported = false; return; }
++    if (!t->dbg_since) { t->dbg_since = now; return; }
++    if (now - t->dbg_since < 5000 || t->dbg_reported) return;
++    t->dbg_reported = true;
++    u64 o = 0;
++    printk("[DEBUG25] '%s' tid %d pid %d: should die for %lu ms; state %d intr %d wq %p (%s) mutex %p; exiting %d execing %p vfork_lent %d vfork_parent %p nthreads %d\n",
++           t->name, t->tid, p->pid, (unsigned long)(now - t->dbg_since), (int)t->state, (int)t->intr, (void *)t->wq, t->wq ? dbg_sym((u64)t->wq, &o) : "-",
++           t->dbg_mutex, (int)p->exiting, (void *)p->execing, (int)p->vfork_lent, (void *)p->vfork_parent, p->nthreads);
++    dbg_stack(t);
++    Mutex *m = t->dbg_mutex;
++    if (m && m->owner) {
++        Task *w = m->owner;
++        printk("[DEBUG25]   the mutex is held by '%s' tid %d pid %d state %d wq %p mutex %p\n", w->name, w->tid, w->proc ? w->proc->pid : 0, (int)w->state, (void *)w->wq, w->dbg_mutex);
++        dbg_stack(w);
++        Mutex *m2 = w->dbg_mutex;
++        if (m2 && m2->owner) { printk("[DEBUG25]     whose mutex is held by '%s' tid %d state %d\n", m2->owner->name, m2->owner->tid, (int)m2->owner->state); dbg_stack(m2->owner); }
++    }
++}
++static u64 g_dbg_last;
+ void lockup_tick(Task *c, const TrapFrame *tf, bool idle) {
++    u64 now = uptime_ms();
++    if (g_armed && now - g_dbg_last >= 1000 && this_cpu()->index == 0) { g_dbg_last = now; task_for_each(hung_cb, &now); }
+     if ((tf->cs & 3) == 3 || idle) { c->kspin = 0; return; }            /* user mode, or nothing to do: not a lockup */
+     c->kspin++;
+     if (!g_armed || g_off || c->kspin < g_thresh_ticks) return;

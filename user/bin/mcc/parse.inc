@@ -26,6 +26,8 @@ typedef struct {
     bool is_tls;
     bool is_weak;
     bool is_noreturn;
+    bool is_used;  /* __attribute__((used)): emitted even when nothing in the file refers to it */
+    char *section; /* __attribute__((section("name"))) */
     int align;
 } VarAttr;
 
@@ -34,6 +36,8 @@ typedef struct {
     bool weak;
     bool used;
     int align;
+    char *section; /* section("name") */
+    Obj *cleanup;  /* cleanup(fn): fn(&var) runs when an automatic variable goes out of scope */
 } AttrSet;
 
 typedef struct Initializer Initializer;
@@ -70,6 +74,7 @@ static int unique_counter;
 static bool in_param_decl;
 static Type *va_list_type;
 static int frame_cur, frame_max; /* bytes of the stack frame in use / the most ever in use */
+static int frame_hw;            /* the most in use since the statement expression being parsed began (see primary) */
 static bool stmt_pinned;        /* a compound literal lives in the current statement: its slot must outlive it */
 
 static Type *declspec(Token **rest, Token *tok, VarAttr *attr);
@@ -247,6 +252,7 @@ static void alloc_lvar(Obj *var) {
     if (align < 1) align = 1;
     frame_cur = align_to(frame_cur + size, align);
     if (frame_cur > frame_max) frame_max = frame_cur;
+    if (frame_cur > frame_hw) frame_hw = frame_cur;
     var->offset = -frame_cur;
 }
 
@@ -346,15 +352,28 @@ static Token *parse_attributes(Token *tok, AttrSet *as) {
                     else {
                         Token *dummy;
                         Node *e = conditional(&dummy, args);
-                        as->align = (int)eval(e);
+                        int a = (int)eval(e);
+                        if (a <= 0 || (a & (a - 1))) error_tok(args, "requested alignment is not a positive power of 2");
+                        if (a > as->align) as->align = a;
                     }
+                } else if (as && (equal(name, "section") || equal(name, "__section__"))) {
+                    /* the object goes to a section of that name instead of .text/.data/.rodata/.bss (obj.inc: named sections) */
+                    Token *arg = tok->next;
+                    if (arg->kind != TK_STR || !equal(arg->next, ")")) error_tok(arg, "section attribute needs a string");
+                    as->section = xstrndup(arg->str, strlen(arg->str));
+                } else if (as && (equal(name, "cleanup") || equal(name, "__cleanup__"))) {
+                    /* fn(&var) when the variable's scope ends; fn must be a function declared before */
+                    Token *arg = tok->next;
+                    VarScope *sc = arg->kind == TK_IDENT ? find_var(arg) : NULL;
+                    if (!sc || !sc->var || !sc->var->is_function) error_tok(arg, "cleanup argument is not a function");
+                    as->cleanup = sc->var;
                 }
                 tok = skip_balanced(tok);
             } else if (as) {
                 if (equal(name, "packed") || equal(name, "__packed__")) as->packed = true;
                 else if (equal(name, "weak") || equal(name, "__weak__")) as->weak = true;
                 else if (equal(name, "used") || equal(name, "__used__")) as->used = true;
-                else if (is_aligned) as->align = 16;
+                else if (is_aligned && as->align < 16) as->align = 16;
             }
             if (equal(tok, ",")) tok = tok->next;
         }
@@ -364,10 +383,12 @@ static Token *parse_attributes(Token *tok, AttrSet *as) {
     return tok;
 }
 
-/* `asm ("label")` after a declarator renames the symbol (ignored); for a local `register` variable it names the register */
+/* `asm ("label")` after a declarator renames the symbol (ignored); for a local `register` variable it names the register.
+ * The attributes written after a declarator (`static u64 pt[512] __attribute__((aligned(4096)));`) are collected into *as when
+ * the caller passes one: until 2026-12-15 they were dropped here, so such an `aligned`, `section` or `weak` had no effect. */
 static char *last_asm_label;
 
-static Token *skip_asm_label(Token *tok) {
+static Token *skip_asm_label(Token *tok, AttrSet *as) {
     last_asm_label = NULL;
     while (equal(tok, "asm") || equal(tok, "__attribute__")) {
         if (equal(tok, "asm")) {
@@ -376,7 +397,7 @@ static Token *skip_asm_label(Token *tok) {
             while (!equal(tok, ")") && tok->kind != TK_EOF) tok = tok->next;
             tok = skip(tok, ")");
         } else {
-            tok = parse_attributes(tok, NULL);
+            tok = parse_attributes(tok, as);
         }
     }
     return tok;
@@ -597,6 +618,8 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
     }
     if (attr) {
         if (as.weak) attr->is_weak = true;
+        if (as.used) attr->is_used = true;
+        if (as.section) attr->section = as.section;
         if (as.align > attr->align) attr->align = as.align;
     }
     *rest = tok;
@@ -851,7 +874,9 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
             mem->name = mem->ty->name;
             mem->tok = tok;
             mem->idx = idx++;
-            tok = parse_attributes(tok, NULL);
+            AttrSet mas;
+            memset(&mas, 0, sizeof mas);
+            tok = parse_attributes(tok, &mas);
             mem->align = attr.align ? attr.align : mem->ty->align;
 
             if (consume(&tok, tok, ":")) {
@@ -859,7 +884,9 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
                 Node *e = conditional(&tok, tok);
                 mem->bit_width = (int)eval(e);
             }
-            tok = parse_attributes(tok, NULL);
+            tok = parse_attributes(tok, &mas);
+            /* `u8 fx[512] __attribute__((aligned(16)));` inside a struct raises that member's alignment (and so the struct's) */
+            if (mas.align > mem->align) mem->align = mas.align;
             cur = cur->next = mem;
         }
     }
@@ -1589,6 +1616,72 @@ static bool is_const_type(Type *ty) {
     return ty->is_const;
 }
 
+/* ---- __attribute__((cleanup(fn))) on automatic variables (the kernel's FILE_REF, vfs.h)
+ *
+ * fn(&var) runs whenever the variable's scope is left, where gcc and clang call it: at the end of its block, before a `return` (after the
+ * returned value is computed), and before a `break` or `continue` that leaves the block.  The variables in scope are a stack; a loop or
+ * switch remembers its height, so a `break` runs the cleanups of the blocks it leaves and no others.  Two cases gcc handles are refused
+ * with an error instead: `goto` while such a variable is in scope (its target may lie in any scope) and such a variable in a statement
+ * expression (the cleanup call would become the expression's value). */
+typedef struct {
+    Obj *var;
+    Obj *fn;
+    Token *tok;
+} Cleanup;
+
+static Cleanup *cleanups;
+static int ncleanups, capcleanups;
+static int cur_brk_cleanups, cur_cont_cleanups; /* how many stay in scope where `break` / `continue` lead */
+static bool last_block_cleanups;                /* the compound statement parsed last ran cleanups at its end */
+
+static void push_cleanup(Obj *var, Obj *fn, Token *tok) {
+    if (ncleanups == capcleanups) {
+        capcleanups = capcleanups ? capcleanups * 2 : 16;
+        cleanups = xrealloc(cleanups, (size_t)capcleanups * sizeof(Cleanup));
+    }
+    cleanups[ncleanups].var = var;
+    cleanups[ncleanups].fn = fn;
+    cleanups[ncleanups].tok = tok;
+    ncleanups++;
+}
+
+/* fn(&var); as a statement */
+static Node *cleanup_call(Cleanup *c) {
+    Token *tok = c->tok;
+    Node *fn = new_var_node(c->fn, tok);
+    add_type(fn);
+    Type *fty = c->fn->ty;
+    Node *arg = new_unary(ND_ADDR, new_var_node(c->var, tok), tok);
+    add_type(arg);
+    if (fty->params) arg = new_cast(arg, fty->params);
+    Node *call = new_unary(ND_FUNCALL, fn, tok);
+    call->func_ty = fty;
+    call->ty = fty->return_ty;
+    call->args = arg;
+    if (call->ty->kind == TY_STRUCT || call->ty->kind == TY_UNION) call->ret_buffer = new_lvar("", call->ty);
+    Node *st = new_unary(ND_EXPR_STMT, call, tok);
+    add_type(st);
+    return st;
+}
+
+/* appends the calls for cleanups[from..], innermost first, after *cur; returns the new last statement */
+static Node *emit_cleanups(Node *cur, int from) {
+    for (int i = ncleanups - 1; i >= from; i--) cur = cur->next = cleanup_call(&cleanups[i]);
+    return cur;
+}
+
+/* { cleanups[from..]; stmt } for a statement that leaves the scopes of those variables */
+static Node *with_cleanups(Node *stmt_node, int from, Token *tok) {
+    if (ncleanups <= from) return stmt_node;
+    Node head;
+    memset(&head, 0, sizeof head);
+    Node *cur = emit_cleanups(&head, from);
+    cur->next = stmt_node;
+    Node *blk = new_node(ND_BLOCK, tok);
+    blk->body = head.next;
+    return blk;
+}
+
 static Node *declaration(Token **rest, Token *tok, Type *basety, VarAttr *attr) {
     Node head;
     memset(&head, 0, sizeof head);
@@ -1601,7 +1694,9 @@ static Node *declaration(Token **rest, Token *tok, Type *basety, VarAttr *attr) 
         Type *ty = declarator(&tok, tok, basety);
         if (ty->kind == TY_VOID) error_tok(tok, "variable declared void");
         if (!ty->name) error_tok(ty->name_pos, "variable name omitted");
-        tok = skip_asm_label(tok);
+        AttrSet as;
+        memset(&as, 0, sizeof as);
+        tok = skip_asm_label(tok, &as);
 
         if (attr && attr->is_static) {
             /* static local variable */
@@ -1609,6 +1704,9 @@ static Node *declaration(Token **rest, Token *tok, Type *basety, VarAttr *attr) 
             var->is_const_data = is_const_type(ty);
             var->is_tls = attr->is_tls;
             if (attr->align) var->align = attr->align;
+            if (as.align > var->align) var->align = as.align;
+            var->section = as.section ? as.section : attr->section;
+            var->is_used = attr->is_used || as.used;
             if (current_fn) var->name = xformat("%s.%.*s.%d", current_fn->name, ty->name->len, ty->name->loc, unique_counter++);
             push_scope(get_ident(ty->name))->var = var;
             if (equal(tok, "=")) gvar_initializer(&tok, tok->next, var);
@@ -1619,6 +1717,11 @@ static Node *declaration(Token **rest, Token *tok, Type *basety, VarAttr *attr) 
         Obj *var = new_lvar_noalloc(get_ident(ty->name), ty);
         var->asm_reg = last_asm_label;
         if (attr && attr->align) var->align = attr->align;
+        if (as.align > var->align) var->align = as.align;
+        /* the frame is only 16-byte aligned (rbp of a System V frame): an explicit request for more would be a silent lie (a type that is
+         * itself aligned to 64, a cache line, keeps the frame's 16 as before: that alignment is about speed, not correctness) */
+        if ((as.align > 16 || (attr && attr->align > 16))) error_tok(ty->name, "alignment of a local variable above 16 is not supported by mcc");
+        if (as.section) error_tok(ty->name, "section attribute on a local variable");
 
         if (equal(tok, "=")) {
             Node *e = lvar_initializer(&tok, tok->next, var);
@@ -1628,6 +1731,7 @@ static Node *declaration(Token **rest, Token *tok, Type *basety, VarAttr *attr) 
         if (var->ty->size < 0) error_tok(ty->name, "variable has incomplete type");
         if (var->ty->kind == TY_VOID) error_tok(ty->name, "variable declared void");
         alloc_lvar(var);
+        if (as.cleanup) push_cleanup(var, as.cleanup, ty->name);
     }
 
     Node *node = new_node(ND_BLOCK, tok);

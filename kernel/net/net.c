@@ -166,6 +166,14 @@ bool net_have_hardware(void) {
     return false;
 }
 
+/* A card that does not interrupt (SMP phase E: no MSI, or "irq=poll"): Yukari has to poll it every millisecond. */
+static bool net_cards_polled(void) {
+    for (NetDev *d = g_devs; d; d = d->next) if (!(d->flags & NDF_LOOPBACK) && !d->irq) return true;
+    return false;
+}
+
+static u64 g_yukari_rounds;            /* Yukari's rounds (/proc/net/yukari): a thousand a second while a card is polled */
+
 /* "nonet" on the kernel command line: the card drivers do not touch any hardware (the escape hatch for a first boot on a real PC whose
  * network chip misbehaves); the loopback still works. Says so once, whichever driver asks first. */
 bool net_cards_disabled(void) {
@@ -982,11 +990,14 @@ static void yukari_main(void *arg) {
         net_lock();
         net_poll_once();
         bool busy = lo_pending();
-        bool hw = net_have_hardware();
+        bool hw = net_have_hardware(), polled = net_cards_polled();
         net_unlock();
+        g_yukari_rounds++;
         if (busy) { task_yield(); continue; }
         u64 fl = irq_save();
-        if (!g_kicked) wq_block_timeout(&g_yukari_wq, hw ? 1 : 20);     /* polling at 1 kHz only when a real card is there */
+        /* Polling at 1 kHz only when a real card is there that does not interrupt. Cards that interrupt (MSI) kick this thread when a frame
+         * arrives, a frame is sent or the link changes; then the round comes every 10 ms for the protocol timers (the delayed ACK is 40 ms). */
+        if (!g_kicked) wq_block_timeout(&g_yukari_wq, polled ? 1 : hw ? 10 : 20);
         g_kicked = false;
         irq_restore(fl);
     }
@@ -1043,6 +1054,13 @@ static size_t gen_arp(char *b, size_t cap) {
 }
 
 static size_t gen_tcp(char *b, size_t cap) { return net_proc_tcp(b, cap); }
+
+static size_t gen_yukari(char *b, size_t cap) {
+    size_t n = (size_t)snprintf(b, cap, "rounds %lu\npolled %d\n", (unsigned long)g_yukari_rounds, net_cards_polled() ? 1 : 0);
+    for (NetDev *d = g_devs; d && n + 64 < cap; d = d->next)
+        if (!(d->flags & NDF_LOOPBACK)) n += (size_t)snprintf(b + n, cap - n, "%s %s %s\n", d->name, d->driver, d->irq ? "interrupts" : "polled");
+    return n;
+}
 static size_t gen_udp(char *b, size_t cap) { return net_proc_udp(b, cap); }
 
 static size_t gen_tune(char *b, size_t cap) {
@@ -1247,6 +1265,7 @@ static void net_init(void) {
     procfs_register("net/tcp", gen_tcp);
     procfs_register("net/udp", gen_udp);
     procfs_register_rw("net/tune", gen_tune, put_tune);
+    procfs_register("net/yukari", gen_yukari);
     procfs_register_rw("net/inject", gen_tune, put_inject);
     ip6_netctl_init();
     g_net_trace = cmdline_flag("nicdebug");

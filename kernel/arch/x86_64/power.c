@@ -8,6 +8,9 @@
 #include "irq.h"
 #include "cmdline.h"
 #include "net.h"
+#include "smp.h"
+#include "task.h"
+#include "panicrec.h"
 
 NORETURN void qemu_exit(int code) {
     /* The test harness reads the serial port over a TCP connection and QEMU leaves through exit(): on a loaded Windows host the connection
@@ -32,7 +35,20 @@ void machine_prepare_poweroff(void) {
     irq_restore(fl);
 }
 
+/* SMP phase C (docs/SMP.md "Power off, restart, the firmware's reset"): the sequences below assume nothing else runs (no thread polls a network card
+ * between the register writes of netdev_shutdown_all, no other processor is inside the firmware's runtime services), so the other processors are
+ * stopped first: the task moves to CPU 0 when it can (the firmware's reset call and the chipset are expected from the boot processor), takes Giant
+ * (no other processor is then inside a section) and never gives it back, and each other processor gets the stop NMI (ipi.c). After a panic they are
+ * stopped already. */
+static void stop_others(const char *why) {
+    if (!panic_in_progress() && (read_rflags() & RFLAGS_IF)) sched_move_to_cpu0();
+    (void)irq_save();
+    int late = smp_stop_others(why, 100);
+    if (late) printk("\n[Gensokyo] %d other processor%s did not answer the stop NMI within 100 ms\n", late, late == 1 ? "" : "s");
+}
+
 NORETURN void machine_poweroff(void) {
+    stop_others("power off");
     cli();
     machine_prepare_poweroff();
     netdev_shutdown_all();              /* the last steps: whatever a magic packet latched since the card was armed is cleared, or the machine would wake the moment it is off */
@@ -139,6 +155,7 @@ void restart_order_text(char *out, size_t n) {
 }
 
 NORETURN void machine_reboot(int via) {
+    stop_others("restart");
     cli();
     fbcon_force_on();                                   /* the desktop would hide what follows */
     int order[RESET_LAST + 1];

@@ -243,9 +243,11 @@ typedef struct UsbHc {
     UsbHub root;
     UsbDevice *devices;             /* every device on this bus */
     u32  nevents;                   /* statistics */
+    bool irq;                       /* the controller interrupts (MSI-X or MSI): usbd may nap until it does (SMP phase E) */
 } UsbHc;
 
 UsbHc *xhci_create(PciDev *pci, int busnum);        /* allocates the driver state; no hardware access besides PCI config */
+void   usb_irq_kick(void);                          /* from a controller's interrupt handler: usbd's nap ends (usb.c) */
 
 /* ---------------------------------------------------------------- services for class drivers */
 

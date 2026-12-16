@@ -1,7 +1,12 @@
 /*
  * virtio-net: the paravirtual NIC of QEMU and friends. Supports the legacy (I/O port, device 0x1000) and the modern
- * (PCI capabilities, device 0x1041) transports; polled from the Yukari thread, no interrupts. One receive queue, one transmit
- * queue, no offloads: the 12/10-byte virtio_net_hdr in front of every frame is all zeroes.
+ * (PCI capabilities, device 0x1041) transports, served by the Yukari thread. One receive queue, one transmit queue, no offloads:
+ * the 12/10-byte virtio_net_hdr in front of every frame is all zeroes.
+ *
+ * On the modern transport with MSI-X (SMP phase E, docs/SMP.md) the receive queue interrupts on MSI-X entry 0 (virtio 1.1
+ * 4.1.4.3: queue_msix_vector, read back; no configuration vector) and the handler kicks Yukari, which then needs no 1 ms poll
+ * for this card; the transmit queue asks for no interrupts (its buffers are taken back when the next frame is sent). The legacy
+ * transport, QEMU's default for virtio-net-pci, stays polled. "virtio-net.irq=poll" keeps every card polled.
  */
 #include "net.h"
 #include "pci.h"
@@ -59,7 +64,16 @@ typedef struct VNet {
     size_t hdr_len;
     bool has_status;
     int  tx_inflight;
+    int  irq;                           /* PCI_IRQ_MSIX: received frames interrupt; 0: polled */
 } VNet;
+
+#define VRING_AVAIL_F_NO_INTERRUPT 1
+#define VIRTIO_NO_VECTOR 0xFFFF
+
+static void vnet_irq(void *ctx) {
+    (void)ctx;
+    net_kick();                         /* (with MSI-X the ISR status is not used: nothing to acknowledge) */
+}
 
 static size_t vq_bytes(u16 n) {
     size_t a = ALIGN_UP((size_t)16 * n + 6 + 2 * (size_t)n, 4096);
@@ -278,6 +292,10 @@ static void vnet_probe(PciDev *p) {
         outl(v->io + 0x04, want_lo);
     }
     v->hdr_len = v->modern ? 12 : 10;
+    if (v->modern) {
+        v->irq = pci_irq_enable_as(p, "virtio-net", vnet_irq, v, PCI_IRQ_ALLOW_MSIX);
+        if (v->irq) *(volatile u16 *)(v->common + 0x10) = VIRTIO_NO_VECTOR;     /* msix_config: no interrupt for configuration changes */
+    }
 
     /* queues */
     for (int qi = 0; qi < 2; qi++) {
@@ -303,6 +321,12 @@ static void vnet_probe(PciDev *p) {
             *(volatile u64 *)(v->common + 0x30) = used;
             u16 off = *(volatile u16 *)(v->common + 0x1E);
             v->noff[qi] = off;
+            if (v->irq) {
+                *(volatile u16 *)(v->common + 0x1A) = qi == 0 ? 0 : VIRTIO_NO_VECTOR;    /* queue_msix_vector: receive on entry 0, transmit none */
+                barrier();
+                if (qi == 0 && *(volatile u16 *)(v->common + 0x1A) != 0) { pci_irq_disable(p); v->irq = 0; }     /* refused: polled */
+            }
+            *q->avail_flags = (v->irq && qi == 0) ? 0 : VRING_AVAIL_F_NO_INTERRUPT;
             *(volatile u16 *)(v->common + 0x1C) = 1;
         } else {
             outl(v->io + 0x08, (u32)(q->phys >> 12));
@@ -323,6 +347,7 @@ static void vnet_probe(PciDev *p) {
     d->poll = vnet_poll;
     d->netpoll_tx = vnet_netpoll_tx;
     d->priv = v;
+    d->irq = v->irq != 0;
     for (u16 i = 0; i < RX_BUFS; i++) post_rx(v, i);
     st_write(v, ST_ACK | ST_DRIVER | (v->modern ? ST_FEATURES_OK : 0) | ST_DRIVER_OK);
     kick(v, 0);
@@ -335,6 +360,7 @@ static void vnet_probe(PciDev *p) {
     return;
 fail:
     klog("Yukari", "virtio-net at %02x:%02x.%x could not be set up; leaving it alone", p->bus, p->dev, p->fn);
+    if (v->irq) pci_irq_disable(p);
     if (v->common || v->io) st_write(v, ST_FAILED);
     kfree(v);
 }

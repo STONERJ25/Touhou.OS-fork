@@ -29,11 +29,13 @@ tests/case_usbstorage.py        the tests of the mass storage driver and of HUMA
 class `0C/03/30` devices, claims them (`/proc/pci` shows `[xhci]`), registers `/proc/usb` and `/proc/usbstat`, and creates
 the `usbd` thread. Everything else, including the controller reset, happens in that thread, so boot is never delayed.
 
-### One thread, no interrupts, no locks
+### One thread, no locks (and interrupts only to wake it)
 
-`usbd` loops at about 1 kHz: drain the event ring, run deferred endpoint recovery, service hubs that reported port changes,
-write keyboard LEDs, sleep one tick. Interrupters stay masked (`USBCMD.INTE = 0`, `IMAN.IE = 0`, PCI INTx disabled); the
-controller still writes events to the ring, which is what the thread reads. All state is owned by that thread, so there are no
+`usbd` loops: drain the event ring, run deferred endpoint recovery, service hubs that reported port changes, write keyboard LEDs,
+sleep. Without MSI it sleeps one tick (about 1 kHz) with the interrupters masked (`USBCMD.INTE = 0`, `IMAN.IE = 0`, PCI INTx disabled);
+with MSI-X or MSI (SMP phase E, docs/SMP.md "State: phase E") interrupter 0 interrupts and the handler only wakes the thread, which
+naps up to 100 ms when nothing is under way, and the waits for commands and transfers sleep on the interrupt (`xhci.irq=poll` keeps
+the old way). Either way the events are read in the thread, never in the handler. All state is owned by that thread, so there are no
 locks and no interrupt routing to get wrong. `/proc/usb` is a text snapshot rebuilt after every topology change and copied out
 under `irq_save`.
 
@@ -505,7 +507,7 @@ A class driver is a `UsbDriver` (`usb.h`): `match`, `probe`, `disconnect`, `labe
 * Not run on real silicon from here. QEMU's xHCI models are forgiving (no real timing, no TT, no link states, a full-speed-only
   hub, no USB 3 hub), so the high-speed hub with translators, USB 3 hubs (SET_HUB_DEPTH, warm reset paths, link states), CAS handling
   and 64-byte contexts are implemented from the specification and Linux's behaviour and exercised only by reading code.
-* One interrupter, polled; ERDP is updated per batch. Event ring size 256, command ring 256.
+* One interrupter, polled or by MSI/MSI-X (IMOD 40 us); ERDP is updated per batch (and whenever EHB is set). Event ring size 256, command ring 256.
 * No isochronous endpoints, no streams, no LPM/U1/U2, no suspend, no port power budgeting (over-current is logged).
 * Report-descriptor parsing is deliberately small (no feature reports, no consumer-page keys, no multi-button beyond three, no
   absolute devices). A keyboard that only has an NKRO bitmap interface without a boot interface is not bound.

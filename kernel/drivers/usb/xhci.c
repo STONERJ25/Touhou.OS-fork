@@ -1,7 +1,10 @@
 /*
  * xHCI host controller driver (Intel PCH, QEMU qemu-xhci and anything else that follows the xHCI 1.x specification).
  *
- * Polled design: the controller's event ring is read by the usbd thread, interrupts stay masked. Where the specification and
+ * The controller's event ring is read by the usbd thread, and only there. With MSI-X or MSI (SMP phase E, docs/SMP.md; pci_irq_enable) interrupter 0
+ * interrupts: IMAN.IE and USBCMD.INTE set, IMOD 40 us, and the handler only wakes usbd (its nap and the waits below); without, or with "xhci.irq=poll",
+ * the ring is polled once a millisecond as before. With MSI the controller clears IMAN.IP itself when the message is written (xHCI 1.2, 5.5.2.1);
+ * a new interrupt waits for ERDP.EHB to be cleared, which every pass over the ring does (process_events). Where the specification and
  * Linux (drivers/usb/host/xhci*.c) differ in practice this follows Linux: BIOS hand-off, halt/reset sequencing, Address Device
  * with BSR first, Evaluate Context for the control endpoint size, hub slot context update, 64-bit registers as two dwords.
  *
@@ -110,6 +113,9 @@ typedef struct Xhci {
     paddr_t bulk_phys;
 
     bool need_service;
+    int  irq;                           /* PCI_IRQ_MSIX / PCI_IRQ_MSI: interrupter 0 interrupts; 0: polled */
+    IrqWait irqw;
+    u32  n_waits, n_woken;              /* waits that slept on the interrupt, and how many of them it ended */
     u64  last_health;
     u32  bad_events;
     u64  late_scan_at;                  /* uptime of the one-off second look at all ports (0 = done) */
@@ -276,7 +282,9 @@ static void process_events(Xhci *x) {
             break;                                  /* bandwidth request, doorbell, device notification, MFINDEX wrap */
         }
     }
-    if (n) ring_update_erdp(x);
+    /* EHB (event handler busy) is set with every interrupt and holds the next one back until software writes ERDP with it: also when the events of
+     * that interrupt were already taken by an earlier pass (a waiter's), or the next interrupt would never come. */
+    if (n || (x->irq && (rd32(x->rt, XRT_IR(0) + XIR_ERDP) & ERDP_EHB))) ring_update_erdp(x);
 }
 
 /* Cheap health check, at most once per millisecond: a dead controller must be noticed, not waited on. */
@@ -296,17 +304,33 @@ static void x_pump(Xhci *x) {
     x_health(x);
 }
 
+/* With interrupts: sleeps until the controller interrupts (an event is on the ring) or 100 ms have passed, the safety net; `seen` is the sequence read
+ * before the ring was last looked at. Without: a millisecond. */
+static void x_wait_event(Xhci *x, u32 seen, u64 end) {
+    if (!x->irq) { task_sleep_ms(1); return; }
+    u64 now = uptime_ms();
+    x->n_waits++;
+    if (irqwait_sleep(&x->irqw, seen, now < end ? MIN(end - now, (u64)100) : 1)) x->n_woken++;
+}
+
 /* Waits for *flag, pumping events. Short waits spin (commands finish in microseconds), longer ones sleep. */
 static int wait_flag(Xhci *x, volatile bool *flag, u32 timeout_ms) {
     u64 end = uptime_ms() + timeout_ms;
     for (int spin = 0;; spin++) {
+        u32 seen = irqwait_seq(&x->irqw);
         x_pump(x);
         if (*flag) return 0;
         if (x->hc.dead) return -ENODEV;
         if (uptime_ms() >= end) return -ETIMEDOUT;
-        if (spin < 100) udelay(10);
-        else task_sleep_ms(1);
+        if (spin < (x->irq ? 10 : 100)) udelay(10);
+        else x_wait_event(x, seen, end);
     }
+}
+
+static void xhci_irq(void *ctx) {
+    Xhci *x = ctx;
+    irqwait_post(&x->irqw);                 /* a waiter in this driver (a command, a control or bulk transfer) */
+    usb_irq_kick();                         /* and usbd's nap */
 }
 
 /* Sleeps for `ms` by the uptime (measured, not counted in sleeps of a millisecond: see usb_msleep), keeping the event ring drained (other
@@ -702,6 +726,7 @@ static int xhci_int_start(UsbHc *hc, UsbDevice *dev, UsbEndpoint *ep) {
 static int wait_bulk(Xhci *x, UsbDevice *dev, volatile bool *flag, u32 timeout_ms) {
     u64 end = uptime_ms() + timeout_ms, last = 0;
     for (int spin = 0;; spin++) {
+        u32 seen = irqwait_seq(&x->irqw);
         x_pump(x);
         if (*flag) return 0;
         if (x->hc.dead) return -ENODEV;
@@ -712,8 +737,8 @@ static int wait_bulk(Xhci *x, UsbDevice *dev, volatile bool *flag, u32 timeout_m
             u32 v = rd32(x->op, XOP_PORTSC(dev->root_port));
             if (v == 0xFFFFFFFFu || !(v & PORTSC_CCS)) return -ENODEV;
         }
-        if (spin < 100) udelay(10);
-        else task_sleep_ms(1);
+        if (spin < (x->irq ? 10 : 100)) udelay(10);
+        else x_wait_event(x, seen, x->irq && dev->depth == 0 ? MIN(end, now + 20) : end);      /* (a root port is looked at every 20 ms meanwhile) */
     }
 }
 
@@ -1169,10 +1194,19 @@ static int xhci_start(UsbHc *hc) {
     wr32(x->rt, XRT_IR(0) + XIR_ERSTSZ, 1);
     wr64(x->rt, XRT_IR(0) + XIR_ERDP, x->evt_phys);
     wr64(x->rt, XRT_IR(0) + XIR_ERSTBA, x->erst_phys);                  /* writing the base address enables the event ring */
-    wr32(x->rt, XRT_IR(0) + XIR_IMAN, 1);                               /* clear IP, leave IE = 0: we poll */
+    char iname[16];
+    snprintf(iname, sizeof iname, "xhci%d", x->hc.busnum - 1);
+    x->irq = pci_irq_enable(p, iname, xhci_irq, x);
+    x->hc.irq = x->irq != 0;
+    if (x->irq) {
+        wr32(x->rt, XRT_IR(0) + XIR_IMOD, 160);                         /* IMODI: at least 40 us between two interrupts (250 ns units) */
+        wr32(x->rt, XRT_IR(0) + XIR_IMAN, 3);                           /* clear IP, IE = 1 */
+    } else {
+        wr32(x->rt, XRT_IR(0) + XIR_IMAN, 1);                           /* clear IP, leave IE = 0: we poll */
+    }
     wr32(x->op, XOP_USBSTS, STS_RW1C);
 
-    wr32(x->op, XOP_USBCMD, CMD_RUN);                                   /* INTE stays 0 */
+    wr32(x->op, XOP_USBCMD, CMD_RUN | (x->irq ? CMD_INTE : 0));         /* INTE: interrupter 0 may interrupt */
     rc = x_wait_reg(x, XOP_USBSTS, STS_HCH, 0, 500);
     if (rc) FAIL(x, "controller does not start");
     x->running = true;
@@ -1259,6 +1293,7 @@ UsbHc *xhci_create(PciDev *pci, int busnum) {
     Xhci *x = kzalloc(sizeof *x);
     if (!x) return NULL;
     x->pci = pci;
+    irqwait_init(&x->irqw);
     x->hc.ops = &xhci_ops;
     x->hc.pci = pci;
     x->hc.busnum = busnum;

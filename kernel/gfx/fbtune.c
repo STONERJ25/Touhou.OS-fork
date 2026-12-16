@@ -18,8 +18,8 @@
  *
  * Nothing here is allowed to make things worse: no MTRR is written unless the decision function (mtrr_plan_wc) finds a free
  * register and no overlap with another range, the window is a prefetchable BAR of the display adapter with no RAM in it, and every
- * change is read back and undone if it did not stick or did not help. Other processors are parked (INIT) by now, so their MTRRs
- * cannot disagree with ours; a future SMP start has to copy the boot processor's MTRRs into each core it wakes.
+ * change is read back and undone if it did not stick or did not help. This runs before smp_start (kmain), while the other processors still wait in
+ * INIT, and the SMP start copies the boot processor's MTRRs, this range included, into each one it wakes (smp.c's ap_cache_setup, SDM 11.11.8).
  */
 #include "fb.h"
 #include "fbcon.h"

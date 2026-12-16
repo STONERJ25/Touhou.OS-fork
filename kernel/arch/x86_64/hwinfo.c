@@ -313,14 +313,24 @@ static void hw_acpi(Sink *s) {
 }
 
 static void hw_interrupts(Sink *s) {
-    /* What the kernel does today (kernel/arch/x86_64/irq.c, lapic.c, smp.c, docs/HARDWARE_AUDIT.md C10, docs/SMP.md): the 8259 pair is the interrupt
-     * controller, reached through the boot processor's local APIC virtual wire; every I/O APIC input is masked at start-up; devices are polled; the
-     * other processors are started and parked (SMP phase A). Change these lines when MSI, I/O APIC routing or a scheduler on every processor arrive. */
-    put(s, "interrupts.controller: 8259 PIC through the local APIC virtual wire (LINT0 ExtINT)\n");
+    /* What the kernel does (kernel/arch/x86_64/irq.c, ioapic.c, lapic.c, smp.c, docs/HARDWARE_AUDIT.md C10, docs/SMP.md): the legacy lines go through the
+     * I/O APIC once the PIT has been seen to tick (SMP phase E), else through the 8259 pair and the boot processor's virtual wire; devices with MSI or
+     * MSI-X interrupt, the rest are polled; the other processors are started and parked, or run user processes with smp=run (SMP phase C). */
     u32 addrs[MAX_IOAPIC];
-    put(s, "interrupts.ioapics: %d found, every input masked, none routed\n", acpi_ioapics(addrs, MAX_IOAPIC));
-    put(s, "interrupts.msi: not used (devices are polled; /proc/pcicaps lists what each device offers)\n");
-    put(s, "interrupts.processors: %d in the MADT, %d parked beside the boot processor, which runs everything (/proc/cpus)\n", acpi_cpu_count(), smp_parked_count());
+    if (irq_ioapic_active()) {
+        put(s, "interrupts.controller: I/O APIC for the legacy lines (the 8259 PICs and LINT0 masked; /proc/interrupts)\n");
+        put(s, "interrupts.ioapics: %d found, the legacy lines routed to CPU 0, every other input masked\n", acpi_ioapics(addrs, MAX_IOAPIC));
+    } else {
+        put(s, "interrupts.controller: 8259 PIC through the local APIC virtual wire (LINT0 ExtINT)%s\n", irq_poll_only() ? " (irq=poll)" : "");
+        put(s, "interrupts.ioapics: %d found, every input masked, none routed\n", acpi_ioapics(addrs, MAX_IOAPIC));
+    }
+    if (irq_msi_allowed()) put(s, "interrupts.msi: used by the devices that offer MSI-X or MSI and have a driver for it (/proc/interrupts; /proc/pcicaps lists what each offers)\n");
+    else put(s, "interrupts.msi: not used (devices are polled; /proc/pcicaps lists what each device offers)\n");
+    if (smp_running_count())
+        put(s, "interrupts.processors: %d in the MADT, %d running user processes beside the boot processor, which runs the kernel threads and the devices' interrupts "
+               "(/proc/cpus)\n", acpi_cpu_count(), smp_running_count());
+    else
+        put(s, "interrupts.processors: %d in the MADT, %d parked beside the boot processor, which runs everything (/proc/cpus)\n", acpi_cpu_count(), smp_parked_count());
 }
 
 static size_t gen_hwinfo(char *buf, size_t cap) {

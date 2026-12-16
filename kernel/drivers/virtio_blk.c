@@ -3,8 +3,14 @@
  *
  * Both transports are supported: the legacy I/O-port interface (transitional devices, PCI id 1af4:1001) and the modern
  * capability-based MMIO layout (virtio 1.0, id 1af4:1042; transitional devices expose it too and we prefer it).
- * One virtqueue, one request in flight, completion by polling (no interrupts, see docs/ARCHITECTURE.md). Every wait has
- * a timeout; a device that stops answering is reset (so it can no longer DMA into freed buffers) and marked dead.
+ * One virtqueue, one request in flight. Every wait has a timeout; a device that stops answering is reset (so it can no longer
+ * DMA into freed buffers) and marked dead.
+ *
+ * Completion is polled, except on the modern transport when the function has MSI-X (SMP phase E, docs/SMP.md): then MSI-X
+ * entry 0 is the queue's vector (virtio 1.1 4.1.4.3 queue_msix_vector, read back to see that the device took it; no vector
+ * for configuration changes), the avail ring asks for interrupts, and a request that is not done after a short spin sleeps
+ * on the interrupt (IrqWait) with a 100 ms safety net. The legacy transport stays polled: with MSI-X on, its device
+ * configuration moves by four bytes (virtio 1.1 4.1.4.8). "virtio-blk.irq=poll" keeps every disk polled.
  *
  * The device is a block device with 512-byte or blk_size-byte logical sectors. The wire protocol counts 512-byte units
  * regardless, so the LBA is scaled when blk_size is larger.
@@ -67,13 +73,16 @@
 #define CM_DEV_FEATURE     0x04
 #define CM_DRV_FEATURE_SEL 0x08
 #define CM_DRV_FEATURE     0x0C
+#define CM_MSIX_CONFIG     0x10
 #define CM_NUM_QUEUES      0x12
 #define CM_STATUS          0x14
 #define CM_CONFIG_GEN      0x15
 #define CM_QUEUE_SEL       0x16
 #define CM_QUEUE_SIZE      0x18
 #define CM_QUEUE_ENABLE    0x1C
+#define CM_QUEUE_MSIX      0x1A
 #define CM_QUEUE_NOTIFY_OFF 0x1E
+#define VIRTIO_NO_VECTOR   0xFFFF
 #define CM_QUEUE_DESC      0x20
 #define CM_QUEUE_DRIVER    0x28
 #define CM_QUEUE_DEVICE    0x30
@@ -116,6 +125,9 @@ typedef struct VDisk {
     u32 seg_max, size_max;
     bool flush_ok;
     Mutex lock;
+    int irq;                            /* PCI_IRQ_MSIX: the queue interrupts on MSI-X entry 0; 0: polled */
+    IrqWait irqw;
+    u32 n_waits, n_woken;
 } VDisk;
 
 /* ---------------------------------------------------------------------------------------------- register access */
@@ -195,7 +207,6 @@ static bool queue_setup(VDisk *d) {
     d->used_idx = (volatile u16 *)((u8 *)mem + used_off + 2);
     d->used_ring = (volatile VringUsedElem *)((u8 *)mem + used_off + 4);
     d->last_used = 0;
-    *d->avail_flags = VRING_AVAIL_F_NO_INTERRUPT;
 
     if (d->modern) {
         wr16(d, CM_QUEUE_SIZE, qs);
@@ -203,12 +214,26 @@ static bool queue_setup(VDisk *d) {
         wr64(d, CM_QUEUE_DRIVER, phys + avail_off);
         wr64(d, CM_QUEUE_DEVICE, phys + used_off);
         d->notify_off = rd16(d, CM_QUEUE_NOTIFY_OFF);
+        if (d->irq) {
+            wr16(d, CM_QUEUE_MSIX, 0);
+            if (rd16(d, CM_QUEUE_MSIX) != 0) {                  /* the device has no room for the vector (it reads back NO_VECTOR): polled */
+                klog("Kappa", "virtio-blk %02x:%02x.%x: the queue refused MSI-X entry 0; polled", d->pci->bus, d->pci->dev, d->pci->fn);
+                pci_irq_disable(d->pci);
+                d->irq = 0;
+            }
+        }
         wr16(d, CM_QUEUE_ENABLE, 1);
     } else {
         if ((phys >> 12) > 0xFFFFFFFFULL) return false;
         wr32(d, LG_QUEUE_PFN, (u32)(phys >> 12));
     }
+    *d->avail_flags = d->irq ? 0 : VRING_AVAIL_F_NO_INTERRUPT;
     return true;
+}
+
+static void vd_irq(void *ctx) {
+    VDisk *d = ctx;
+    irqwait_post(&d->irqw);                                     /* (with MSI-X the ISR status is not used: nothing to acknowledge) */
 }
 
 static void queue_notify(VDisk *d) {
@@ -252,7 +277,9 @@ static int submit(VDisk *d, u32 type, u64 sector512, const Seg *segs, int nseg, 
 
     u64 start = uptime_ms(), now = start;
     u32 spins = 0;
-    while (*d->used_idx == d->last_used) {
+    for (;;) {
+        u32 seen = irqwait_seq(&d->irqw);
+        if (*d->used_idx != d->last_used) break;
         pause();
         if (++spins % 256 == 0) {
             now = uptime_ms();
@@ -262,7 +289,10 @@ static int submit(VDisk *d, u32 type, u64 sector512, const Seg *segs, int nseg, 
                 device_reset(d);
                 return -EIO;
             }
-            if (now - start >= 2) task_sleep_ms(1);             /* long request: stop hogging the CPU */
+            if (d->irq) {                                       /* the interrupt ends the sleep; 100 ms at most (the safety net) */
+                d->n_waits++;
+                if (irqwait_sleep(&d->irqw, seen, MIN(start + IO_TIMEOUT_MS + 1 - now, (u64)100))) d->n_woken++;
+            } else if (now - start >= 2) task_sleep_ms(1);      /* long request: stop hogging the CPU */
         }
     }
     barrier();
@@ -424,6 +454,13 @@ static bool probe(PciDev *p, int index) {
     u32 feat = dev_lo & want;
     d->flush_ok = feat & VBLK_F_FLUSH;
 
+    irqwait_init(&d->irqw);
+    if (d->modern) {
+        char iname[16];
+        snprintf(iname, sizeof iname, "virtio-blk%d", index);
+        d->irq = pci_irq_enable_as(p, iname, vd_irq, d, PCI_IRQ_ALLOW_MSIX);
+        if (d->irq) wr16(d, CM_MSIX_CONFIG, VIRTIO_NO_VECTOR);  /* no interrupt for configuration changes */
+    }
     d->req = dma_alloc(PAGE_SIZE, &d->req_phys);
     if (!d->req || !queue_setup(d)) { klog("Kappa", "virtio-blk %02x:%02x.%x: no usable virtqueue", p->bus, p->dev, p->fn); goto fail_reset; }
     set_status(d, get_status(d) | VS_DRIVER_OK);
@@ -457,8 +494,8 @@ static bool probe(PciDev *p, int index) {
     bd->priv = d;
     p->driver = "virtio-blk";
     p->driver_data = d;
-    klog("Kappa", "virtio-blk %02x:%02x.%x: %s transport, queue %u, %s%s", p->bus, p->dev, p->fn, d->modern ? "modern" : "legacy",
-         d->qsize, d->flush_ok ? "flush" : "no flush", bd->readonly ? ", read-only" : "");
+    klog("Kappa", "virtio-blk %02x:%02x.%x: %s transport, queue %u, %s%s, %s", p->bus, p->dev, p->fn, d->modern ? "modern" : "legacy",
+         d->qsize, d->flush_ok ? "flush" : "no flush", bd->readonly ? ", read-only" : "", d->irq ? "completions by MSI-X" : "polled");
     blk_register(bd);
     return true;
 
@@ -466,6 +503,7 @@ fail_reset:
     set_status(d, get_status(d) | VS_FAILED);
     device_reset(d);
 fail:
+    if (d->irq) pci_irq_disable(p);
     if (d->qmem) dma_free(d->qmem, d->qbytes);
     if (d->req) dma_free(d->req, PAGE_SIZE);
     kfree(d);

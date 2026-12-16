@@ -7,7 +7,13 @@
  * 4 MiB / 65535 sectors; each command is a READ/WRITE DMA EXT with a PRDT describing the caller's buffer in physically
  * contiguous runs (bounced through a driver buffer when the buffer is odd-aligned or, on a 32-bit controller, above
  * 4 GiB). Completion is polled: a short spin, then a 1 ms sleep per poll, so an idle disk costs nothing and a fast SSD
- * still copies quickly. No interrupts, no NCQ, no hot-plug, no power management (see docs/BLOCKDEVICES.md).
+ * still copies quickly. No NCQ, no hot-plug, no power management (see docs/BLOCKDEVICES.md).
+ *
+ * Interrupts (SMP phase E, docs/SMP.md): with MSI (pci_irq_enable_as; one message for the whole HBA) every port with a disk enables the
+ * D2H register, PIO setup, DMA setup and set-device-bits interrupts and the error ones (PxIE), and GHC.IE goes on at the end of the probe.
+ * The handler takes each interrupting port's PxIS (and keeps the bits for the waiter, which reads errors from them), clears PxIS before IS
+ * (AHCI 1.3.1 10.7.2) and wakes the waiters; a waiter sleeps on that (IrqWait) with a 100 ms safety net instead of a millisecond at a time.
+ * "ahci.irq=poll" keeps this driver polled.
  *
  * The HBA is left as the firmware configured it unless something is wrong: it is only reset (GHC.HR) when a port's
  * command engine refuses to stop, and ports are only COMRESET when their link is down or a command fails.
@@ -44,6 +50,7 @@ void blk_selftest(const char *driver);          /* blk_selftest.c: optional in-k
 
 #define GHC_HR     0x00000001u
 #define GHC_IE     0x00000002u
+#define PXIE_USED  0x7900000Fu      /* DHRE PSE DSE SDBE, and the errors OFE IFE HBDE HBFE TFEE (AHCI 1.3.1 3.3.6) */
 #define GHC_AE     0x80000000u
 
 #define BOHC_BOS   0x01u            /* BIOS owned semaphore */
@@ -150,6 +157,8 @@ typedef struct AhciPort {
     BlockDev *bd;
 
     u32      n_cmds, n_errors, n_resets, n_flushes, n_bounced;      /* for /proc/ahci */
+    volatile u32 irq_is;                        /* PxIS bits the interrupt handler took (and cleared) since the command was issued */
+    u32      n_waits, n_woken;                  /* waits that slept on the interrupt, and those it ended */
 } AhciPort;
 
 struct AhciHba {
@@ -159,6 +168,8 @@ struct AhciHba {
     u32      cap, cap2, vs, pi;
     bool     s64a;
     bool     just_reset;                    /* GHC.HR was used: every link is renegotiating, so a quiet port may still be coming up */
+    int      irq;                           /* PCI_IRQ_MSI: the ports interrupt (from the end of the probe on); 0: polled */
+    IrqWait  irqw;
     AhciPort *port[32];
     AhciHba *next;
 };
@@ -414,6 +425,45 @@ static void build_cfis(u8 *f, const AtaCmd *c) {
 
 static void port_recover(AhciPort *p, const char *why);
 
+/* The command in slot 0 is done (PxCI clear) or failed (an error bit in PxIS, or in the bits the interrupt handler took from it). */
+static bool cmd_finished(AhciPort *p, bool lost, u32 *is) {
+    *is = PR(p, PX_IS) | p->irq_is;
+    return (*is & IS_ERRORS) || (!lost && !(PR(p, PX_CI) & 1));
+}
+
+/* BLK_POLL's job with interrupts: a short spin, then sleeps that the port's interrupt ends, each at most 100 ms (the safety net). */
+static bool wait_cmd_irq(AhciPort *p, bool lost, u32 timeout_ms, u32 *is) {
+    AhciHba *h = p->hba;
+    for (int s = 0; s < 8; s++) {
+        if (cmd_finished(p, lost, is)) return true;
+        udelay(3);
+    }
+    u64 end = uptime_ms() + (u64)timeout_ms + 1;
+    for (;;) {
+        u32 seen = irqwait_seq(&h->irqw);
+        if (cmd_finished(p, lost, is)) return true;
+        u64 now = uptime_ms();
+        if (now >= end) return false;
+        p->n_waits++;
+        if (irqwait_sleep(&h->irqw, seen, MIN(end - now, (u64)100))) p->n_woken++;
+    }
+}
+
+/* MSI: every port that interrupts gives up its PxIS bits (kept for its waiter), then IS is cleared; the waiters look again. */
+static void ahci_irq(void *ctx) {
+    AhciHba *h = ctx;
+    u32 is = HR(h, HBA_IS);
+    for (u32 n = 0; n < 32; n++) {
+        if (!(is & (1u << n))) continue;
+        volatile u32 *pis = (volatile u32 *)(h->mmio + PORT_BASE(n) + PX_IS);
+        u32 v = *pis;
+        *pis = v;
+        if (h->port[n]) h->port[n]->irq_is |= v;
+    }
+    HW(h, HBA_IS, is);
+    irqwait_post(&h->irqw);
+}
+
 /* ahci.losewrite: true (and that LBA is used up) if this write covers one of the listed LBAs. Never set in normal use. */
 static bool lose_write(AhciPort *p, const AtaCmd *c) {
     for (int i = 0; i < g_nlose; i++) {
@@ -450,6 +500,7 @@ static int ahci_issue(AhciPort *p, const AtaCmd *c, u32 nprd, u32 timeout_ms) {
     hdr[3] = hi32(p->ctbl_phys);
 
     PW(p, PX_IS, PR(p, PX_IS));                                    /* drop stale status so only this command's errors count */
+    if (p->hba->irq) { u64 f = irq_save(); p->irq_is = 0; irq_restore(f); }
     barrier();
     bool is_rw = c->cmd == ATA_READ_DMA_EXT || c->cmd == ATA_WRITE_DMA_EXT;
     bool lost = is_rw && g_drop_after && ++g_rw_count == g_drop_after;         /* test knob: pretend this command vanished */
@@ -458,7 +509,8 @@ static int ahci_issue(AhciPort *p, const AtaCmd *c, u32 nprd, u32 timeout_ms) {
     p->n_cmds++;
 
     u32 is = 0;
-    bool done = BLK_POLL(({ is = PR(p, PX_IS); (is & IS_ERRORS) || (!lost && !(PR(p, PX_CI) & 1)); }), timeout_ms);
+    bool done = p->hba->irq ? wait_cmd_irq(p, lost, timeout_ms, &is)
+                            : BLK_POLL(({ is = PR(p, PX_IS); (is & IS_ERRORS) || (!lost && !(PR(p, PX_CI) & 1)); }), timeout_ms);
     barrier();                                                     /* the data the HBA wrote is read only after PxCI said it was done */
     u32 tfd = PR(p, PX_TFD);
 
@@ -975,6 +1027,21 @@ static void hba_probe(PciDev *pci) {
 
     int disks = 0;
     for (int n = 0; n < 32; n++) if (h->port[n]) disks++;
+    if (disks) {                                            /* from here commands end by interrupt, where the HBA has MSI */
+        char iname[16];
+        snprintf(iname, sizeof iname, "ahci%d", h->index);
+        irqwait_init(&h->irqw);
+        if (pci_irq_enable_as(pci, iname, ahci_irq, h, PCI_IRQ_ALLOW_MSI)) {
+            for (int n = 0; n < 32; n++) {
+                if (!h->port[n]) continue;
+                PW(h->port[n], PX_IS, 0xFFFFFFFFu);
+                PW(h->port[n], PX_IE, PXIE_USED);
+            }
+            HW(h, HBA_IS, 0xFFFFFFFFu);
+            HW(h, HBA_GHC, HR(h, HBA_GHC) | GHC_IE);
+            h->irq = PCI_IRQ_MSI;
+        }
+    }
     char none[96] = "";
     for (u32 n = 0; n < 32; n++)
         if (empty & (1u << n)) snprintf(none + strlen(none), sizeof none - strlen(none), " %u", n);
@@ -997,6 +1064,12 @@ static size_t gen_proc_ahci(char *buf, size_t cap) {
                                   p->model, p->serial, p->firmware, (unsigned long)p->sectors, p->sector_size, p->ssd ? " ssd" : "", p->n_cmds,
                                   p->n_errors, p->n_resets, p->n_flushes, p->n_bounced, p->dead ? "  DEAD" : "");
         }
+        u32 waits = 0, woken = 0;
+        for (int i = 0; i < 32; i++) if (h->port[i]) { waits += h->port[i]->n_waits; woken += h->port[i]->n_woken; }
+        if (h->irq)
+            n += (size_t)snprintf(buf + n, cap - n, "  irq MSI vector %#x interrupts %lu waits %u woken %u\n", h->pci->irq_vector,
+                                  (unsigned long)irq_vector_count(h->pci->irq_vector), waits, woken);
+        else n += (size_t)snprintf(buf + n, cap - n, "  irq polled\n");
     }
     return n;
 }

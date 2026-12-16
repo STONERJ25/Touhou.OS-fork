@@ -2,7 +2,7 @@
 
 TouhouOS has a TCP/IP stack in the kernel, drivers for the network cards of QEMU and of common PCs, a DHCP client, a DNS
 resolver in the C library, and the usual tools. Yukari Yakumo opens gaps between places; here she opens them between
-machines (the kernel log tag is `[Yukari]`). It speaks IPv4 and IPv6 side by side and is polled: no interrupts. The kernel carries bytes only; TLS is a library in user space
+machines (the kernel log tag is `[Yukari]`). It speaks IPv4 and IPv6 side by side; the cards are polled, except those with MSI (the e1000e family, modern virtio-net: SMP phase E, docs/SMP.md), which wake the Yukari thread by interrupt. The kernel carries bytes only; TLS is a library in user space
 ([TLS.md](TLS.md)) that `fetch`, `wget`, `https_get` and the Browser use for `https://`.
 
 ```

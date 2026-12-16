@@ -40,3 +40,9 @@ void idt_init(void) {
     DescPtr p = { sizeof g_idt - 1, (u64)g_idt };
     __asm__ volatile ("lidt %0" : : "m"(p) : "memory");
 }
+
+/* SMP phase C: an application processor that runs tasks uses this table too (a parked one keeps smp.c's own). */
+void idt_load(void) {
+    DescPtr p = { sizeof g_idt - 1, (u64)g_idt };
+    __asm__ volatile ("lidt %0" : : "m"(p) : "memory");
+}

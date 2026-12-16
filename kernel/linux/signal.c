@@ -239,11 +239,43 @@ static int fault_code(Task *t, int sig) {                /* si_code of a signal 
     return t->fault_code;
 }
 
+/* An address ring 3 cannot run: a handler, or the rip of a frame rt_sigreturn restores, at USER_TOP or above. The return to it is every return to ring 3, an
+ * iretq, and an iretq to a non-canonical address faults in ring 0, where it is a panic (docs/reviews/2026-12-15-linux-abi.md, findings 3, 4 and 13), so the
+ * kernel never makes it: the thread gets the SIGSEGV that Linux gives it when the same return fails (tests/linux/src/sigframe_probe.c against a real Linux):
+ * an address of the kernel half as a page that is not there (si_code SEGV_MAPERR, si_addr the address), one that is not canonical (USER_TOP itself, and
+ * everything up to the kernel half) as a general protection fault (SI_KERNEL, no address); the handler of SIGSEGV sees the bad address as the rip of its
+ * context, and a program without one, or that blocks or ignores it, ends. RIP stays in the frame only as that context: signal_deliver, on the same way back,
+ * builds the SIGSEGV handler's frame (its rip: the handler) or ends the process before any iretq. */
+#define LNX_SEGV_MAPERR 1
+#define KERNEL_HALF     0xFFFF800000000000UL            /* the first canonical address above the user half (48-bit addresses) */
+
+static void fault_at_bad_rip(Task *t, u64 rip, int handler_of) {
+    bool canonical = rip >= KERNEL_HALF;
+    if (handler_of)
+        klog("Eiki", "'%s' (pid %d) would run its handler of signal %d in the Boundary (rip %#lx): SIGSEGV, %s, as on Linux", t->proc->name, t->proc->pid,
+             handler_of, (unsigned long)rip, canonical ? "a page that is not there" : "an address that is not canonical");
+    else
+        klog("Eiki", "'%s' (pid %d) would return into the Boundary from a signal handler (rip %#lx): SIGSEGV, %s, as on Linux", t->proc->name, t->proc->pid,
+             (unsigned long)rip, canonical ? "a page that is not there" : "an address that is not canonical");
+    t->fault_code = canonical ? LNX_SEGV_MAPERR : SI_KERNEL;
+    t->fault_addr = canonical ? rip : 0;
+    signal_force(t->proc, SIGSEGV);
+}
+
 /* Builds the handler's frame on the user stack and aims the thread at the handler. Called by signal_deliver with the frame that was about to return to user
  * mode; oldmask is the signal mask to restore when the handler returns, info what the handler sees as its siginfo. Returns 0, or a negative errno when the
  * frame cannot be written (the caller kills the process, as Linux does with SIGSEGV). */
 int linux_signal_frame(TrapFrame *tf, int sig, struct gsigaction *act, u64 oldmask, const SigInfo *info) {
     Task *t = current;
+    /* The handler is read once, here: copy_to_user below can sleep, and another thread's rt_sigaction meanwhile must not put an address into tf->rip that was
+     * never checked (the review's finding 3, its open part). rt_sigaction takes any address, as Linux's does (sigframe_probe: sigaction answers 0); one that
+     * ring 3 cannot run is the fault it is on Linux, after the frame is built. */
+    u64 handler = act->handler;
+    if (handler >= USER_TOP && sig == SIGSEGV) {            /* its own handler of SIGSEGV: nothing can catch the fault (Linux: blocked during the handler, so forced to the default) */
+        fault_at_bad_rip(t, handler, sig);
+        klog("Eiki", "'%s' (pid %d) was exorcised by signal %d", t->proc->name, t->proc->pid, SIGSEGV);
+        process_exit(SIGSEGV);
+    }
     if (!(act->flags & LNX_SA_RESTORER) || !act->restorer) return -EFAULT;        /* x86-64 needs the restorer; the C library always supplies it */
 
     if (tf->vector == 0x80 && (long)tf->rax == -EINTR && (act->flags & LNX_SA_RESTART) && restartable(tf)) {
@@ -258,8 +290,13 @@ int linux_signal_frame(TrapFrame *tf, int sig, struct gsigaction *act, u64 oldma
     u64 fp = sp;
     sp = ((sp - sizeof(struct lnx_rt_sigframe)) & ~0xFUL) - 8;      /* so that rsp + 8 is 16-byte aligned when the handler starts */
 
+    /* The live floating-point state of the interrupted code. FXSAVE writes 416 of the 512 bytes at most: not bytes 464..511 (the "available" area, Intel SDM
+     * vol. 1, table 10-2), and on some CPUs (QEMU's TCG) not the reserved bytes from 416 or the padding of the x87 registers either. The buffer is on the kernel
+     * stack and goes to the program whole, so it starts cleared: what it held before (the stack of earlier calls) never reaches the frame (review, finding 13).
+     * Linux puts the XSAVE marker there (fpx_sw_bytes, with XSAVE in use); zeros say "FXSAVE only", which is what this frame is. */
     u8 fx[FPSTATE_SIZE] __attribute__((aligned(16)));
-    __asm__ volatile ("fxsave (%0)" : : "r"(fx) : "memory");        /* the live floating-point state of the interrupted code */
+    memset(fx, 0, sizeof fx);
+    __asm__ volatile ("fxsave (%0)" : : "r"(fx) : "memory");
 
     struct lnx_rt_sigframe fr;
     memset(&fr, 0, sizeof fr);
@@ -292,7 +329,7 @@ int linux_signal_frame(TrapFrame *tf, int sig, struct gsigaction *act, u64 oldma
     if (copy_to_user((void *)fp, fx, FPSTATE_SIZE) || copy_to_user((void *)sp, &fr, sizeof fr)) return -EFAULT;
 
     tf->rsp = sp;
-    tf->rip = act->handler;
+    tf->rip = handler;
     tf->rdi = (u64)sig;
     if (act->flags & LNX_SA_SIGINFO) {
         tf->rsi = sp + __builtin_offsetof(struct lnx_rt_sigframe, info);
@@ -304,6 +341,7 @@ int linux_signal_frame(TrapFrame *tf, int sig, struct gsigaction *act, u64 oldma
     tf->ss = USER_DS;
     t->sig_blocked |= act->mask | ((act->flags & LNX_SA_NODEFER) ? 0 : sigbit(sig));
     if (act->flags & LNX_SA_RESETHAND) act->handler = SIG_DFL;
+    if (handler >= USER_TOP) fault_at_bad_rip(t, handler, sig);       /* the frame stands, as on Linux; the jump into the handler is the fault (signal_deliver goes on with it) */
     return 0;
 }
 
@@ -331,5 +369,9 @@ long lnx_rt_sigreturn(TrapFrame *tf) {
             __asm__ volatile ("fxrstor (%0)" : : "r"(fx) : "memory");
         }
     }
+    /* A rip ring 3 cannot run (a forged frame, or a handler that wrote one into its context): restored as it is, as Linux restores it, and the return to it is
+     * the fault (fault_at_bad_rip), after the mask above, so that a SIGSEGV the frame's mask blocks ends the process. The native sys_sigreturn_impl ends it
+     * at once; syscall_dispatch's check behind both stays the last word. */
+    if (tf->rip >= USER_TOP) fault_at_bad_rip(current, tf->rip, 0);
     return (long)tf->rax;
 }

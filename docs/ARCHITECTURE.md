@@ -67,10 +67,13 @@ Everything a PCI driver needs already exists; look at `kernel/include/pci.h`, `b
   Devices that appear later than that (USB sticks: the bus is enumerated by the `usbd` thread seconds after `kmain` got here) announce
   their disks with `storage_disk_added()`, and `kmain` calls `usb_wait_settled(8000)` right before the first session starts so that a stick's
   HUMANVILLAGE volume is mounted before login (bounded; returns at once without USB).
-- **No interrupts, poll instead.** Interrupt routing (IOAPIC, `_PRT`, MSI) is the most fragile part of real PCs and
-  QEMU hides most of it, so drivers poll from a kernel thread (`task_create_detached` + `task_sleep_ms(1)`), or spin with
-  a timeout for short synchronous operations. At 1 kHz this is invisible in CPU usage and behaves the same everywhere.
-  Every wait must have a timeout; a missing or misbehaving device must never hang boot.
+- **Poll, or wait for an MSI with a safety net.** Interrupt routing (IOAPIC, `_PRT`, MSI) is the most fragile part of real PCs and
+  QEMU hides most of it, so drivers were written to poll from a kernel thread (`task_create_detached` + `task_sleep_ms(1)`), or
+  spin with a timeout for short synchronous operations. Since SMP phase E (docs/SMP.md, "State: phase E") a device with MSI or
+  MSI-X (NVMe, xHCI, the e1000e family, AHCI, modern virtio) interrupts, and its driver's thread sleeps on the interrupt
+  (`IrqWait`, `irq.h`) for at most 100 ms before it looks anyway; everything else polls as before, and `irq=poll` brings the old
+  way back for all. `_PRT` (PCI INTx through the I/O APIC) is still never used. Every wait must have a timeout; a missing or
+  misbehaving device must never hang boot.
 - **DMA:** `dma_alloc(size, &phys)` returns zeroed, physically contiguous, page-aligned memory in the direct map.
   `virt_to_phys()` converts any heap or direct-map pointer (never a kernel stack or an ioremap alias). x86 DMA is
   cache-coherent, so no flushing is needed; use `barrier()` and ordered MMIO accesses.

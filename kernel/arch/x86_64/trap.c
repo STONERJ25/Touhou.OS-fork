@@ -9,6 +9,7 @@
 #include "cpuinfo.h"
 #include "process.h"                                                    /* USER_TOP */
 #include "spinlock.h"
+#include "smp.h"
 
 static const char *const exc_name[32] = {
     "Divide Error (#DE)", "Debug (#DB)", "Non-Maskable Interrupt", "Breakpoint (#BP)",
@@ -106,6 +107,7 @@ static void handle_exception(TrapFrame *tf) {
  */
 static void nmi_record(TrapFrame *tf) {
     Cpu *c = this_cpu();
+    if (unlikely(c->stop_req)) smp_stop_here(tf->rip);                  /* the stop request of a panic or a power path (ipi.c): halt here for good */
     c->nmi_rip = tf->rip;
     c->nmi_user = (tf->cs & 3) == 3;
     c->nmi_gs_swapped = tf->error != 0;
@@ -150,7 +152,10 @@ void trap_handler(TrapFrame *tf) {
     u64 v = tf->vector;
     if (v == 2) { nmi_record(tf); return; }                             /* (no task_on_trap_return below: see nmi_record) */
     if (v == 18) { mce_record(tf); return; }
+    if (v >= IPI_RESCHEDULE && v <= IPI_CALL) { smp_ipi(v); return; }  /* SMP phase C: answered without Giant (the processor asking may hold it: ipi.c) */
     u64 giant = irq_save();                                             /* Giant: every way into the kernel with interrupts off takes it (docs/SMP.md); they stay off */
+    Cpu *cpu = this_cpu();
+    cpu->last_rip = tf->rip;
     if (g_smap_enabled && unlikely(read_rflags() & RFLAGS_AC)) {        /* isr.asm cleared it: a handler that runs with AC set has SMAP switched off (tests/case_hardening2.py sets AC in user mode and waits for ticks) */
         static bool said;
         if (!said) { said = true; KWARN("EFLAGS.AC is set inside the handler of vector %lu (rip %#lx)", v, tf->rip); }
@@ -160,7 +165,10 @@ void trap_handler(TrapFrame *tf) {
     } else if (v < 48) {
         irq_dispatch((int)v - 32, tf);
     } else if (v == LAPIC_TIMER_VECTOR) {
-        lapic_timer_irq();                              /* the tick, when the PIT could not provide one */
+        if (cpu->index) sched_ap_tick(tf);              /* an application processor's own tick (SMP phase C): its task, its slice; the global work stays on CPU 0 */
+        else lapic_timer_irq();                         /* the tick, when the PIT could not provide one */
+    } else if (v >= IRQ_DEV_FIRST && v <= IRQ_DEV_LAST) {
+        irq_vector_dispatch((u32)v, tf);                /* the legacy lines on the I/O APIC, MSI and MSI-X (irq.c; SMP phase E) */
     } else if (v == 0xFF) {
         /* local APIC spurious vector: by definition no end-of-interrupt */
     } else {

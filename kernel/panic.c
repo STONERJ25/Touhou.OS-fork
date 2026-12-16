@@ -37,6 +37,8 @@
 #include "panicrec.h"
 #include "tcowdt.h"
 #include "netcons.h"
+#include "smp.h"
+#include "spinlock.h"
 
 int procfs_register_rw(const char *name, size_t (*gen)(char *buf, size_t cap), ssize_t (*wr)(const char *buf, size_t n));
 
@@ -175,7 +177,11 @@ bool panic_in_progress(void) { return g_depth > 0; }
 
 /* The first CPU to panic wins a compare-and-swap and owns the panic; a panic of the same CPU while it is handling its own counts as a second
  * incident (g_depth 2, as before). Another CPU that panics meanwhile writes one line straight to the serial port (the console may be the owner's
- * at that moment) and halts with interrupts off. Stopping the others with an NMI comes with phase C, when they run anything. */
+ * at that moment) and halts with interrupts off. The winner stops every other processor first (SMP phase C: the stop NMI, ipi.c; they write where
+ * they were and halt), waits up to 10 ms for them, and takes Giant over whoever held it, so that nothing else runs while the incident is written
+ * and its log lines cannot wait for a processor that will never let go. */
+static char g_stop_note[256];
+
 int panic_begin(void) {
     cli();
     int me = (int)this_cpu()->index, owner = -1;
@@ -185,7 +191,13 @@ int panic_begin(void) {
         for (;;) { cli(); hlt(); }
     }
     int d = __atomic_add_fetch(&g_depth, 1, __ATOMIC_ACQ_REL);
-    if (d == 1) fbcon_force_on();   /* the window server may own the screen: a panic must be readable (there is no serial port on a PC) */
+    if (d == 1) {
+        int late = smp_stop_others("panic", 10);
+        smp_stop_report(g_stop_note, sizeof g_stop_note);
+        (void)late;
+        giant_panic_take();
+        fbcon_force_on();           /* the window server may own the screen: a panic must be readable (there is no serial port on a PC) */
+    }
     return d;
 }
 
@@ -250,7 +262,12 @@ static void say_policy(void) {
 
 NORETURN void panic_end(void) {
     if (g_depth <= 2) {
-        if (g_stage < 1) { g_stage = 1; say_policy(); record_panic(); }
+        if (g_stage < 1) {
+            g_stage = 1;
+            if (g_stop_note[0]) klog("Akyuu", "panic on CPU %u: the other processors: %s", this_cpu()->index, g_stop_note);
+            say_policy();
+            record_panic();
+        }
         if (g_stage < 2) { g_stage = 2; netcons_panic_flush(); }
     }
     if (g_stage < 3) {

@@ -64,7 +64,8 @@ binary operators evaluate the right operand, push it, evaluate the left one and 
 avoid the push/pop when the right operand is a constant or a local variable, loads and stores of variables with a known `rbp`
 or `rip` address use that address directly, comparisons feed `jcc` without materialising 0/1, a `jmp` to the label that follows
 it is dropped again, and the stack slots of locals in sibling blocks (and the temporaries of finished statements) are shared,
-which keeps recursive programs within the stack. Integer operations and casts whose operands are constants are folded when the
+which keeps recursive programs within the stack; the locals of a statement expression keep theirs until the enclosing statement
+ends (an expression around it may hold a temporary across it: `x += MIN(a, b)`, a bug the mcc-built kernel found). Integer operations and casts whose operands are constants are folded when the
 tree is typed (`add_type` and `new_cast` in `type.inc`, with the wrap-around of the target type), so `(char)300`, `1 << 12` or
 `sizeof(x) * 4` cost no instructions. `long double` is `double`.
 
@@ -90,14 +91,29 @@ machine, and portable code writes unaligned loads as `memcpy(&v, p, 8)`.
 
 `mcc` writes ordinary ELF64 `ET_REL` objects (`.text .data .rodata .bss .tdata .tbss`, `.rela.*`, `.symtab`, `.note.GNU-stack`)
 with `R_X86_64_PC32`, `PLT32`, `64` and `TPOFF32` relocations. The driver keeps the objects in memory and hands them to the
-linker; with `-c` it writes them.
+linker; with `-c` it writes them. `__attribute__((section("name")))` adds named sections after the six (`x86.inc`, at most 58 per
+file): a function's goes in an `AX` section, const data in `A`, other data in `AW`; an uninitialised variable takes no file space
+only in a section whose name starts with `.bss`. Two kinds of object in one named section (a function and a variable, const and
+writable data) are gcc's "section type conflict", an error.
 
 `mld` reads relocatable objects and GNU/BSD `ar` archives (those of `llvm-ar` included, `libgap.a` is one) and lays the program
 out like `user/user.ld`: text at 0x400000 (file offset 0x1000), then rodata, then data/tdata/bss each on its own page, a
 PT_TLS segment, entry `_start`. Archive members are pulled in until no undefined symbol can be satisfied (the order of
 libraries does not matter), weak and COMMON symbols are handled, `GOTPCREL(X)` and `GOTTPOFF` get a small GOT in the data
 segment, `TPOFF32` uses the formula of libgap's thread start-up. It defines `__tls_*` for libgap. The output has a section table
-and a symbol table (unless `-s`), so `llvm-objdump -d` works on the programs it makes.
+and a symbol table (unless `-s`), so `llvm-objdump -d` works on the programs it makes. `@FILE` arguments are response files (the
+words of FILE).
+
+**The kernel link mode** (`mld --layout FILE [--ksyms OUT]`, self-hosting milestone M5, [SELFHOST.md](SELFHOST.md)): instead of
+`user.ld`'s fixed layout, the image is laid out by a small spec of mld's own, not a linker-script parser. One directive per line:
+`entry SYM`, `base ADDR`, `segment NAME rwx` (a new PT_LOAD on a new page), `section NAME [ALIGN]` (its start aligned to ALIGN and to
+its inputs), `input PATTERN...` (input sections by name, `.text.*` as a prefix, `COMMON` for common symbols: object by object in
+command-line order), `align N`, `symbol NAME` (`NAME = .;`). `user/bin/mcc/kernel.layout` is `kernel/linker.ld` in those words
+(`tests/host/test_mcc_kernel.py` keeps the two in step). An allocated input section no `input` line takes is an error, and so are GOT
+and thread-local relocations. A symbol defined between two sections belongs to the next one when it starts there (as `__kernel_start`
+does for ld.lld). `--ksyms OUT` writes the kernel's backtrace table (`kernel/ksyms.c`): the symbols `llvm-nm` would call `T t W w`,
+by address then name, one per address, the format `tools/build.py` makes from `llvm-nm -n`; linking clang's own kernel objects with
+mld gives byte for byte the table of ld.lld's kernel (`selfhost_kernel_mld`).
 
 ## Language support
 
@@ -109,7 +125,25 @@ wide ones, K&R-style calls to undeclared functions. The builtins are listed in `
 `bswap`, `clz/ctz/popcount`, `__atomic_*`, `__sync_*`...
 
 Not supported (a clear error, or documented ignoring): variable-length arrays, `_Complex`, computed `goto`, `alloca`, K&R
-function definitions, x87/SSE inline assembly, `-S` (there is no assembly text; use `llvm-objdump -d`), shared objects. `__attribute__` is parsed; `packed`, `aligned`, `weak` are honoured. Warnings do not exist.
+function definitions, x87/SSE inline assembly, `-S` (there is no assembly text; use `llvm-objdump -d`), shared objects. `__attribute__` is parsed; `packed`, `aligned`, `weak`, `used`, `section` and `cleanup` are honoured,
+wherever they are written: before the declaration, after a declarator (`static u64 pt[512] __attribute__((aligned(4096)));`) and on
+struct members. Until 2026-12-15 the attributes after a declarator were dropped, so such an `aligned(4096)` or `weak` had no effect.
+`cleanup(fn)` calls `fn(&var)` when the variable's block ends and before a `return` (after its value is computed), a `break` or a
+`continue` that leaves the block, also for variables of a `for` clause; a `goto` while such a variable is in scope and a cleanup
+variable in a statement expression are refused. A local variable cannot ask for an alignment above 16 (the frame is 16-byte aligned):
+an error. Several declarators in one declaration may be functions (`long f(int), g(int), x;` at file scope; in a block a
+variable after a function declarator is refused). Warnings do not exist.
+
+`-mgeneral-regs-only` (the kernel's switch): the prologue of a variadic function saves no `%xmm` register, and any floating-point
+code the compiler would generate is an error at its expression; a cast of a constant floating-point expression to an integer
+(`(int)(1.5 * 2)`) is folded instead. `-mno-red-zone` needs nothing (mcc never stores below `%rsp`: every temporary is pushed),
+and neither does `-mcmodel=kernel` (every reference is RIP-relative or a 64-bit absolute, which reaches the top 2 GiB).
+`SOURCE_DATE_EPOCH` in the environment fixes `__DATE__` and `__TIME__` (reproducible builds, as gcc and clang do).
+`__builtin_add_overflow` and `__builtin_sub_overflow` work for 64-bit operands and result of one signedness and for operands of up
+to 32 bits; `__builtin_memcpy`, `memmove`, `memset`, `memcmp`, `strlen`, `strcmp`, `strncmp`, `strcpy`, `strncpy`, `strchr` and
+`strrchr` work without a declaration of the library function (they call it, or expand it in line as above).
+`__builtin_frame_address(N)` and `__builtin_return_address(N)` follow N saved frame pointers (N must be a constant; every mcc
+function keeps `%rbp`, so the chain is always there).
 
 ## Tests
 
@@ -131,6 +165,8 @@ function definitions, x87/SSE inline assembly, `-S` (there is no assembly text; 
 | `mcc_userland` | QEMU | libgap, the five libraries and 34 programs of `user/bin` and `user/sbin` (init, login, gapsh, the greeter, the compositor, the panel...) all built by mcc replace the clang builds in the initrd: the desktop comes up, `utest` passes, the shell test table passes |
 | `mcc_driver_options` | host | `-D -U -I -include -E -o -c -s -M`, error exits, undefined and duplicate symbols |
 | `mcc_fuzz` | host | 40 random programs (integer expressions over every type, compound assignments, floating point) print the same numbers when built by mcc and by gcc |
+| `test_mcc_kernel.py` | host (`python tools/hosttest.py discover -s tests/host -p "test_mcc_kernel.py" -v`) | 14 tests of what the kernel needs: named sections and `used`, attributes after declarators, `-mgeneral-regs-only`, `cleanup`/overflow builtins/library builtins against gcc, the refusals, `mld --layout` and `--ksyms`, `kernel.layout` in step with `kernel/linker.ld`, and the code model on eight real kernel files |
+| `selfhost_kernel_mld`, `selfhost_kernel_mcc`, `selfhost_kernel_guest` | QEMU | the kernel linked by mld from clang's objects, then compiled by mcc, then built inside a guest: see SELFHOST.md, M5 |
 
 The expected output of the programs is the output of the same sources built by gcc against glibc (the corpus is portable C;
 `tools/mcc_lintest.sh` does that comparison in WSL), so `.out` files are independent of mcc.
@@ -163,6 +199,8 @@ objects against glibc).
 | `tools/mcc_build_libgap.sh`, `tools/mcc_build_userland.sh` | libgap, or the whole userland, built by mcc into `build/mcc-libgap`, `build/mcc-user` (used by `mcc_libgap`, `mcc_userland`) |
 | `tools/mcc_userland_suites.py` | runs suites of `tests/run_all.py` against an initrd whose programs are the mcc builds of `build/mcc-user` (`--none`: the clang baseline) |
 | `tools/mccroot.py` | stages the system root (`include/`, `lib/`, `src/mcc/`) for the initrd and for the host tests |
+| `tools/mcc_kernel.py` | the kernel by mcc + mas + mld (`--mcc DIRS` mixes in clang's objects, `--guest-tree` writes what a guest builds it from): SELFHOST.md, M5 |
+| `tools/mcc_kernel_suites.py` | runs suites of `tests/run_all.py` with the mcc-built kernel in `build/esp` (and puts the clang one back) |
 
 ## The system root
 
@@ -195,6 +233,17 @@ src/mcc/        the source of the compiler
 - A Windows-native build of the host tools would need a small C runtime shim (no hosted headers are installed); WSL is used instead.
 - To add a language feature: parser in `parse.inc`/`expr.inc`, type rules in `type.inc` (`add_type`), code in `gen.inc`, then a program
   in `tests/mcc/` (check it with `tools/mcc_lintest.sh`, then save gcc's output as `NAME.out`).
+
+## State (2026-12-15, self-hosting milestone M5: the kernel)
+
+mcc, mas and mld build the kernel, which boots and passes `selftest` and `utest`; a guest builds the same kernel byte for byte
+(SELFHOST.md, M5). What changed in the compiler for it: named sections and `used`; `cleanup`; attributes after declarators and on
+members (they were dropped); `-mgeneral-regs-only`; several function declarators in one declaration; the library builtins without a
+declaration; `__builtin_add/sub_overflow`; `sidt`/`sgdt`; `SOURCE_DATE_EPOCH`; `__builtin_return_address(N)` with N > 0; mld's
+`--layout`, `--ksyms` and `@FILE`. Code generation bug fixed: the locals of a statement expression shared their slots with a temporary
+of the expression around it (`x += MIN(a, b)`). With the final compiler the host tests and `mcc_corpus mcc_on_guest mcc_selfhost
+mcc_kappabox mcc_libgap mcc_userland mld_relinks_clang mld_got_relocations` and the `selfhost_` group pass (SELFHOST.md, M5, has the list);
+`mcc_kappabox`'s host compile of kappabox took 8 of its allowed 10 minutes on a WSL loaded by other sessions (and timed out once).
 
 ## State (2026-11-03, after the self-hosting round: see [SELFHOST.md](SELFHOST.md))
 

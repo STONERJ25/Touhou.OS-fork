@@ -4,6 +4,7 @@
 #include "mm.h"
 #include "irq.h"
 #include "vfs.h"
+#include "cmdline.h"
 
 #define CFG_ADDR 0xCF8
 #define CFG_DATA 0xCFC
@@ -265,6 +266,135 @@ void *pci_map_bar(PciDev *d, int bar) {
     if (!d->bar[bar].virt) d->bar[bar].virt = ioremap(d->bar[bar].base, d->bar[bar].size, PTE_PCD);
     return d->bar[bar].virt;
 }
+
+/* ---------------------------------------------------------------- MSI and MSI-X (SMP phase E) */
+
+/*
+ * Message signalled interrupts, from PCI Local Bus 3.0 6.8 and the Intel SDM vol. 3A 10.11 (the x86 message format).
+ *
+ * MSI (capability 05h): message control at +2 (enable bit 0, vectors asked 3:1, granted 6:4, 64-bit address bit 7, per-vector masking bit 8),
+ * the address at +4 (and its upper half at +8 when 64-bit), the data after it (+8 or +0Ch), the mask and pending bits after that (+0Ch/+10h or
+ * +10h/+14h). MSI-X (capability 11h): message control at +2 (table size - 1 in 10:0, function mask bit 14, enable bit 15), the table's BAR in bits
+ * 2:0 and its offset in 31:3 at +4 (the pending bits' at +8); the table holds 16-byte entries: address, upper address, data, vector control
+ * (bit 0: masked). The x86 message: the address is 0xFEE00000 with the destination APIC id in bits 19:12 (redirection hint and destination mode 0:
+ * physical, to that one CPU); the data is the vector with delivery mode 000 (fixed) and trigger mode 0 (edge).
+ *
+ * One vector per function: the drivers have one thread each and every queue they create reports to the same vector (an NVMe admin and I/O
+ * completion queue both use entry 0). INTx is switched off in the command register (bit 10) as well, although a function that uses MSI is not
+ * allowed to raise INTx anyway. With MSI-X the function is masked as a whole while its entry is written, and the entry is unmasked last.
+ */
+#define MSI_ADDR_BASE   0xFEE00000u
+#define MSIX_ENTRY_SIZE 16
+
+static u32 msi_address(void) { return MSI_ADDR_BASE | (irq_msi_dest() & 0xFF) << 12; }
+
+/* "<driver>.irq=poll": the driver is the name up to a colon ("e1000:eth0") or without its trailing digits ("nvme0", "virtio-blk1"). */
+static bool driver_polls(const char *name) {
+    char key[32], v[16];
+    size_t k = 0;
+    while (name[k] && name[k] != ':' && k < 20) { key[k] = name[k]; k++; }
+    if (!name[k]) while (k && key[k - 1] >= '0' && key[k - 1] <= '9') k--;
+    strlcpy(key + k, ".irq", sizeof key - k);
+    return cmdline_value(key, v, sizeof v) && !strcmp(v, "poll");
+}
+
+static bool msix_setup(PciDev *d, u8 cap, int vector) {
+    u16 ctl = pci_read16(d, (u16)(cap + 2));
+    u32 tbl = pci_read32(d, (u16)(cap + 4));
+    int bir = (int)(tbl & 7);
+    u32 off = tbl & ~7u, entries = (ctl & 0x7FFu) + 1;
+    if (bir > 5 || d->bar[bir].io || (u64)off + entries * MSIX_ENTRY_SIZE > d->bar[bir].size) return false;
+    u8 *bar = pci_map_bar(d, bir);
+    if (!bar) return false;
+    volatile u32 *t = (volatile u32 *)(bar + off);
+    pci_write16(d, (u16)(cap + 2), (u16)(ctl | 0xC000u));          /* enabled and masked as a whole: neither INTx nor a half-written entry */
+    for (u32 i = 0; i < entries; i++) t[i * 4 + 3] |= 1u;          /* every entry masked; entry 0 is ours */
+    t[0] = msi_address();
+    t[1] = 0;
+    t[2] = (u32)vector;
+    t[3] &= ~1u;
+    (void)t[3];                                                    /* (a read flushes the posted writes before the function is unmasked) */
+    pci_write16(d, (u16)(cap + 2), (u16)((ctl | 0x8000u) & ~0x4000u));
+    d->msix_table = t;
+    return true;
+}
+
+static void msi_setup(PciDev *d, u8 cap, int vector) {
+    u16 ctl = pci_read16(d, (u16)(cap + 2));
+    bool wide = ctl & 0x80, maskable = ctl & 0x100;
+    pci_write16(d, (u16)(cap + 2), (u16)(ctl & ~0x71u));            /* off, one message granted, while it changes */
+    pci_write32(d, (u16)(cap + 4), msi_address());
+    if (wide) pci_write32(d, (u16)(cap + 8), 0);
+    pci_write16(d, (u16)(cap + (wide ? 12 : 8)), (u16)vector);
+    if (maskable) pci_write32(d, (u16)(cap + (wide ? 16 : 12)), pci_read32(d, (u16)(cap + (wide ? 16 : 12))) & ~1u);
+    pci_write16(d, (u16)(cap + 2), (u16)((ctl & ~0x70u) | 1u));
+}
+
+int pci_irq_enable(PciDev *d, const char *name, void (*fn)(void *ctx), void *ctx) {
+    return pci_irq_enable_as(d, name, fn, ctx, PCI_IRQ_ALLOW_MSI | PCI_IRQ_ALLOW_MSIX);
+}
+
+int pci_irq_enable_as(PciDev *d, const char *name, void (*fn)(void *ctx), void *ctx, unsigned allow) {
+    if (d->irq_kind) return d->irq_kind;
+    if (!irq_msi_allowed() || driver_polls(name)) return PCI_IRQ_NONE;
+    u8 msix = (allow & PCI_IRQ_ALLOW_MSIX) ? pci_find_cap(d, PCI_CAP_MSIX) : 0, msi = (allow & PCI_IRQ_ALLOW_MSI) ? pci_find_cap(d, PCI_CAP_MSI) : 0;
+    char v[8];
+    if (cmdline_value("msix", v, sizeof v) && !strcmp(v, "off")) msix = 0;
+    if (!msix && !msi) return PCI_IRQ_NONE;
+    char src[32];
+    snprintf(src, sizeof src, "%s %02x:%02x.%x-0", msix ? "PCI-MSI-X" : "PCI-MSI", d->bus, d->dev, d->fn);
+    int vector = irq_vector_alloc(name, src, fn, ctx);
+    if (vector < 0) { klog("Marisa", "pci %02x:%02x.%x: no interrupt vector left for %s: polled", d->bus, d->dev, d->fn, name); return PCI_IRQ_NONE; }
+    pci_write16(d, 4, (u16)(pci_read16(d, 4) | PCI_CMD_INTX_OFF));
+    if (msix && msix_setup(d, msix, vector)) {
+        d->irq_kind = PCI_IRQ_MSIX;
+        d->irq_cap = msix;
+    } else if (msi) {
+        if (msix) {                                                 /* a table the BAR cannot hold: MSI instead, if there is one */
+            snprintf(src, sizeof src, "PCI-MSI %02x:%02x.%x-0", d->bus, d->dev, d->fn);
+            irq_vector_free(vector);
+            vector = irq_vector_alloc(name, src, fn, ctx);
+            if (vector < 0) return PCI_IRQ_NONE;
+        }
+        msi_setup(d, msi, vector);
+        d->irq_kind = PCI_IRQ_MSI;
+        d->irq_cap = msi;
+    } else {
+        irq_vector_free(vector);
+        klog("Marisa", "pci %02x:%02x.%x: its MSI-X table does not fit its BAR: %s is polled", d->bus, d->dev, d->fn, name);
+        return PCI_IRQ_NONE;
+    }
+    d->irq_vector = vector;
+    klog("Marisa", "pci %02x:%02x.%x %04x:%04x: %s interrupts by %s, vector %#x to CPU 0 (APIC %u)", d->bus, d->dev, d->fn, d->vendor, d->device, name,
+         pci_irq_name(d), vector, irq_msi_dest());
+    return d->irq_kind;
+}
+
+void pci_irq_mask(PciDev *d, bool masked) {
+    if (d->irq_kind == PCI_IRQ_MSIX && d->msix_table) {
+        u32 vc = d->msix_table[3];
+        d->msix_table[3] = masked ? vc | 1u : vc & ~1u;
+    } else if (d->irq_kind == PCI_IRQ_MSI) {
+        u16 ctl = pci_read16(d, (u16)(d->irq_cap + 2));
+        if (!(ctl & 0x100)) return;
+        u16 at = (u16)(d->irq_cap + ((ctl & 0x80) ? 16 : 12));
+        u32 m = pci_read32(d, at);
+        pci_write32(d, at, masked ? m | 1u : m & ~1u);
+    }
+}
+
+void pci_irq_disable(PciDev *d) {
+    if (!d->irq_kind) return;
+    u16 ctl = pci_read16(d, (u16)(d->irq_cap + 2));
+    if (d->irq_kind == PCI_IRQ_MSIX) pci_write16(d, (u16)(d->irq_cap + 2), (u16)((ctl | 0x4000u) & ~0x8000u));
+    else pci_write16(d, (u16)(d->irq_cap + 2), (u16)(ctl & ~1u));
+    irq_vector_free(d->irq_vector);
+    d->irq_kind = PCI_IRQ_NONE;
+    d->irq_vector = 0;
+    d->msix_table = NULL;
+}
+
+const char *pci_irq_name(const PciDev *d) { return d->irq_kind == PCI_IRQ_MSIX ? "MSI-X" : d->irq_kind == PCI_IRQ_MSI ? "MSI" : "polled"; }
 
 /* ---------------------------------------------------------------- DMA helpers */
 

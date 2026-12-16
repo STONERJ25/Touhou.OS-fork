@@ -966,6 +966,101 @@ static Node *atomic_call(char *name, Node **args, int nargs, Token *tok) {
     return node;
 }
 
+/* `__builtin_memcmp(a, b, 16)` in a file that never declared memcmp (the kernel's net6.h, inflate.c): the library function with its
+ * standard prototype, declared at file scope as an implicit declaration would be.  NULL for a name that is not one of these. */
+static Obj *implicit_libc_function(const char *name) {
+    static const struct {
+        const char *name;
+        const char *sig; /* return type, then the parameters: v void*, c const void*, s const char*, p char*, i int, z size_t, I int ret, Z size_t ret */
+    } lib[] = {
+        {"memcpy", "vvcz"}, {"memmove", "vvcz"}, {"memset", "vviz"}, {"memcmp", "Iccz"}, {"strlen", "Zs"}, {"strcmp", "Iss"},
+        {"strncmp", "Issz"}, {"strcpy", "pps"}, {"strncpy", "ppsz"}, {"strchr", "psi"}, {"strrchr", "psi"},
+    };
+    for (size_t i = 0; i < sizeof lib / sizeof lib[0]; i++) {
+        if (strcmp(lib[i].name, name)) continue;
+        Type *cvoid = copy_type(ty_void), *cchar = copy_type(ty_char);
+        cvoid->is_const = true;
+        cchar->is_const = true;
+        Type head;
+        memset(&head, 0, sizeof head);
+        Type *cur = &head, *ret = NULL;
+        for (const char *p = lib[i].sig; *p; p++) {
+            Type *t;
+            switch (*p) {
+            case 'v': t = pointer_to(ty_void); break;
+            case 'c': t = pointer_to(cvoid); break;
+            case 's': t = pointer_to(cchar); break;
+            case 'p': t = pointer_to(ty_char); break;
+            case 'i': case 'I': t = ty_int; break;
+            default: t = ty_ulong; break;
+            }
+            if (p == lib[i].sig) ret = t;
+            else cur = cur->next = copy_type(t);
+        }
+        Type *fty = func_type(ret);
+        fty->params = head.next;
+        Scope *saved = scope;
+        scope = &global_scope;
+        Obj *fn = new_gvar(xstrdup(name), fty);
+        scope = saved;
+        fn->is_function = true;
+        fn->is_definition = false;
+        return fn;
+    }
+    return NULL;
+}
+
+/* __builtin_add_overflow(a, b, &r) and __builtin_sub_overflow: r = a op b (wrapped to r's type), and whether the exact result does not fit.
+ * mcc has no wider integer than 64 bits, so the cases are the ones a 64-bit check can answer exactly: operands and result of the same
+ * 64-bit signedness (signed: the sign rule ((a ^ r) & (b ^ r)) < 0 for add, ((a ^ b) & (a ^ r)) < 0 for sub; unsigned: the carry r < a,
+ * the borrow a < b), or operands of at most 32 bits, whose exact result is a 64-bit value that either fits the result type or does not. */
+static Node *overflow_builtin(bool is_sub, Node **args, int nargs, Token *start) {
+    if (nargs != 3) error_tok(start, "__builtin_%s_overflow needs three arguments", is_sub ? "sub" : "add");
+    for (int i = 0; i < 3; i++) add_type(args[i]);
+    if (args[2]->ty->kind != TY_PTR || !is_integer(args[2]->ty->base) || args[2]->ty->base->kind == TY_BOOL)
+        error_tok(start, "the third argument must point to an integer");
+    if (!is_integer(args[0]->ty) || !is_integer(args[1]->ty)) error_tok(start, "the operands must be integers");
+    Type *rt = args[2]->ty->base;
+    Type *a_t = args[0]->ty, *b_t = args[1]->ty;
+    NodeKind op = is_sub ? ND_SUB : ND_ADD;
+    Obj *pa, *pb, *pp, *pr;
+    Node *seta, *setb, *setp, *test, *store;
+    if (rt->size == 8 && a_t->is_unsigned == rt->is_unsigned && b_t->is_unsigned == rt->is_unsigned) {
+        Type *w = rt->is_unsigned ? ty_ulong : ty_long;
+        seta = spill(new_cast(args[0], w), &pa, start);
+        setb = spill(new_cast(args[1], w), &pb, start);
+        setp = spill(args[2], &pp, start);
+        Node *res = spill(new_binary(op, new_var_node(pa, start), new_var_node(pb, start), start), &pr, start);
+        if (rt->is_unsigned) {
+            test = is_sub ? new_binary(ND_LT, new_var_node(pa, start), new_var_node(pb, start), start)
+                          : new_binary(ND_LT, new_var_node(pr, start), new_var_node(pa, start), start);
+        } else {
+            Node *x = new_binary(ND_BITXOR, new_var_node(pa, start), new_var_node(pr, start), start);
+            Node *y = is_sub ? new_binary(ND_BITXOR, new_var_node(pa, start), new_var_node(pb, start), start)
+                             : new_binary(ND_BITXOR, new_var_node(pb, start), new_var_node(pr, start), start);
+            test = new_binary(ND_LT, new_binary(ND_BITAND, x, y, start), new_long(0, start), start);
+        }
+        store = new_binary(ND_ASSIGN, new_unary(ND_DEREF, new_var_node(pp, start), start), new_var_node(pr, start), start);
+        Node *n = new_binary(ND_COMMA, seta, new_binary(ND_COMMA, setb, new_binary(ND_COMMA, setp, new_binary(ND_COMMA, res, store, start), start), start), start);
+        return new_binary(ND_COMMA, n, new_cast(test, ty_bool), start);
+    }
+    if (a_t->size <= 4 && b_t->size <= 4) {
+        seta = spill(new_cast(args[0], ty_long), &pa, start);
+        setb = spill(new_cast(args[1], ty_long), &pb, start);
+        setp = spill(args[2], &pp, start);
+        Node *res = spill(new_binary(op, new_var_node(pa, start), new_var_node(pb, start), start), &pr, start);
+        /* fits when converting to the result type and back gives the same value (and, for an unsigned result, it is not negative) */
+        Node *back = new_cast(new_cast(new_var_node(pr, start), rt), ty_long);
+        test = new_binary(ND_NE, back, new_var_node(pr, start), start);
+        if (rt->is_unsigned) test = new_binary(ND_LOGOR, test, new_binary(ND_LT, new_var_node(pr, start), new_long(0, start), start), start);
+        store = new_binary(ND_ASSIGN, new_unary(ND_DEREF, new_var_node(pp, start), start), new_cast(new_var_node(pr, start), rt), start);
+        Node *n = new_binary(ND_COMMA, seta, new_binary(ND_COMMA, setb, new_binary(ND_COMMA, setp, new_binary(ND_COMMA, res, store, start), start), start), start);
+        return new_binary(ND_COMMA, n, new_cast(test, ty_bool), start);
+    }
+    error_tok(start, "__builtin_%s_overflow with these operand types is not supported by mcc (64-bit operands and result of one signedness, or 32-bit operands)",
+              is_sub ? "sub" : "add");
+}
+
 /* Returns the node for a __builtin_* call, or NULL if tok is not a builtin we know. */
 static Node *builtin_call(Token **rest, Token *tok) {
     Token *start = tok;
@@ -1050,6 +1145,8 @@ static Node *builtin_call(Token **rest, Token *tok) {
         if (nargs < 1) error_tok(start, "too few arguments");
         return args[0];
     }
+    if (!strcmp(name, "__builtin_add_overflow")) return overflow_builtin(false, args, nargs, start);
+    if (!strcmp(name, "__builtin_sub_overflow")) return overflow_builtin(true, args, nargs, start);
     if (!strcmp(name, "__builtin_assume") || !strcmp(name, "__builtin_prefetch")) return new_num(0, start);
     if (!strcmp(name, "__builtin_unreachable")) return builtin_node(BI_UNREACHABLE, ty_void, NULL, NULL, start);
     if (!strcmp(name, "__builtin_trap") || !strcmp(name, "__builtin_abort")) return builtin_node(BI_TRAP, ty_void, NULL, NULL, start);
@@ -1078,8 +1175,13 @@ static Node *builtin_call(Token **rest, Token *tok) {
     if ((!strcmp(name, "__builtin_popcountl") || !strcmp(name, "__builtin_popcountll")) && nargs == 1) return builtin_node(BI_POPCOUNT64, ty_int, new_cast(args[0], ty_ulong), NULL, start);
     if ((!strcmp(name, "__builtin_ffs")) && nargs == 1) return builtin_node(BI_FFS, ty_int, new_cast(args[0], ty_uint), NULL, start);
     if ((!strcmp(name, "__builtin_ffsl") || !strcmp(name, "__builtin_ffsll")) && nargs == 1) return builtin_node(BI_FFS64, ty_int, new_cast(args[0], ty_ulong), NULL, start);
-    if (!strcmp(name, "__builtin_frame_address")) return builtin_node(BI_FRAME_ADDRESS, pointer_to(ty_void), NULL, NULL, start);
-    if (!strcmp(name, "__builtin_return_address")) return builtin_node(BI_RETURN_ADDRESS, pointer_to(ty_void), NULL, NULL, start);
+    if (!strcmp(name, "__builtin_frame_address") || !strcmp(name, "__builtin_return_address")) {
+        /* the level must be a constant (as for gcc): that many saved frame pointers are followed (every mcc function keeps %rbp) */
+        if (nargs != 1 || !is_const_expr(args[0]) || eval(args[0]) < 0) error_tok(start, "%s needs a constant level", name);
+        Node *n = builtin_node(name[10] == 'f' ? BI_FRAME_ADDRESS : BI_RETURN_ADDRESS, pointer_to(ty_void), NULL, NULL, start);
+        n->val = eval(args[0]);
+        return n;
+    }
     if ((!strcmp(name, "__builtin_fabs") || !strcmp(name, "__builtin_fabsl")) && nargs == 1) return builtin_node(BI_FABS, ty_double, new_cast(args[0], ty_double), NULL, start);
     if (!strcmp(name, "__builtin_fabsf") && nargs == 1) return builtin_node(BI_FABS, ty_float, new_cast(args[0], ty_float), NULL, start);
     if ((!strcmp(name, "__builtin_sqrt") || !strcmp(name, "__builtin_sqrtl")) && nargs == 1) return builtin_node(BI_SQRT, ty_double, new_cast(args[0], ty_double), NULL, start);
@@ -1122,7 +1224,17 @@ static Node *primary(Token **rest, Token *tok) {
     if (equal(tok, "(") && equal(tok->next, "{")) {
         /* [GNU] statement expression */
         Node *node = new_node(ND_STMT_EXPR, tok);
+        /* The locals of a statement expression keep their slots until the end of the enclosing statement.  Its block gives them back
+         * when it ends, but the expression around it may still make temporaries that are live while it runs: `x += MIN(a, b)` is
+         * `tmp = &x, *tmp = *tmp + ({ _a = a; ... })`, and tmp is made after the statement expression was parsed.  Sharing a slot
+         * with _a wrote 0x1000 over tmp in the kernel's ahci.c (found 2026-12-15 by booting the mcc-built kernel). */
+        int saved_hw = frame_hw;
+        frame_hw = frame_cur;
         node->body = compound_stmt(&tok, tok->next->next)->body;
+        int hw = frame_hw;
+        frame_hw = MAX(saved_hw, hw);
+        if (hw > frame_cur) frame_cur = hw;
+        if (last_block_cleanups) error_tok(node->tok, "a variable with a cleanup attribute in a statement expression is not supported by mcc");
         *rest = skip(tok, ")");
         return node;
     }
@@ -1191,6 +1303,8 @@ static Node *primary(Token **rest, Token *tok) {
                 fake.len = tok->len - 10;
                 lib = find_var(&fake);
                 if (lib && lib->var) return new_var_node(lib->var, tok);
+                Obj *libfn = implicit_libc_function(name + 10);
+                if (libfn) return new_var_node(libfn, tok);
                 error_tok(tok, "unknown builtin function %s", name);
             }
             Type *fty = func_type(ty_int);
@@ -1322,7 +1436,8 @@ static Node *asm_stmt(Token **rest, Token *tok) {
 static Node *stmt(Token **rest, Token *tok) {
     if (equal(tok, "return")) {
         Node *node = new_node(ND_RETURN, tok);
-        if (consume(rest, tok->next, ";")) return node;
+        Token *start = tok;
+        if (consume(rest, tok->next, ";")) return with_cleanups(node, 0, start);
 
         Node *exp = expr(&tok, tok->next);
         *rest = skip(tok, ";");
@@ -1331,6 +1446,21 @@ static Node *stmt(Token **rest, Token *tok) {
         Type *ty = current_fn->ty->return_ty;
         if (ty->kind != TY_STRUCT && ty->kind != TY_UNION) exp = new_cast(exp, ty);
 
+        if (ncleanups > 0) {
+            /* the value is computed first, then the cleanups run: { tmp = value; cleanups; return tmp; } */
+            Node *set;
+            if (ty->kind == TY_VOID) {
+                set = new_unary(ND_EXPR_STMT, exp, start);
+            } else {
+                Obj *tmp = new_lvar("", ty);
+                set = new_unary(ND_EXPR_STMT, new_binary(ND_ASSIGN, new_var_node(tmp, start), exp, start), start);
+                node->lhs = new_var_node(tmp, start);
+            }
+            Node *rest_blk = with_cleanups(node, 0, start);
+            set->next = rest_blk->body;
+            rest_blk->body = set;
+            return rest_blk;
+        }
         node->lhs = exp;
         return node;
     }
@@ -1358,13 +1488,15 @@ static Node *stmt(Token **rest, Token *tok) {
         Node *sw = current_switch;
         current_switch = node;
 
-        int brk = cur_brk_label;
+        int brk = cur_brk_label, brk_cl = cur_brk_cleanups;
         node->brk_label = cur_brk_label = next_label();
+        cur_brk_cleanups = ncleanups;
 
         node->then = stmt(rest, tok);
 
         current_switch = sw;
         cur_brk_label = brk;
+        cur_brk_cleanups = brk_cl;
         return node;
     }
 
@@ -1410,8 +1542,9 @@ static Node *stmt(Token **rest, Token *tok) {
 
         enter_scope();
 
-        int brk = cur_brk_label;
-        int cont = cur_cont_label;
+        int brk = cur_brk_label, brk_cl = cur_brk_cleanups;
+        int cont = cur_cont_label, cont_cl = cur_cont_cleanups;
+        int cl_mark = ncleanups;
         node->brk_label = cur_brk_label = next_label();
         node->cont_label = cur_cont_label = next_label();
 
@@ -1421,6 +1554,7 @@ static Node *stmt(Token **rest, Token *tok) {
         } else {
             node->init = expr_stmt(&tok, tok);
         }
+        cur_brk_cleanups = cur_cont_cleanups = ncleanups; /* variables of the init clause live until after the loop */
 
         if (!equal(tok, ";")) node->cond = expr(&tok, tok);
         tok = skip(tok, ";");
@@ -1430,10 +1564,23 @@ static Node *stmt(Token **rest, Token *tok) {
 
         node->then = stmt(rest, tok);
 
+        Node *result = node;
+        if (ncleanups > cl_mark) {
+            /* { for (...) ...; cleanups of the init clause } */
+            Node head;
+            memset(&head, 0, sizeof head);
+            head.next = node;
+            emit_cleanups(node, cl_mark);
+            ncleanups = cl_mark;
+            result = new_node(ND_BLOCK, node->tok);
+            result->body = head.next;
+        }
         leave_scope();
         cur_brk_label = brk;
         cur_cont_label = cont;
-        return node;
+        cur_brk_cleanups = brk_cl;
+        cur_cont_cleanups = cont_cl;
+        return result;
     }
 
     if (equal(tok, "while")) {
@@ -1442,30 +1589,36 @@ static Node *stmt(Token **rest, Token *tok) {
         node->cond = expr(&tok, tok);
         tok = skip(tok, ")");
 
-        int brk = cur_brk_label;
-        int cont = cur_cont_label;
+        int brk = cur_brk_label, brk_cl = cur_brk_cleanups;
+        int cont = cur_cont_label, cont_cl = cur_cont_cleanups;
         node->brk_label = cur_brk_label = next_label();
         node->cont_label = cur_cont_label = next_label();
+        cur_brk_cleanups = cur_cont_cleanups = ncleanups;
 
         node->then = stmt(rest, tok);
 
         cur_brk_label = brk;
         cur_cont_label = cont;
+        cur_brk_cleanups = brk_cl;
+        cur_cont_cleanups = cont_cl;
         return node;
     }
 
     if (equal(tok, "do")) {
         Node *node = new_node(ND_DO, tok);
 
-        int brk = cur_brk_label;
-        int cont = cur_cont_label;
+        int brk = cur_brk_label, brk_cl = cur_brk_cleanups;
+        int cont = cur_cont_label, cont_cl = cur_cont_cleanups;
         node->brk_label = cur_brk_label = next_label();
         node->cont_label = cur_cont_label = next_label();
+        cur_brk_cleanups = cur_cont_cleanups = ncleanups;
 
         node->then = stmt(&tok, tok->next);
 
         cur_brk_label = brk;
         cur_cont_label = cont;
+        cur_brk_cleanups = brk_cl;
+        cur_cont_cleanups = cont_cl;
 
         tok = skip(tok, "while");
         tok = skip(tok, "(");
@@ -1479,6 +1632,7 @@ static Node *stmt(Token **rest, Token *tok) {
 
     if (equal(tok, "goto")) {
         if (equal(tok->next, "*")) error_tok(tok, "computed goto is not supported");
+        if (ncleanups > 0) error_tok(tok, "goto in the scope of a variable with a cleanup attribute is not supported by mcc");
         Node *node = new_node(ND_GOTO, tok);
         node->label = get_ident(tok->next);
         node->goto_next = gotos;
@@ -1492,7 +1646,7 @@ static Node *stmt(Token **rest, Token *tok) {
         Node *node = new_node(ND_GOTO, tok);
         node->label_id = cur_brk_label;
         *rest = skip(tok->next, ";");
-        return node;
+        return with_cleanups(node, cur_brk_cleanups, tok);
     }
 
     if (equal(tok, "continue")) {
@@ -1500,7 +1654,7 @@ static Node *stmt(Token **rest, Token *tok) {
         Node *node = new_node(ND_GOTO, tok);
         node->label_id = cur_cont_label;
         *rest = skip(tok->next, ";");
-        return node;
+        return with_cleanups(node, cur_cont_cleanups, tok);
     }
 
     if (tok->kind == TK_IDENT && equal(tok->next, ":")) {
@@ -1529,6 +1683,7 @@ static Node *compound_stmt(Token **rest, Token *tok) {
     Node head;
     memset(&head, 0, sizeof head);
     Node *cur = &head;
+    int cl_mark = ncleanups;
 
     enter_scope();
 
@@ -1583,6 +1738,13 @@ static Node *compound_stmt(Token **rest, Token *tok) {
         add_type(cur);
     }
 
+    /* the variables of this block with a cleanup attribute: their calls when control reaches the closing brace */
+    last_block_cleanups = ncleanups > cl_mark;
+    if (last_block_cleanups) {
+        while (cur->next) cur = cur->next;
+        emit_cleanups(cur, cl_mark);
+        ncleanups = cl_mark;
+    }
     leave_scope();
 
     node->body = head.next;
@@ -1618,34 +1780,55 @@ static void resolve_goto_labels(void) {
     gotos = labels = NULL;
 }
 
-static Token *function(Token *tok, Type *basety, VarAttr *attr) {
-    Type *ty = declarator(&tok, tok, basety);
-    if (!ty->name) error_tok(ty->name_pos, "function name omitted");
-    char *name_str = get_ident(ty->name);
-    tok = skip_asm_label(tok);
+static Token *global_variable(Token *tok, Type *basety, VarAttr *attr);
 
+/* Declares (or finds) the function a declarator names; `has_body`: a definition follows. */
+static Obj *declare_function(Type *ty, VarAttr *attr, AttrSet *as, bool has_body) {
+    char *name_str = get_ident(ty->name);
     Obj *fn = find_global(name_str);
     if (fn) {
         /* redeclaration */
         if (!fn->is_function) error_tok(ty->name, "'%s' redeclared as a different kind of symbol", name_str);
-        if (fn->is_definition && equal(tok, "{")) error_tok(ty->name, "redefinition of '%s'", name_str);
-        fn->is_definition = fn->is_definition || equal(tok, "{");
-        if (equal(tok, "{") || !fn->ty->has_proto) fn->ty = ty;
+        if (fn->is_definition && has_body) error_tok(ty->name, "redefinition of '%s'", name_str);
+        fn->is_definition = fn->is_definition || has_body;
+        if (has_body || !fn->ty->has_proto) fn->ty = ty;
     } else {
         Scope *saved = scope;
         scope = &global_scope;
         fn = new_gvar(name_str, ty);
         scope = saved;
         fn->is_function = true;
-        fn->is_definition = equal(tok, "{");
+        fn->is_definition = has_body;
         fn->tok = ty->name;
     }
     if (attr->is_static) fn->decl_static = true;
     if (attr->is_inline) fn->is_inline = true;
     if (!attr->is_inline || attr->is_extern) fn->decl_noninline = true;
-    if (attr->is_weak) fn->is_weak = true;
+    if (attr->is_weak || as->weak) fn->is_weak = true;
+    if (attr->is_used || as->used) fn->is_used = true;
+    if (as->section) fn->section = as->section;
+    else if (attr->section) fn->section = attr->section;
+    return fn;
+}
+
+static Token *function(Token *tok, Type *basety, VarAttr *attr) {
+    Type *ty = declarator(&tok, tok, basety);
+    if (!ty->name) error_tok(ty->name_pos, "function name omitted");
+    AttrSet as;
+    memset(&as, 0, sizeof as);
+    tok = skip_asm_label(tok, &as);
+
+    Obj *fn = declare_function(ty, attr, &as, equal(tok, "{"));
 
     if (consume(&tok, tok, ";")) return tok;
+
+    /* `long f(T), g(T), x;`: more declarators with the same specifiers (functions, or at file scope variables too) */
+    if (equal(tok, ",")) {
+        tok = tok->next;
+        if (is_function(tok)) return function(tok, basety, attr);
+        if (scope != &global_scope) error_tok(tok, "a variable after a function declarator in a block is not supported by mcc");
+        return global_variable(tok, basety, attr);
+    }
 
     if (!equal(tok, "{")) error_tok(tok, "expected a function body or ';'");
 
@@ -1653,8 +1836,10 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr) {
     locals = NULL;
     enter_scope();
     in_param_decl = false;
-    frame_cur = frame_max = 0;
+    frame_cur = frame_max = frame_hw = 0;
     stmt_pinned = false;
+    ncleanups = 0;
+    cur_brk_cleanups = cur_cont_cleanups = 0;
     create_param_lvars(ty->params);
 
     /* a buffer for a struct/union return value is passed as the hidden first parameter */
@@ -1693,10 +1878,14 @@ static Token *global_variable(Token *tok, Type *basety, VarAttr *attr) {
 
         Type *ty = declarator(&tok, tok, basety);
         if (!ty->name) error_tok(ty->name_pos, "variable name omitted");
-        tok = skip_asm_label(tok);
         AttrSet as;
         memset(&as, 0, sizeof as);
-        tok = parse_attributes(tok, &as);
+        tok = skip_asm_label(tok, &as);
+        if (ty->kind == TY_FUNC) {
+            /* `int x, f(void);`: a function declared among variables */
+            declare_function(ty, attr, &as, false);
+            continue;
+        }
         char *name = get_ident(ty->name);
 
         Obj *var = find_global(name);
@@ -1717,7 +1906,10 @@ static Token *global_variable(Token *tok, Type *basety, VarAttr *attr) {
         if (attr->is_static) var->is_static = true;
         if (attr->is_tls) var->is_tls = true;
         if (attr->is_weak || as.weak) var->is_weak = true;
-        if (attr->align) var->align = attr->align;
+        if (attr->is_used || as.used) var->is_used = true;
+        if (as.section) var->section = as.section;
+        else if (attr->section) var->section = attr->section;
+        if (attr->align > var->align) var->align = attr->align;
         if (as.align > var->align) var->align = as.align;
 
         if (equal(tok, "=")) {
@@ -1789,7 +1981,7 @@ Obj *parse(Token *tok) {
         if (equal(tok, "asm")) {
             /* file-scope assembly is not supported; skip it with a warning */
             warn_tok(tok, "file-scope asm is ignored");
-            tok = skip_asm_label(tok);
+            tok = skip_asm_label(tok, NULL);
             tok = skip(tok, ";");
             continue;
         }
@@ -1832,8 +2024,9 @@ Obj *parse(Token *tok) {
         else if (var->is_static) var->is_static = true;
     }
 
+    /* what is not static, and what is marked `used` (the INITCALL table entries), is emitted with everything it refers to */
     for (Obj *var = globals; var; var = var->next)
-        if (var->is_definition && !var->is_static) mark_live(var);
+        if (var->is_definition && (!var->is_static || var->is_used)) mark_live(var);
 
     return globals;
 }

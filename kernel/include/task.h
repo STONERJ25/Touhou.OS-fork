@@ -67,6 +67,11 @@ typedef struct Task {
     u64  utime_ticks;           /* the part of cpu_ticks that interrupted user mode (setitimer, CPU clocks: kernel/sched/task.c) */
     u32  kspin;                 /* ticks that found this task in the kernel since it last slept, yielded, was seen in user mode or was touched: the soft-lockup detector's count (kernel/sched/watchdog.c) */
     u32  giant_depth;           /* Giant's depth while the task is switched out (schedule() saves the CPU's and gives it back: kernel/include/spinlock.h) */
+    /* SMP phase C (kernel/sched/task.c, docs/SMP.md "The scheduler") */
+    struct Task *rq_next;       /* the run queue (READY tasks, oldest first) */
+    bool on_rq;
+    volatile u32 on_cpu;        /* index + 1 of the CPU it runs on, 0 when it runs nowhere: a READY task found with it set is a bug the scheduler reports and steps around */
+    u32  cpu_mask;              /* the CPUs it may run on (bit n: CPU n); kernel threads stay on CPU 0 in phase C */
 } Task;
 
 /* Start-up state of a user thread, set before the Task can first run. */
@@ -104,6 +109,14 @@ void  task_yield(void);
 void  task_sleep_ms(u64 ms);
 void  task_for_each(void (*fn)(Task *t, void *ctx), void *ctx);
 void  task_interrupt(Task *t);                      /* wake a task blocked in an interruptible wait */
+void  task_make_ready(Task *t);                     /* a sleeping or blocked task becomes READY and joins the run queue; Giant held (irq_save) */
+void  sched_ap_tick(const TrapFrame *tf);           /* (trap.c) an application processor's local APIC tick */
+Task *sched_idle_create(u32 cpu, u64 stack_top);    /* (smp.c, on CPU 0) the record of an application processor's idle task: the context it starts in */
+NORETURN void sched_ap_enter(Task *idle);           /* (smp.c's ap_main) the processor joins the scheduler: its timer starts and it idles until a task is READY */
+void  sched_move_to_cpu0(void);                     /* the running task moves to CPU 0 for good (power off, restart); interrupts on */
+u32   sched_pin_cpu0(void);                         /* ... until sched_unpin(the mask it returned): a look at core 0's own registers */
+void  sched_unpin(u32 old_mask);
+u64   sched_queue_length(void);                     /* READY tasks waiting in the run queue (/proc/cpus) */
 void  task_set_fs_base(Task *t, u64 base);          /* TLS base; takes effect at once when t is the running task */
 void  task_set_gs_base(Task *t, u64 base);          /* the user GS base (docs/WINDOWS.md); the same rules */
 

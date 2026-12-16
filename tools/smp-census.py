@@ -161,6 +161,8 @@ CATEGORIES = [
      r"\bvmm_(?:map|unmap)\s*\(", "c", NOT_VMM),
     ("tlb_local", "C", "local TLB flushes: invlpg, CR3 reloads, vmm_switch (they reach one CPU's TLB)",
      r"\binvlpg\s*\(|\bwrite_cr3\s*\(|\bvmm_switch\s*\(|\bflush_one\s*\(", "c", lambda rel: rel != "kernel/include/cpu.h"),
+    ("shootdown", "C", "TLB shootdowns (phase C): the calls that reach every other processor with the address space loaded, after a live entry changed",
+     r"\btlb_shootdown(?:_kernel)?\s*\(", "c", lambda rel: rel not in ("kernel/arch/x86_64/ipi.c", "kernel/include/smp.h")),
     ("refcount", "C", "reference counts changed with plain ++/--/+=/-= (atomic only because nothing else runs)",
      r"\b(?:refcount|refcnt|refs|ref|nref|users|opens|nlink_open)\s*(?:\+\+|--|\+=|-=)|(?:\+\+|--)\s*[\w>.-]*\b(?:refcount|refcnt|refs|ref|nref|users|opens)\b",
      "c", None),
@@ -180,7 +182,7 @@ CATEGORIES = [
      r"\btask_sleep_ms\s*\(", "c", lambda rel: rel not in ("kernel/sched/task.c", "kernel/include/task.h")),
     ("busy_wait", "E", "busy waits: udelay(), BLK_POLL(), pause() loops",
      r"\budelay\s*\(|\bBLK_POLL\s*\(|\bpause\s*\(\s*\)", "c", lambda rel: rel not in ("kernel/include/cpu.h", "kernel/include/irq.h")),
-    ("kthreads", "E", "kernel threads started (most poll a device or run a timer loop)",
+    ("kthreads", "E", "kernel threads started (most poll a device or run a timer loop); since phase C each runs on CPU 0 only (task.c's cpu_mask) until phase D reviews it",
      r"\btask_create(?:_detached)?\s*\(", "c", lambda rel: rel not in ("kernel/sched/task.c", "kernel/include/task.h")),
     # F
     ("cpu_count", "F", "what programs and logs are told about processors: one processor, CPU 0, the MADT count",

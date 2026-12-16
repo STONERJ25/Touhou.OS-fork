@@ -1,5 +1,5 @@
 /*
- * SMP phase A: the other processors start, check themselves and park (docs/SMP.md, "Starting the other cores").
+ * SMP phase A: the other processors start, check themselves and park (docs/SMP.md, "Starting the other cores"); phase C lets them run tasks (below).
  *
  * Written from the Intel SDM vol. 3A: 8.4 (MP initialization; the INIT-SIPI-SIPI sequence of 8.4.4.1), 9.8.5 (IA-32e mode), 10.6.1 (the
  * interrupt command register), 11.11.7.2 and 11.11.8 (changing MTRRs, and keeping them equal on every processor), 11.12.4 (the PAT), 15.8
@@ -18,9 +18,13 @@
  * `hlt` in a loop. In phase A nothing wakes it but an NMI or a machine check, and both are counted, logged (by the boot processor's watcher
  * thread: a parked processor never prints, the console has no lock across processors yet) and followed by the park again.
  *
- * Its IDT is not the kernel's: trap_handler (trap.c) works on the boot processor's current task and would run its scheduler. Here every
- * vector goes to ap_trap(), which knows only this file's records. Phase B gives every processor the kernel's IDT, per-CPU data through GS and
- * the big lock (docs/SMP.md); since phase B each processor's per-CPU record (percpu.h's Cpu) holds its GDT, TSS and GS base.
+ * A parked processor's IDT is not the kernel's: every vector goes to ap_trap(), which knows only this file's records. Since phase B each processor's
+ * per-CPU record (percpu.h's Cpu) holds its GDT, TSS and GS base.
+ *
+ * Phase C ("smp=run" on the command line, until the Dell has passed; the default stays phase B's park): a processor that passed its TSC check waits
+ * for the boot processor's go instead of parking. The boot processor measures the local APIC timer once (10 ms), makes each one's idle task record
+ * (the context it waits in) and says go; each loads the kernel's IDT (trap_handler, the shootdown IPI, the stop NMI), starts its timer at 1 kHz and
+ * idles until the run queue holds a task it may run (kernel/sched/task.c). /proc/cpus then says running or idle for it, and "phase: C".
  *
  * The TSC check: the boot processor and the new one take turns 10 000 times each. Each turn reads the other's last published reading,
  * reads its own TSC (between two LFENCEs, so the read cannot move ahead of the load that saw the turn) and publishes it. If the two TSCs
@@ -93,8 +97,8 @@ void ap_trap(TrapFrame *tf);
 
 /* ------------------------------------------------------------------ the records */
 
-enum { CPU_OFF, CPU_RUNNING, CPU_STARTING, CPU_PARKED, CPU_MISSING, CPU_STOPPED };
-static const char *const g_state_name[] = { "off", "running", "starting", "parked", "missing", "stopped" };
+enum { CPU_OFF, CPU_RUNNING, CPU_STARTING, CPU_PARKED, CPU_MISSING, CPU_STOPPED, CPU_SCHED };
+static const char *const g_state_name[] = { "off", "running", "starting", "parked", "missing", "stopped", "running" };     /* CPU_SCHED: "running" or "idle" (gen_cpus) */
 
 enum { STAGE_NONE, STAGE_ENTERED, STAGE_TSC, STAGE_PARKED };            /* how far a starting processor got, written by itself */
 enum { MTRR_UNCHECKED, MTRR_NONE, MTRR_SAME, MTRR_COPIED, MTRR_DIFFERENT };
@@ -139,6 +143,8 @@ typedef struct ApCpu {
     u32 mce_bank;
     u64 fault_vector, fault_rip, fault_error, fault_cr2;
     u32 seen_nmis, seen_mces, seen_faults, seen_strays;
+
+    struct Task *idle;                  /* phase C (smp=run): the record of its idle task, made by the boot processor before the go */
 } ALIGNED(64) ApCpu;
 
 static ApCpu g_cpus[SMP_MAX_CPUS + 1];   /* one spare entry: the self test's processor that does not exist */
@@ -151,6 +157,13 @@ static ApCpu g_lost;                      /* ap_trap on a processor it cannot fi
 
 static IdtGate g_ap_idt[256] ALIGNED(16);
 static u64 g_tsc_per_us;                /* timer_tsc_mhz(), read once for the processors that cannot ask */
+
+/* Phase C: with smp=run a started processor waits after its TSC check until the boot processor says go (each has its idle task's record and the tick's
+ * count by then), and joins the scheduler; GO_PARK sends it to the park after all (no tick could be measured). */
+enum { GO_WAIT, GO_RUN, GO_PARK };
+static bool g_run;
+static volatile u32 g_go;
+static u32 g_tick_count;
 
 /* What every application processor copies: the boot processor's state, taken just before the first start. */
 #define MTRR_NFIXED 11
@@ -542,7 +555,7 @@ NORETURN void ap_main(u64 index) {
     ap_cache_setup(c);
     syscall_init();                                                     /* the SYSCALL MSRs (process.c's own function: the same values) */
     wrmsr(MSR_FS_BASE, 0);
-    wrmsr(MSR_GS_BASE, 0);
+    wrmsr(MSR_GS_BASE, (u64)c->pc);                                     /* (still its own record: this_cpu() and the NMI entry's sign test need it) */
     wrmsr(MSR_KERNEL_GS, 0);
     ap_tsc_adjust(c);
     ap_mca_scan(c);
@@ -552,6 +565,17 @@ NORETURN void ap_main(u64 index) {
     c->tsc_rounds = tsc_turns(1, SMP_TSC_ROUNDS, &m);
     c->tsc_min_ap = m;
     __atomic_store_n(&c->stage, STAGE_PARKED, __ATOMIC_RELEASE);
+    if (g_run) {                                                        /* phase C: wait for the go, then the kernel's IDT and the scheduler */
+        u32 go;
+        while ((go = __atomic_load_n(&g_go, __ATOMIC_ACQUIRE)) == GO_WAIT) {
+            if (c->pc->stop_req) smp_stop_here(0);
+            pause();
+        }
+        if (go == GO_RUN && c->idle) {
+            idt_load();
+            sched_ap_enter(c->idle);
+        }
+    }
     park();
 }
 
@@ -583,6 +607,7 @@ void ap_trap(TrapFrame *tf) {
         for (const u64 *f = ap_msr_fixups; f[0]; f += 2)
             if (tf->rip == f[0]) { tf->rip = f[1]; return; }
     ApCpu *c = ap_self();
+    if (v == 2 && c->pc && c->pc->stop_req) smp_stop_here(tf->rip);     /* the stop request (ipi.c): recorded, halted for good */
     if (v == 2) {
         c->nmi_rip = tf->rip;
         __atomic_add_fetch(&c->nmis, 1, __ATOMIC_RELEASE);
@@ -754,19 +779,20 @@ static void report_events(ApCpu *c) {
     }
 }
 
-/* CPU 0's NMIs and machine checks (trap.c's nmi_record and mce_record write its per-CPU record and may not log themselves). */
-static void report_bsp(void) {
-    Cpu *c = &g_percpu[0];
+/* The NMIs and machine checks of a processor that runs the kernel's IDT, CPU 0 and (phase C) the others that run tasks: trap.c's nmi_record and
+ * mce_record write its per-CPU record and may not log themselves. */
+static void report_bsp(int i) {
+    Cpu *c = &g_percpu[i];
     u32 n = __atomic_load_n(&c->nmis, __ATOMIC_ACQUIRE);
     if (n != c->nmis_logged) {
-        klog("Eiki", "NMI received on CPU 0 (%u since the last report; the last at rip %#lx%s)", n - c->nmis_logged, (unsigned long)c->nmi_rip,
+        klog("Eiki", "NMI received on CPU %d (%u since the last report; the last at rip %#lx%s)", i, n - c->nmis_logged, (unsigned long)c->nmi_rip,
              c->nmi_user ? (c->nmi_gs_swapped ? ", in user mode: the program's GS base was swapped out and back in" : ", in user mode")
                          : (c->nmi_gs_swapped ? ", in the kernel while a user GS base was loaded" : ""));
         c->nmis_logged = n;
     }
     n = __atomic_load_n(&c->mces, __ATOMIC_ACQUIRE);
     if (n != c->mces_logged) {
-        klog("Eiki", "machine check on CPU 0: bank %u status %#lx address %#lx, MCG_STATUS %#lx at rip %#lx; it went on", c->mce_bank, (unsigned long)c->mce_status,
+        klog("Eiki", "machine check on CPU %d: bank %u status %#lx address %#lx, MCG_STATUS %#lx at rip %#lx; it went on", i, c->mce_bank, (unsigned long)c->mce_status,
              (unsigned long)c->mce_addr, (unsigned long)c->mce_mcg, (unsigned long)c->mce_rip);
         c->mces_logged = n;
     }
@@ -776,9 +802,11 @@ static void watch_thread(void *arg) {
     (void)arg;
     for (;;) {
         task_sleep_ms(500);
-        report_bsp();
-        for (int i = 1; i < g_ncpus; i++)
+        report_bsp(0);
+        for (int i = 1; i < g_ncpus; i++) {
             if (g_cpus[i].state == CPU_PARKED || g_cpus[i].state == CPU_STOPPED) report_events(&g_cpus[i]);
+            else if (g_cpus[i].state == CPU_SCHED) report_bsp(i);
+        }
     }
 }
 
@@ -821,10 +849,24 @@ static bool prepare(void) {
     return true;
 }
 
+static void run_others(int parked, int todo);
+
+bool smp_run_wanted(void) {
+    char v[8];
+    return smp_wanted() && cmdline_value("smp", v, sizeof v) && !strcmp(v, "run");
+}
+
+int smp_running_count(void) {
+    int n = 0;
+    for (int i = 1; i < g_ncpus; i++) n += g_cpus[i].state == CPU_SCHED;
+    return n;
+}
+
 void smp_start(void) {
     if (g_started) return;
     g_started = true;
     list_processors();
+    if (lapic_present()) g_percpu[0].apic_id = lapic_id();             /* (where a processor that panics sends CPU 0 its stop NMI: ipi.c) */
     task_create_detached("smp-watch", watch_thread, NULL);              /* the log lines of NMIs and machine checks, CPU 0's too: on every machine */
     if (g_ncpus <= 1) {
         klog("Alice", "smp: the MADT lists %s: there is nothing to start", acpi_cpu_count() ? "no processor besides the boot processor" : "no processors");
@@ -844,6 +886,7 @@ void smp_start(void) {
     klog("Alice", "smp: starting %d other processor%s one at a time (trampoline at %#lx, start-up vector %#x; at most %d ms each to arrive)%s", todo,
          todo == 1 ? "" : "s", (unsigned long)g_tramp_page, g_vector, ARRIVE_US / 1000,
          g_ncpus > g_maxcpus ? " (maxcpus leaves the rest off)" : "");
+    g_run = smp_run_wanted();
     u64 t0 = uptime_ms();
     for (int i = 1; i < g_ncpus && i < g_maxcpus; i++) {
         start_one(&g_cpus[i]);
@@ -851,8 +894,46 @@ void smp_start(void) {
     }
     g_total_ms = uptime_ms() - t0;
     int parked = smp_parked_count();
-    klog("Alice", "smp: %d of %d other processor%s parked in %lu ms (halted with interrupts off; the boot processor runs everything: phase A)", parked, todo,
-         todo == 1 ? "" : "s", (unsigned long)g_total_ms);
+    if (!g_run) {
+        klog("Alice", "smp: %d of %d other processor%s parked in %lu ms (halted with interrupts off; the boot processor runs everything: phase B, smp=run lets them run "
+             "user processes)", parked, todo, todo == 1 ? "" : "s", (unsigned long)g_total_ms);
+        return;
+    }
+    run_others(parked, todo);
+}
+
+/* Phase C (smp=run): every processor that parked gets its idle task's record, the tick's count is measured (10 ms), and the go; each loads the kernel's IDT,
+ * starts its local APIC timer and takes tasks from the run queue. Without a count they all park after all. */
+static void run_others(int parked, int todo) {
+    g_tick_count = lapic_timer_count();
+    for (int i = 1; i < g_ncpus; i++) {
+        ApCpu *c = &g_cpus[i];
+        if (c->state == CPU_PARKED && g_tick_count) c->idle = sched_idle_create((u32)i, c->stack + KSTACK_SIZE);
+    }
+    __atomic_store_n(&g_go, g_tick_count ? GO_RUN : GO_PARK, __ATOMIC_RELEASE);
+    if (!g_tick_count) {
+        klog("Alice", "smp: %d of %d other processor%s parked in %lu ms: the local APIC timer could not be measured, so they cannot tick (smp=run asked them to run "
+             "user processes)", parked, todo, todo == 1 ? "" : "s", (unsigned long)g_total_ms);
+        return;
+    }
+    u64 t = uptime_ms();
+    int running = 0;
+    for (int i = 1; i < g_ncpus; i++) {
+        ApCpu *c = &g_cpus[i];
+        if (c->state != CPU_PARKED) continue;
+        if (!c->idle) { c->why = "no memory for its idle task: parked"; continue; }
+        while (!__atomic_load_n(&c->pc->scheduling, __ATOMIC_ACQUIRE) && uptime_ms() - t < 100) task_yield();
+        if (c->pc->scheduling) { c->state = CPU_SCHED; running++; }
+        else c->why = "did not join the scheduler within 100 ms";
+    }
+    klog("Alice", "smp: %d of %d other processor%s run user processes (phase C, smp=run): started in %lu ms; one run queue under Giant, kernel threads on CPU 0, "
+         "a local APIC tick of %u counts on each, TLB shootdowns through IPI %#x", running, todo, todo == 1 ? "" : "s", (unsigned long)g_total_ms, g_tick_count, IPI_TLB);
+    u32 a, bx, cx, dx;                                                  /* CPUID.06H:EAX[2] ARAT: the local APIC timer runs in every C-state (SDM vol. 3A 10.5.4) */
+    cpuid(0, 0, &a, &bx, &cx, &dx);
+    bool arat = false;
+    if (a >= 6) { cpuid(6, 0, &a, &bx, &cx, &dx); arat = (a & BIT(2)) != 0; }
+    if (!arat) klog("Alice", "smp: CPUID does not promise an always-running APIC timer (ARAT): an idle processor's tick may stop in a deep C-state "
+                    "(/proc/cpus counts each one's ticks)");
 }
 
 /* ------------------------------------------------------------------ /proc/cpus */
@@ -865,29 +946,34 @@ static size_t gen_cpus(char *b, size_t cap) {
     for (int i = 0; i < g_ncpus && n + 160 < cap; i++) {
         const ApCpu *c = &g_cpus[i];
         char arr[16] = "-", off[24] = "-", win[48] = "-", adj[24] = "-", mt[24] = "-", nmi[12] = "-", mce[12] = "-";
+        const char *state = g_state_name[c->state];
         if (i == 0) {
             snprintf(off, sizeof off, "0");
             if (g_bsp.has_tsc_adjust) snprintf(adj, sizeof adj, "%ld", (long)g_bsp.tsc_adjust);
             snprintf(mt, sizeof mt, "%s", g_started && g_tramp_page ? "reference" : "-");
-        } else if (c->state == CPU_PARKED || c->state == CPU_STOPPED) {
+            if (smp_running_count()) state = g_percpu[0].cur_task == g_percpu[0].idle ? "idle" : "running";
+        } else if (c->state == CPU_PARKED || c->state == CPU_STOPPED || c->state == CPU_SCHED) {
             snprintf(arr, sizeof arr, "%lu.%03lums", (unsigned long)(c->arrived_ns / 1000000), (unsigned long)(c->arrived_ns / 1000 % 1000));
             if (c->tsc_rounds == SMP_TSC_ROUNDS) snprintf(off, sizeof off, "%ld", (long)tsc_offset(c->tsc_min_ap, c->tsc_min_bsp));
             else snprintf(off, sizeof off, "incomplete");
             tsc_window(c, win, sizeof win);
             if (c->has_tsc_adjust) snprintf(adj, sizeof adj, "%ld", (long)c->tsc_adjust_after);
             mtrr_word(c, mt, sizeof mt);
-            snprintf(nmi, sizeof nmi, "%u", c->nmis);
-            snprintf(mce, sizeof mce, "%u", c->mces);
+            snprintf(nmi, sizeof nmi, "%u", c->state == CPU_SCHED ? c->pc->nmis : c->nmis);       /* (running the kernel's IDT, its record counts them: trap.c) */
+            snprintf(mce, sizeof mce, "%u", c->state == CPU_SCHED ? c->pc->mces : c->mces);
+            if (c->state == CPU_SCHED) state = c->pc->stopped ? "stopped" : c->pc->cur_task == c->pc->idle ? "idle" : "running";
         }
-        n += (size_t)snprintf(b + n, cap - n, "%-4d %-5u %-8s %-9s %-10s %-14s %-10s %-11s %-4s %-4s\n", i, c->apic_id, g_state_name[c->state], arr, off, win, adj, mt,
+        n += (size_t)snprintf(b + n, cap - n, "%-4d %-5u %-8s %-9s %-10s %-14s %-10s %-11s %-4s %-4s\n", i, c->apic_id, state, arr, off, win, adj, mt,
                               nmi, mce);
     }
-    int parked = smp_parked_count(), missing = 0, off = 0;
+    int parked = smp_parked_count(), running = smp_running_count(), missing = 0, off = 0;
     for (int i = 1; i < g_ncpus; i++) { missing += g_cpus[i].state == CPU_MISSING || g_cpus[i].state == CPU_STOPPED; off += g_cpus[i].state == CPU_OFF; }
     n += (size_t)snprintf(b + n, cap - n, "processors: %d enabled in the MADT%s; CPU 0 is the boot processor (APIC %u)\n", acpi_cpu_count(),
                           acpi_cpu_count() > SMP_MAX_CPUS ? " (only the first 16 are listed)" : "", g_ncpus ? g_cpus[0].apic_id : 0);
-    n += (size_t)snprintf(b + n, cap - n, "others: %d parked, %d missing, %d off (%s, maxcpus %d)", parked, missing, off, smp_wanted() ? "smp on" : "smp off",
-                          g_maxcpus);
+    if (running) n += (size_t)snprintf(b + n, cap - n, "others: %d running tasks, %d parked, %d missing, %d off (smp=run, maxcpus %d)", running, parked, missing, off,
+                                       g_maxcpus);
+    else n += (size_t)snprintf(b + n, cap - n, "others: %d parked, %d missing, %d off (%s, maxcpus %d)", parked, missing, off, smp_wanted() ? "smp on" : "smp off",
+                               g_maxcpus);
     for (int i = 1; i < g_ncpus; i++)
         if (g_cpus[i].why && n + 80 < cap) n += (size_t)snprintf(b + n, cap - n, "; CPU %d: %s", i, g_cpus[i].why);
     n += (size_t)snprintf(b + n, cap - n, "\n");
@@ -896,7 +982,19 @@ static size_t gen_cpus(char *b, size_t cap) {
                               (unsigned long)g_total_ms);
     n += (size_t)snprintf(b + n, cap - n, "tsc: %d rounds each way; TSC_OFFSET counts behind CPU 0 (negative: ahead; 0: no reading ever went backwards), "
                           "TSC_WINDOW where the true offset lies\n", SMP_TSC_ROUNDS);
-    n += (size_t)snprintf(b + n, cap - n, "phase: A (parked processors are halted with interrupts off; nothing but an NMI or a machine check reaches them)\n");
+    if (running) {
+        n += (size_t)snprintf(b + n, cap - n, "phase: C (smp=run: the others take user processes from one run queue under Giant; kernel threads stay on CPU 0; "
+                              "each ticks with its local APIC timer, %u counts; TLB shootdowns through IPI %#x)\n", g_tick_count, IPI_TLB);
+        n += (size_t)snprintf(b + n, cap - n, "queue: %lu READY; shootdowns: %lu sent", (unsigned long)sched_queue_length(), (unsigned long)tlb_stat_requests());
+        for (int i = 0; i < g_ncpus && n + 64 < cap; i++)
+            if (!i || g_cpus[i].state == CPU_SCHED)
+                n += (size_t)snprintf(b + n, cap - n, "; CPU %d: %lu ticks, %lu served", i, (unsigned long)(i ? g_percpu[i].ticks : timer_ticks()),
+                                      (unsigned long)g_percpu[i].tlb_served);
+        n += (size_t)snprintf(b + n, cap - n, "\n");
+    } else {
+        n += (size_t)snprintf(b + n, cap - n, "phase: B (parked processors are halted with interrupts off; nothing but an NMI or a machine check reaches them; smp=run "
+                              "lets them run user processes)\n");
+    }
     return n;
 }
 
@@ -933,6 +1031,15 @@ int smp_selftest(void) {
         smp_start();
         for (int i = 1; i < g_ncpus && i < g_maxcpus; i++) {
             ApCpu *c = &g_cpus[i];
+            if (g_run && c->state == CPU_SCHED) {                       /* phase C: it runs the kernel's IDT; its record counts the NMI and it goes on */
+                u32 before = c->pc->nmis;
+                SCHECK(lapic_send_ipi(c->apic_id, ICR_NMI));
+                u64 t = uptime_ms();
+                while (__atomic_load_n(&c->pc->nmis, __ATOMIC_ACQUIRE) == before && uptime_ms() - t < 100) pause();
+                SCHECK(c->pc->nmis == before + 1 && c->pc->scheduling && !c->pc->stopped);
+                klog("selftest", "smp: CPU %d (APIC %u) runs tasks, took the NMI in %lu ms", i, c->apic_id, (unsigned long)(uptime_ms() - t));
+                continue;
+            }
             SCHECK(c->state == CPU_PARKED);
             SCHECK(c->arrived_ns && c->arrived_ns < ARRIVE_US * 1000ULL);
             SCHECK(c->tsc_rounds == SMP_TSC_ROUNDS && tsc_offset(c->tsc_min_ap, c->tsc_min_bsp) == 0);

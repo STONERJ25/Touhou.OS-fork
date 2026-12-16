@@ -3,6 +3,7 @@
  * (docs/COMPAT.md, L2). Written from the manual pages (madvise(2), mremap(2)); the behaviour is pinned by the differential test map_tour (tests/linux/src/map_tour.c).
  */
 #include "linux.h"
+#include "smp.h"
 #include "kernel.h"
 #include "cpu.h"
 #include "calls.h"
@@ -66,12 +67,25 @@ long lnx_madvise(TrapFrame *tf) {
     long rc = 0;
     if (!fully_mapped(as, addr, addr + len)) rc = -ENOMEM;
     else if (advice == LNX_MADV_DONTNEED || advice == LNX_MADV_FREE) {
+        paddr_t batch[32];                                  /* freed only after the other processors' TLBs have forgotten them (SMP phase C, ipi.c) */
+        u32 n = 0;
+        u64 lo = ~0ULL, hi = 0;
         for (u64 va = addr; va < addr + len; va += PAGE_SIZE) {
             Vma *v = vma_find(as, va);
             if (!v || (v->flags & (VMA_IO | VMA_FILE))) continue;
             paddr_t p = vmm_unmap(as->pml4, va);
-            if (p) pmm_free_page(p);
+            if (!p) continue;
+            if (n == ARRAY_SIZE(batch)) {
+                tlb_shootdown(as->pml4, lo, hi);
+                while (n) pmm_free_page(batch[--n]);
+                lo = ~0ULL, hi = 0;
+            }
+            batch[n++] = p;
+            if (va < lo) lo = va;
+            hi = va + PAGE_SIZE;
         }
+        if (n) tlb_shootdown(as->pml4, lo, hi);
+        while (n) pmm_free_page(batch[--n]);
     }
     mutex_unlock(&as->lock);
     return rc;
@@ -125,8 +139,9 @@ long lnx_mremap(TrapFrame *tf) {
                     paddr_t p = vmm_translate(as->pml4, old + o, &ofl);
                     if (!p) continue;
                     vmm_unmap(as->pml4, old + o);
-                    if (vmm_map(as->pml4, na + o, p & PTE_ADDR, uvm_keep_cow(pte_flags_for(prot, vflags), ofl))) { pmm_free_page(p & PTE_ADDR); }     /* a page shared after a fork moves as what it is: read-only and marked (docs/COW.md) */
+                    if (vmm_map(as->pml4, na + o, p & PTE_ADDR, uvm_keep_cow(pte_flags_for(prot, vflags), ofl))) { tlb_shootdown(as->pml4, old + o, old + o + PAGE_SIZE); pmm_free_page(p & PTE_ADDR); }     /* a page shared after a fork moves as what it is: read-only and marked (docs/COW.md) */
                 }
+                tlb_shootdown(as->pml4, old, old + osz);    /* the old addresses may still be in another processor's TLB (SMP phase C) */
                 uvm_unmap(as, old, osz);
                 rc = (long)na;
             }

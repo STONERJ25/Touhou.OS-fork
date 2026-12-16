@@ -185,6 +185,7 @@ void selftest_run(void) {
     g_failures += fbcon_selftest();             /* kernel/gfx/fbcon.c: the diff renderer must leave the screen equal to the grid */
     g_failures += fb_tune_selftest();           /* kernel/gfx/fbtune.c: MTRR decisions over made-up firmware layouts, the update sequence on the real registers */
     g_failures += pci_selftest();               /* kernel/drivers/pci.c: BAR sizes from read-backs, waking a function from D3hot */
+    g_failures += irq_selftest();               /* kernel/arch/x86_64/irq.c: the device vectors, a self IPI through them, IrqWait, the I/O APIC's entries */
     test_sleep_ticks();
     test_sched();
     g_failures += spinlock_selftest();          /* kernel/sched/spinlock.c: tickets, lock order, Giant's depth across schedule(), the sequence count */

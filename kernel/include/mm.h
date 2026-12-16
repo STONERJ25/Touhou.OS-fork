@@ -13,6 +13,7 @@
 #define PG_SLAB     0x04
 #define PG_LARGE    0x08            /* head of a multi-page kmalloc allocation */
 #define PG_USED     0x10
+#define PG_POISON   0x20            /* "pagedebug": the page was filled with 0x6B when it was freed (kernel/mm/pmm.c) */
 
 typedef struct Page {
     u32 next, prev;                 /* buddy free list links (page frame numbers) */
@@ -93,6 +94,7 @@ void   kfree(void *p);
 size_t kmalloc_usable(void *p);
 u64    heap_bytes_in_use(void);
 u64    heap_slab_pages(void);                       /* pages the small-object slabs hold (they are never given back) */
+void   pmm_init_debug(void);                        /* "pagedebug" on the command line: fill freed pages with 0x6B and check the fill when they are handed out again */
 void   heap_init_debug(void);                       /* "heapdebug" on the command line: poison freed memory; call before the first allocation */
 bool   heap_object_freed(const void *p);            /* p is a heap object that is free right now (the fdrace knob's check: freed under its user?) */
 
