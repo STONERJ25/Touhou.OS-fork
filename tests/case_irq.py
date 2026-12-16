@@ -108,7 +108,7 @@ def irq_ioapic_legacy_without_pit():
 
 @test
 def irq_interrupts_per_cpu():
-    """-smp 2: /proc/interrupts has a column per CPU; every device interrupt goes to CPU 0 (the other is parked: phase E routes nothing to it)"""
+    """-smp 2: /proc/interrupts has a column per CPU; every device interrupt goes to CPU 0 (phase E routes nothing to the others, also now that they run user processes by default)"""
     with Qemu(cmdline="text", name="t-irq-smp2", smp=2) as vm:
         vm.expect(test_shell.PROMPT, timeout=120)
         rows, out = interrupts(vm)

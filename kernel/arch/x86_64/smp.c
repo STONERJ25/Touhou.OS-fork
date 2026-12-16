@@ -21,7 +21,8 @@
  * A parked processor's IDT is not the kernel's: every vector goes to ap_trap(), which knows only this file's records. Since phase B each processor's
  * per-CPU record (percpu.h's Cpu) holds its GDT, TSS and GS base.
  *
- * Phase C ("smp=run" on the command line, until the Dell has passed; the default stays phase B's park): a processor that passed its TSC check waits
+ * Phase C (smp=run, the default since 2026-12-15, when it had passed on the Dell: the on-device check, smpstress for 600 s, four busy loops at once;
+ * smp=park keeps phase B's park, smp=off starts nothing): a processor that passed its TSC check waits
  * for the boot processor's go instead of parking. The boot processor measures the local APIC timer once (10 ms), makes each one's idle task record
  * (the context it waits in) and says go; each loads the kernel's IDT (trap_handler, the shootdown IPI, the stop NMI), starts its timer at 1 kHz and
  * idles until the run queue holds a task it may run (kernel/sched/task.c). /proc/cpus then says running or idle for it, and "phase: C".
@@ -851,9 +852,12 @@ static bool prepare(void) {
 
 static void run_others(int parked, int todo);
 
+/* Whether the started processors run user processes (phase C) or park (phase B). The owner's decision of 2026-12-08: SMP the default once phase C has
+ * passed on the Dell, which it did on 2026-12-15; smp=park is phase B's park, for a machine where running them goes wrong. */
 bool smp_run_wanted(void) {
     char v[8];
-    return smp_wanted() && cmdline_value("smp", v, sizeof v) && !strcmp(v, "run");
+    if (!smp_wanted()) return false;
+    return !(cmdline_value("smp", v, sizeof v) && !strcmp(v, "park"));
 }
 
 int smp_running_count(void) {
@@ -895,8 +899,8 @@ void smp_start(void) {
     g_total_ms = uptime_ms() - t0;
     int parked = smp_parked_count();
     if (!g_run) {
-        klog("Alice", "smp: %d of %d other processor%s parked in %lu ms (halted with interrupts off; the boot processor runs everything: phase B, smp=run lets them run "
-             "user processes)", parked, todo, todo == 1 ? "" : "s", (unsigned long)g_total_ms);
+        klog("Alice", "smp: %d of %d other processor%s parked in %lu ms (halted with interrupts off; the boot processor runs everything: phase B, as smp=park asks; "
+             "without it they run user processes)", parked, todo, todo == 1 ? "" : "s", (unsigned long)g_total_ms);
         return;
     }
     run_others(parked, todo);
@@ -992,8 +996,8 @@ static size_t gen_cpus(char *b, size_t cap) {
                                       (unsigned long)g_percpu[i].tlb_served);
         n += (size_t)snprintf(b + n, cap - n, "\n");
     } else {
-        n += (size_t)snprintf(b + n, cap - n, "phase: B (parked processors are halted with interrupts off; nothing but an NMI or a machine check reaches them; smp=run "
-                              "lets them run user processes)\n");
+        n += (size_t)snprintf(b + n, cap - n, "phase: B (parked processors are halted with interrupts off; nothing but an NMI or a machine check reaches them; smp=park "
+                              "asked for it: without it they run user processes)\n");
     }
     return n;
 }

@@ -12,6 +12,7 @@
   python tools/remote-update.py pin                               fetch the machine's ssh host key through the jump host and keep it, if it has the pinned fingerprint
   python tools/remote-update.py publish [serve-update.py export options]   sign build/esp into the pull folder (pull_dir, default ~/TouhouOS-updates), for the machine's `update pull`
   python tools/remote-update.py host                              serve the pull folder on this PC (pull_port, default 8090) until Ctrl-C, one line per request
+  python tools/remote-update.py run -- 'cat /proc/cpus' 'CMD ...'  (wakes it if it is off) each command on the machine, its output and status (--timeout per command)
 
 `publish` and `host` are the other way to update (docs/UPDATE.md, "Pulling from a server"): the machine fetches a signed manifest by itself (`update.pull=URL` on its command
 line, or `sudo update pull URL`), so no connection from this PC has to last through the restart. `publish` refuses an image that would lock the machine out: one without
@@ -317,6 +318,24 @@ class Remote:
     def cmd_wake(self):
         return self.ensure_up(wake=True)
 
+    def cmd_run(self, commands, no_wake=False, timeout=120):
+        """Each command on the machine, in order, through the same route and pinned key: its output and status. For the checks that dell-check.py does not
+        make (/proc files after an update, a stress run); a command that needs root says sudo itself. 0 when every command ended with status 0."""
+        rc = self.ensure_up(wake=not no_wake)
+        if rc != 0:
+            return rc
+        ssh = self.machine_ssh()
+        worst = 0
+        for command in commands:
+            code, out, err = ssh.run(command, timeout=timeout)
+            self.say(f"$ {command}   (status {code})")
+            text = (out.decode("utf-8", "replace") + err.decode("utf-8", "replace")).rstrip()
+            if text:
+                self.say(text)
+            if code != 0:
+                worst = code if isinstance(code, int) and code > 0 else 1
+        return worst
+
     def cmd_off(self):
         rc = self.ensure_up(wake=False)
         if rc != 0:
@@ -392,7 +411,7 @@ class Remote:
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["setup", "status", "wake", "push", "check", "off", "pin", "publish", "host"])
+    ap.add_argument("command", choices=["setup", "status", "wake", "push", "check", "off", "pin", "publish", "host", "run"])
     ap.add_argument("--config", default=str(CONFIG), help=f"the config file (default {CONFIG})")
     ap.add_argument("--ssh", default="ssh", help="the ssh client (default: ssh from the PATH)")
     ap.add_argument("--scp", default="scp", help="the scp client, for `check` (default: scp from the PATH)")
@@ -406,10 +425,11 @@ def main(argv=None):
     ap.add_argument("--no-wake", action="store_true", help="(push, check) do not wake the machine: stop if it is off")
     ap.add_argument("--off-after", action="store_true", help="(push) switch the machine off after a confirmed update; (check) after the check")
     ap.add_argument("--trust-first-use", action="store_true", help="(pin) keep the host key without a fingerprint to check it against: for a machine that is not the real one only")
+    ap.add_argument("--timeout", type=int, default=120, help="(run) seconds each command may take (default 120)")
     args, rest = ap.parse_known_args(argv)
     if rest and rest[0] == "--":
         rest = rest[1:]
-    if rest and args.command not in ("push", "check", "publish"):
+    if rest and args.command not in ("push", "check", "publish", "run"):
         ap.error("unexpected arguments: " + " ".join(rest))
     cfg = load_config(args.config)
     if args.command == "publish":
@@ -448,6 +468,10 @@ def main(argv=None):
             return 0 if status == "ok" else 1
         if args.command == "check":
             return r.cmd_check(rest, off_after=args.off_after, no_wake=args.no_wake)
+        if args.command == "run":
+            if not rest:
+                ap.error("run needs commands: run -- 'cat /proc/cpus' 'dmesg | tail'")
+            return r.cmd_run(rest, no_wake=args.no_wake, timeout=args.timeout)
         return r.cmd_push(rest, off_after=args.off_after, no_wake=args.no_wake)
     except PinRefused as e:
         print("remote-update: " + str(e), file=sys.stderr)
